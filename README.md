@@ -120,10 +120,10 @@ Request flow for `POST /v1/embeddings`:
 
 1. Middleware sets `Server` and `X-Request-Id`, applies CORS, authentication, and the per-IP limit; the route then validates shape and limits.
 2. The lifecycle gate rejects warming-up or shutting-down requests and enforces `FD_MAX_IN_FLIGHT` when set.
-3. Inputs are looked up in L1 by `(text, dimensions)`, then in L2 with one Redis `MGET` over `sha256(text)` keys for the remaining misses.
-4. Misses go to TEI in chunks of at most 32 texts; the optional coalescer can merge concurrent calls. The response is shaped and new vectors are written to L1 and L2. `X-Cache` is `HIT` only when every input came from cache.
+3. Inputs are looked up in L1 by `[32]byte` SHA-256 digest of the text, then remaining unique misses are fetched from L2 in bounded Redis `MGET` chunks (at most 128 keys per call) against canonical `:d1024` entries shared by both 512- and 1024-dimensional requests.
+4. Remaining unique misses are stably sorted by byte length and sent to TEI in chunks of at most 32 texts with strict vector-count and 1024-dimension validation; the optional coalescer can merge concurrent calls. Each completed chunk backfills immutable 1024-d entries into L1 and flushes one pipelined L2 `SET` batch. The response is shaped in original caller order (slicing to 512 when requested), and `X-Cache` is `HIT` only when every input came from cache.
 
-L1 is an exact LRU with independent entry-count and payload-byte budgets. The byte budget counts `len(key) + len(value)` per entry, not Go heap. Each entry lives for `FD_CACHE_LOCAL_TTL` with ±10% jitter. L2 stores a 2-byte dimension prefix plus `4 * dimensions` bytes of little-endian float32. The cache namespace is part of every L2 key. Changing the model, tokenizer, or chunking behavior without changing the namespace can serve incompatible vectors from the old population.
+L1 is an exact LRU with independent entry-count and payload-byte budgets. Each entry maps a 32-byte SHA-256 text digest to an immutable 1024-dimensional `[]float32` slice (`32 + 4 * 1024 = 4128` payload bytes per entry, not Go heap), so raw input text is never held in L1 keys and L1 hits perform zero binary decoding. Each entry lives for `FD_CACHE_LOCAL_TTL` with ±10% jitter. L2 stores canonical 1024-dimensional entries (`:d1024`) with a 2-byte dimension prefix plus `4 * 1024` bytes of little-endian float32; both 512- and 1024-dimensional reads share the same canonical entry. The cache namespace is part of every L2 key. Changing the model, tokenizer, or chunking behavior without changing the namespace can serve incompatible vectors from the old population.
 
 ## API
 
@@ -146,7 +146,7 @@ Public routes: `GET /live`, `/ready`, `/health`, `/v1/healthcheck`, `/docs` and 
 | `POST` | `/v1/batch` | Up to 100 groups of up to 32 inputs each. |
 | `POST` | `/embeddings/batch` | Legacy batch shape for an in-product client; base64 by default; max 128 inputs. |
 | `POST` | `/v1/cache/flush` | Drop L1 and the L2 namespace. |
-| `POST` | `/v1/cache/delete` | Delete one input or an array; `dimensions` defaults to 1024. |
+| `POST` | `/v1/cache/delete` | Delete one input or an array; evicts canonical L1 plus both `:d1024` and legacy `:d512` L2 keys. |
 | `POST` | `/v1/queue` | Async submission; `202`, or `503` with `Retry-After: 5` when full. |
 | `GET` | `/v1/queue/:id` | Poll: `202` pending, `200` done, `500` failed, `404` unknown or expired. |
 | `GET` | `/openapi.json`, `/docs` | OpenAPI 3.1 document and Swagger UI. |
@@ -232,7 +232,7 @@ Rate-limited responses carry `Retry-After` with the seconds until the next token
 
 `POST /v1/batch` takes `{"batches":[["a","b"],["c"]]}` and returns `{"batches":[[[...]],[[...]]]}` in group order. `POST /embeddings/batch` takes `{"inputs":["a"],"dimensions":1024,"encoding_format":"base64"}` and returns `{"embeddings":["..."],"count":1,"dimensions":1024}`; `encoding_format: "float"` returns arrays instead.
 
-`POST /v1/cache/flush` ignores its body and returns the number of L2 keys removed. `POST /v1/cache/delete` accepts `{"input":"text"}` or `{"input":["a","b"]}` and reports how many inputs it processed, not how many keys existed.
+`POST /v1/cache/flush` ignores its body and returns the number of L2 keys removed. `POST /v1/cache/delete` accepts `{"input":"text"}` or `{"input":["a","b"]}` (optional `dimensions` 512 or 1024) and evicts the canonical L1 entry plus both `:d1024` and legacy `:d512` L2 keys for each text regardless of the requested dimension; it reports how many inputs it processed, not how many keys existed. Existing `REDIS_CACHE_NO_EXPIRE=true` deployments upgrading from pre-canonical caches should run `/v1/cache/flush` once to reclaim unreferenced legacy `:d512` keys.
 
 The queue is enabled only with `FD_QUEUE_ENABLED=true`. Submit accepts the same body as `/v1/embeddings` and returns `202` with `X-Request-Id`. Terminal results are retained for five minutes after completion; pending requests reserve capacity until they finish. Results are lost on restart; items still queued at shutdown are marked failed when the worker drains them.
 
