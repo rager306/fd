@@ -273,6 +273,23 @@ func unmarshalEmbedding(data []byte) (embedding []float32, dim int) {
 	return emb, dim
 }
 
+func unmarshalEmbeddingString(data string) (embedding []float32, dim int) {
+	if len(data) < 2 {
+		return nil, 0
+	}
+	dim = int(uint16(data[0]) | uint16(data[1])<<8)
+	if len(data) < 2+dim*4 {
+		return nil, 0
+	}
+	emb := make([]float32, dim)
+	for i := 0; i < dim; i++ {
+		off := 2 + i*4
+		bits := uint32(data[off]) | uint32(data[off+1])<<8 | uint32(data[off+2])<<16 | uint32(data[off+3])<<24
+		emb[i] = math.Float32frombits(bits)
+	}
+	return emb, dim
+}
+
 // HashText returns the sha256-hex digest of text. Used as the cache key
 // component for the embedding text (the dim and prefix are added by
 // the key() method to form the full Redis key).
@@ -288,7 +305,7 @@ func (c *RedisCache) Get(ctx context.Context, text string, _ int) (embedding []f
 }
 
 func (c *RedisCache) getByDigest(ctx context.Context, digest [32]byte) (embedding []float32, found bool, err error) {
-	data, err := c.client.Get(ctx, c.keyFromDigest(digest, canonicalEmbeddingDim)).Bytes()
+	data, err := c.client.Get(ctx, c.keyFromDigest(digest, canonicalEmbeddingDim)).Result()
 	if errors.Is(err, redis.Nil) {
 		return nil, false, nil
 	}
@@ -296,7 +313,7 @@ func (c *RedisCache) getByDigest(ctx context.Context, digest [32]byte) (embeddin
 		return nil, false, err
 	}
 
-	emb, gotDim := unmarshalEmbedding(data)
+	emb, gotDim := unmarshalEmbeddingString(data)
 	if gotDim != canonicalEmbeddingDim {
 		return nil, false, nil
 	}
@@ -345,11 +362,17 @@ func (c *RedisCache) getManyByDigests(ctx context.Context, digests [][32]byte) (
 
 func decodeMGetChunk(hits map[int][]float32, baseIndex int, values []any) {
 	for i, raw := range values {
-		data, ok := redisBulkBytes(raw)
-		if !ok {
+		var (
+			emb    []float32
+			gotDim int
+		)
+		if s, ok := raw.(string); ok {
+			emb, gotDim = unmarshalEmbeddingString(s)
+		} else if data, ok := redisBulkBytes(raw); ok {
+			emb, gotDim = unmarshalEmbedding(data)
+		} else {
 			continue
 		}
-		emb, gotDim := unmarshalEmbedding(data)
 		if gotDim != canonicalEmbeddingDim {
 			continue
 		}
@@ -390,11 +413,7 @@ func (c *RedisCache) setByDigest(ctx context.Context, digest [32]byte, embedding
 
 // SetBytes stores a pre-marshaled canonical binary embedding under :d1024.
 func (c *RedisCache) SetBytes(ctx context.Context, text string, data []byte, _ int) error {
-	return c.setBytesByDigest(ctx, TextDigest(text), data)
-}
-
-func (c *RedisCache) setBytesByDigest(ctx context.Context, digest [32]byte, data []byte) error {
-	return c.client.Set(ctx, c.keyFromDigest(digest, canonicalEmbeddingDim), data, c.expiration()).Err()
+	return c.client.Set(ctx, c.keyFromDigest(TextDigest(text), canonicalEmbeddingDim), data, c.expiration()).Err()
 }
 
 // SetMany stores canonical 1024-dimension embeddings for texts under :d1024 in

@@ -46,14 +46,12 @@ func TextDigest(text string) [32]byte {
 	return digest
 }
 
-// hexDigest returns the 64-character lowercase hex encoding of digest.
 func hexDigest(digest [32]byte) string {
 	var dst [64]byte
 	hex.Encode(dst[:], digest[:])
 	return string(dst[:])
 }
 
-// shortHashDigest returns the first 12 lowercase hex characters of digest.
 func shortHashDigest(digest [32]byte) string {
 	var dst [12]byte
 	hex.Encode(dst[:], digest[:6])

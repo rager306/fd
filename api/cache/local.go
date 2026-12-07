@@ -30,9 +30,7 @@ type l1Entry struct {
 // accounting, not Go heap usage: map and list overhead and slice capacity slack
 // are not counted.
 type LocalCache struct {
-	mu sync.Mutex
-	// data maps each digest key to its element in lru; lru.Front is the most
-	// recently used entry and lru.Back the least recently used.
+	mu         sync.Mutex
 	data       map[[32]byte]*list.Element
 	lru        list.List
 	maxEntries int

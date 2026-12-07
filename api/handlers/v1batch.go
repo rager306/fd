@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -58,7 +59,7 @@ func (h *V1BatchHandler) CreateBatch(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 120*time.Second)
 	defer cancel()
 
-	flatTexts := flattenV1Batches(req.Batches)
+	flatTexts := slices.Concat(req.Batches...)
 	vectors, _, err := loadBatchEmbeddings(ctx, h.cache, h.embedder, flatTexts, canonicalEmbeddingDim, maxV1BatchInputs)
 	if err != nil {
 		h.logger.Error("v1 batch embedding error", "error", err, "batch_count", len(req.Batches), "input_count", len(flatTexts))
@@ -95,18 +96,6 @@ func validateV1BatchRequest(c *gin.Context, batches [][]string) bool {
 		}
 	}
 	return true
-}
-
-func flattenV1Batches(batches [][]string) []string {
-	total := 0
-	for _, batch := range batches {
-		total += len(batch)
-	}
-	flat := make([]string, 0, total)
-	for _, batch := range batches {
-		flat = append(flat, batch...)
-	}
-	return flat
 }
 
 func unflattenV1Batches(batches [][]string, vectors [][]float32) [][][]float32 {

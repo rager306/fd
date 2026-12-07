@@ -56,7 +56,6 @@ func (r *EmbeddingsRequest) UnmarshalJSON(data []byte) error {
 	r.Priority = raw.Priority
 
 	trimmed := bytes.TrimSpace(raw.Input)
-	// Absent or explicit null — leave r.Input as nil; validation middleware emits input_required.
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil
 	}

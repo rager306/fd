@@ -128,8 +128,6 @@ func (tc *TieredCache) noteL2Error(ctx context.Context, err error) {
 	}
 }
 
-// canonicalL1Copy returns an immutable exact-capacity 1024-dimension copy of
-// emb suitable for storing in LocalCache, or (nil, false) if len(emb) != 1024.
 func canonicalL1Copy(emb []float32) ([]float32, bool) {
 	if len(emb) != canonicalEmbeddingDim {
 		return nil, false
@@ -139,8 +137,6 @@ func canonicalL1Copy(emb []float32) ([]float32, bool) {
 	return cp, true
 }
 
-// clipEmbedding returns a cap-clipped [:dim:dim] view of emb so appending to a
-// shortened view cannot mutate trailing elements of a shared canonical slice.
 func clipEmbedding(emb []float32, dim int) ([]float32, bool) {
 	if dim <= 0 || len(emb) < dim {
 		return nil, false
@@ -342,10 +338,15 @@ func (tc *TieredCache) GetManyIfPresent(ctx context.Context, keys []string, dim 
 	if len(keys) == 0 || dim <= 0 {
 		return hits
 	}
+	if len(keys) == 1 {
+		tc.getSingleIfPresent(ctx, keys[0], dim, hits)
+		return hits
+	}
 
 	uniqueDigests, slotToUnique := deduplicateKeys(keys)
 	uniqueVecs := make([][]float32, len(uniqueDigests))
 	uniqueTiers := make([]uint8, len(uniqueDigests))
+	probeL2 := tc.redis != nil && !tc.inL2Cooldown()
 	var (
 		missUniqueIdxs []int
 		missDigests    [][32]byte
@@ -359,11 +360,18 @@ func (tc *TieredCache) GetManyIfPresent(ctx context.Context, keys []string, dim 
 				continue
 			}
 		}
-		missUniqueIdxs = append(missUniqueIdxs, u)
-		missDigests = append(missDigests, digest)
+		if probeL2 {
+			if missUniqueIdxs == nil {
+				rem := len(uniqueDigests) - u
+				missUniqueIdxs = make([]int, 0, rem)
+				missDigests = make([][32]byte, 0, rem)
+			}
+			missUniqueIdxs = append(missUniqueIdxs, u)
+			missDigests = append(missDigests, digest)
+		}
 	}
 
-	if len(missDigests) > 0 && tc.redis != nil && !tc.inL2Cooldown() {
+	if len(missDigests) > 0 {
 		tc.backfillFromL2(ctx, missUniqueIdxs, missDigests, dim, uniqueVecs, uniqueTiers)
 	}
 
@@ -380,6 +388,33 @@ func (tc *TieredCache) GetManyIfPresent(ctx context.Context, keys []string, dim 
 		}
 	}
 	return hits
+}
+
+func (tc *TieredCache) getSingleIfPresent(ctx context.Context, key string, dim int, hits map[int][]float32) {
+	digest := TextDigest(key)
+	if emb, ok := tc.getLocalCanonical(ctx, digest); ok {
+		if view, ok := clipEmbedding(emb, dim); ok {
+			hits[0] = view
+			tc.observe("l1", true)
+			return
+		}
+	}
+	if tc.redis != nil && !tc.inL2Cooldown() {
+		redisHits, err := tc.redis.getManyByDigests(ctx, [][32]byte{digest})
+		if err != nil {
+			tc.noteL2Error(ctx, err)
+			tc.logger.Warn("cache l2 mget failed", "event", "cache_l2_mget_failed", "dim", dim, "miss_count", 1, "error", err)
+		}
+		if emb, ok := redisHits[0]; ok {
+			if view, ok := clipEmbedding(emb, dim); ok {
+				tc.setLocalRaw(ctx, digest, emb)
+				hits[0] = view
+				tc.observe("l2", true)
+				return
+			}
+		}
+	}
+	tc.observe("miss", false)
 }
 
 func deduplicateKeys(keys []string) (uniqueDigests [][32]byte, slotToUnique []int) {
