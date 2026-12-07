@@ -89,6 +89,7 @@ func (r *RedisSizeRefresher) run(ctx context.Context) {
 			r.refreshOnce(ctx)
 		case <-r.triggerCh:
 			r.refreshOnce(ctx)
+			ticker.Reset(r.interval)
 		}
 	}
 }

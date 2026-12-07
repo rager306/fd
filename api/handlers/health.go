@@ -170,15 +170,12 @@ func (checks *DependencyChecks) Check(ctx context.Context, timeout time.Duration
 	case checks.TEI != nil && checks.Redis != nil:
 		var teiStatus, redisStatus DependencyStatus
 		var wg sync.WaitGroup
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			teiStatus = checks.TEI.Check(ctx)
-		}()
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			redisStatus = checks.Redis.Check(ctx)
 		}()
+		teiStatus = checks.TEI.Check(ctx)
 		wg.Wait()
 		deps.TEI = &teiStatus
 		deps.Redis = &redisStatus
