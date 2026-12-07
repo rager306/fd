@@ -59,7 +59,7 @@ func (h *BatchHandler) CreateBatchEmbeddings(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 120*time.Second)
 	defer cancel()
 
-	vectors, err := loadBatchEmbeddings(ctx, h.cache, h.teiClient, req.Inputs, dims, batchTEISubBatchSize)
+	vectors, _, err := loadBatchEmbeddings(ctx, h.cache, h.teiClient, req.Inputs, dims, batchTEISubBatchSize)
 	if err != nil {
 		h.logger.Error("batch embedding error", "error", err, "input_count", len(req.Inputs))
 		WriteError(c, CodeInternalError, "", "embedding generation failed")

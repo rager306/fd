@@ -3,13 +3,19 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+const testV1BatchPath = "/v1/batch"
 
 func TestV1BatchHandlerCreatesEmbeddingsForBatches(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -47,7 +53,7 @@ func TestV1BatchHandlerCreatesEmbeddingsForBatches(t *testing.T) {
 	}
 }
 
-func TestV1BatchUsesSingleEmbedCallPerInnerBatch(t *testing.T) {
+func TestV1BatchFlattensGroupsIntoSingleEmbedCall(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	var seen [][]string
 	embedder := &mockEmbedder{embedFunc: func(_ context.Context, texts []string) ([][]float32, error) {
@@ -61,28 +67,123 @@ func TestV1BatchUsesSingleEmbedCallPerInnerBatch(t *testing.T) {
 		}
 		return vectors, nil
 	}}
+	mockCache := &mockEmbeddingCache{}
 	router := gin.New()
-	handler := NewV1BatchHandler(embedder, &mockEmbeddingCache{}, testLogger())
-	router.POST("/v1/batch", handler.CreateBatch)
+	handler := NewV1BatchHandler(embedder, mockCache, testLogger())
+	router.POST(testV1BatchPath, handler.CreateBatch)
 
-	w := postJSON(router, "/v1/batch", `{"batches":[["a","b","c","d"],["e","f","g","h"]]}`)
+	w := postJSON(router, testV1BatchPath, `{"batches":[["a","b","c","d"],["e","f","g","h"]]}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
 	}
-	if embedder.calls != 2 {
-		t.Fatalf("embedder calls = %d, want 2", embedder.calls)
+	if mockCache.getManyCalls != 1 {
+		t.Fatalf("GetManyIfPresent calls = %d, want 1", mockCache.getManyCalls)
 	}
-	wantSeen := [][]string{{"a", "b", "c", "d"}, {"e", "f", "g", "h"}}
+	if mockCache.setManyCalls != 1 {
+		t.Fatalf("SetMany calls = %d, want 1", mockCache.setManyCalls)
+	}
+	if embedder.calls != 1 {
+		t.Fatalf("embedder calls = %d, want 1", embedder.calls)
+	}
+	wantSeen := [][]string{{"a", "b", "c", "d", "e", "f", "g", "h"}}
 	if !reflect.DeepEqual(seen, wantSeen) {
 		t.Fatalf("embedder texts = %#v, want %#v", seen, wantSeen)
 	}
 
-	w = postJSON(router, "/v1/batch", `{"batches":[["a","b","c","d"],["e","f","g","h"]]}`)
+	w = postJSON(router, testV1BatchPath, `{"batches":[["a","b","c","d"],["e","f","g","h"]]}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("second status = %d, want 200; body=%s", w.Code, w.Body.String())
 	}
-	if embedder.calls != 2 {
-		t.Fatalf("embedder calls after cache hit = %d, want 2", embedder.calls)
+	if embedder.calls != 1 {
+		t.Fatalf("embedder calls after cache hit = %d, want 1", embedder.calls)
+	}
+}
+
+func TestV1BatchCrossGroupDeduplicationAndLengthSorting(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const (
+		hitText    = "hit-text"
+		longClause = "very-long-clause"
+		midLenText = "mid-len"
+	)
+	mockCache := &mockEmbeddingCache{}
+	mockCache.Set(context.Background(), hitText, 1024, deterministicTestVector(hitText))
+	mockCache.setCalls = 0
+
+	var seen [][]string
+	embedder := newRecordingEmbedder(&seen)
+	router := gin.New()
+	handler := NewV1BatchHandler(embedder, mockCache, testLogger())
+	router.POST(testV1BatchPath, handler.CreateBatch)
+
+	batches := [][]string{
+		{longClause, hitText},
+		{"a", longClause, midLenText},
+		{midLenText, "a", hitText},
+	}
+	body, err := json.Marshal(v1BatchRequest{Batches: batches})
+	require.NoError(t, err)
+
+	w := postJSON(router, testV1BatchPath, string(body))
+	require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	assert.Equal(t, 1, mockCache.getManyCalls)
+	assert.Equal(t, 1, embedder.calls)
+	assert.Equal(t, 1, mockCache.setManyCalls)
+	assert.Equal(t, 0, mockCache.setCalls)
+	assert.Equal(t, [][]string{{"a", midLenText, longClause}}, seen)
+
+	var resp v1BatchResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Len(t, resp.Batches, len(batches))
+	for g, group := range batches {
+		require.Len(t, resp.Batches[g], len(group))
+		for i, text := range group {
+			assert.Equal(t, deterministicTestVector(text), resp.Batches[g][i], "group %d item %d mismatch", g, i)
+		}
+	}
+}
+
+func TestV1BatchChunksFlattenedMissesAt32AndPreservesGroupOrder(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	mockCache := &mockEmbeddingCache{}
+	batches := make([][]string, 3)
+	for g := range batches {
+		batches[g] = make([]string, 25)
+		for i := range batches[g] {
+			idx := g*25 + i
+			text := fmt.Sprintf("nested-%02d-", idx) + strings.Repeat("q", (75-idx)*4)
+			batches[g][i] = text
+			if idx < 5 {
+				mockCache.Set(context.Background(), text, 1024, deterministicTestVector(text))
+			}
+		}
+	}
+	mockCache.setCalls = 0
+
+	var seen [][]string
+	embedder := newRecordingEmbedder(&seen)
+	router := gin.New()
+	handler := NewV1BatchHandler(embedder, mockCache, testLogger())
+	router.POST(testV1BatchPath, handler.CreateBatch)
+
+	body, err := json.Marshal(v1BatchRequest{Batches: batches})
+	require.NoError(t, err)
+
+	w := postJSON(router, testV1BatchPath, string(body))
+	require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	assert.Equal(t, 1, mockCache.getManyCalls)
+	assert.Equal(t, 3, embedder.calls)
+	assert.Equal(t, 3, mockCache.setManyCalls)
+	require.Equal(t, []int{32, 32, 6}, []int{len(seen[0]), len(seen[1]), len(seen[2])})
+
+	var resp v1BatchResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Len(t, resp.Batches, len(batches))
+	for g, group := range batches {
+		require.Len(t, resp.Batches[g], len(group))
+		for i, text := range group {
+			assert.Equal(t, deterministicTestVector(text), resp.Batches[g][i], "group %d item %d mismatch", g, i)
+		}
 	}
 }
 

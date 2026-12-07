@@ -58,15 +58,15 @@ func (h *V1BatchHandler) CreateBatch(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 120*time.Second)
 	defer cancel()
 
-	out := make([][][]float32, len(req.Batches))
-	for batchIndex, batch := range req.Batches {
-		vectors, ok := h.embedBatch(ctx, c, batchIndex, batch)
-		if !ok {
-			return
-		}
-		out[batchIndex] = vectors
+	flatTexts := flattenV1Batches(req.Batches)
+	vectors, _, err := loadBatchEmbeddings(ctx, h.cache, h.embedder, flatTexts, canonicalEmbeddingDim, maxV1BatchInputs)
+	if err != nil {
+		h.logger.Error("v1 batch embedding error", "error", err, "batch_count", len(req.Batches), "input_count", len(flatTexts))
+		WriteError(c, CodeInternalError, "", "embedding generation failed")
+		return
 	}
-	c.JSON(http.StatusOK, v1BatchResponse{Batches: out})
+
+	c.JSON(http.StatusOK, v1BatchResponse{Batches: unflattenV1Batches(req.Batches, vectors)})
 }
 
 func validateV1BatchRequest(c *gin.Context, batches [][]string) bool {
@@ -97,12 +97,25 @@ func validateV1BatchRequest(c *gin.Context, batches [][]string) bool {
 	return true
 }
 
-func (h *V1BatchHandler) embedBatch(ctx context.Context, c *gin.Context, batchIndex int, batch []string) ([][]float32, bool) {
-	vectors, err := loadBatchEmbeddings(ctx, h.cache, h.embedder, batch, 1024, maxV1BatchInputs)
-	if err != nil {
-		h.logger.Error("v1 batch embedding error", "error", err, "batch", batchIndex, "input_count", len(batch))
-		WriteError(c, CodeInternalError, "", "embedding generation failed")
-		return nil, false
+func flattenV1Batches(batches [][]string) []string {
+	total := 0
+	for _, batch := range batches {
+		total += len(batch)
 	}
-	return vectors, true
+	flat := make([]string, 0, total)
+	for _, batch := range batches {
+		flat = append(flat, batch...)
+	}
+	return flat
+}
+
+func unflattenV1Batches(batches [][]string, vectors [][]float32) [][][]float32 {
+	out := make([][][]float32, len(batches))
+	offset := 0
+	for i, batch := range batches {
+		end := offset + len(batch)
+		out[i] = vectors[offset:end:end]
+		offset = end
+	}
+	return out
 }

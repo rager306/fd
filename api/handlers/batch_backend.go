@@ -1,63 +1,115 @@
 package handlers
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"slices"
 
 	"fd-api/embed"
 )
 
-const batchTEISubBatchSize = 32
+const (
+	batchTEISubBatchSize  = 32
+	canonicalEmbeddingDim = 1024
+)
 
 var errBatchEmbeddingCountMismatch = errors.New("embedding backend returned wrong vector count")
 
-func loadBatchEmbeddings(ctx context.Context, cache EmbeddingCache, embedder embed.Embedder, texts []string, dims, chunkSize int) ([][]float32, error) {
+type uniqueMiss struct {
+	text       string
+	firstSlot  int
+	extraSlots []int
+}
+
+func loadBatchEmbeddings(ctx context.Context, cache EmbeddingCache, embedder embed.Embedder, texts []string, dims, chunkSize int) (vectors [][]float32, cacheMissed bool, err error) {
 	if chunkSize <= 0 {
 		chunkSize = batchTEISubBatchSize
 	}
 
-	vectors := make([][]float32, len(texts))
-	for chunkStart := 0; chunkStart < len(texts); chunkStart += chunkSize {
-		chunkEnd := min(chunkStart+chunkSize, len(texts))
-		if err := loadBatchEmbeddingChunk(ctx, cache, embedder, texts, vectors, chunkStart, chunkEnd, dims); err != nil {
-			return nil, err
+	vectors = make([][]float32, len(texts))
+	if len(texts) == 0 {
+		return vectors, false, nil
+	}
+
+	hits := cache.GetManyIfPresent(ctx, texts, dims)
+	uniqueMisses := collectUniqueMisses(texts, hits, vectors, dims)
+	if len(uniqueMisses) == 0 {
+		return vectors, false, nil
+	}
+
+	slices.SortStableFunc(uniqueMisses, func(a, b uniqueMiss) int {
+		return cmp.Compare(len(a.text), len(b.text))
+	})
+
+	for chunkStart := 0; chunkStart < len(uniqueMisses); chunkStart += chunkSize {
+		chunkEnd := min(chunkStart+chunkSize, len(uniqueMisses))
+		if err := embedAndBackfillChunk(ctx, cache, embedder, uniqueMisses[chunkStart:chunkEnd], vectors, dims); err != nil {
+			return nil, true, err
 		}
 	}
-	return vectors, nil
+	return vectors, true, nil
 }
 
-func loadBatchEmbeddingChunk(ctx context.Context, cache EmbeddingCache, embedder embed.Embedder, texts []string, vectors [][]float32, chunkStart, chunkEnd, dims int) error {
-	chunk := texts[chunkStart:chunkEnd]
-	missIdx := make([]int, 0, len(chunk))
-	missTexts := make([]string, 0, len(chunk))
+func collectUniqueMisses(texts []string, hits map[int][]float32, vectors [][]float32, dims int) []uniqueMiss {
+	missCap := len(texts) - len(hits)
+	if missCap <= 0 {
+		allHit := true
+		for i := range texts {
+			emb, ok := hits[i]
+			if !ok {
+				allHit = false
+				break
+			}
+			vectors[i] = truncateEmbedding(emb, dims)
+		}
+		if allHit {
+			return nil
+		}
+		missCap = len(texts)
+	}
 
-	// One lookup round trip per chunk: GetManyIfPresent resolves the L2 tier
-	// with a single batched read, where GetIfPresent per text issued one Redis
-	// call per text (up to 32 per chunk, 100 chunks for a 3200-input batch).
-	hits := cache.GetManyIfPresent(ctx, chunk, dims)
-	for j, text := range chunk {
-		if emb, ok := hits[j]; ok {
-			vectors[chunkStart+j] = truncateEmbedding(emb, dims)
+	uniqueMisses := make([]uniqueMiss, 0, missCap)
+	missPos := make(map[string]int, missCap)
+	for i, text := range texts {
+		if emb, ok := hits[i]; ok {
+			vectors[i] = truncateEmbedding(emb, dims)
 			continue
 		}
-		missIdx = append(missIdx, chunkStart+j)
-		missTexts = append(missTexts, text)
+		if pos, exists := missPos[text]; exists {
+			uniqueMisses[pos].extraSlots = append(uniqueMisses[pos].extraSlots, i)
+			continue
+		}
+		missPos[text] = len(uniqueMisses)
+		uniqueMisses = append(uniqueMisses, uniqueMiss{
+			text:      text,
+			firstSlot: i,
+		})
 	}
-	if len(missTexts) == 0 {
-		return nil
+	return uniqueMisses
+}
+
+func embedAndBackfillChunk(ctx context.Context, cache EmbeddingCache, embedder embed.Embedder, chunk []uniqueMiss, vectors [][]float32, dims int) error {
+	chunkTexts := make([]string, len(chunk))
+	for i, item := range chunk {
+		chunkTexts[i] = item.text
 	}
 
-	embs, err := embedder.Embed(ctx, missTexts)
+	embs, err := embedder.Embed(ctx, chunkTexts)
 	if err != nil {
 		return err
 	}
-	if len(embs) != len(missTexts) {
+	if len(embs) != len(chunkTexts) {
 		return errBatchEmbeddingCountMismatch
 	}
-	for j, originalIndex := range missIdx {
-		emb := embs[j]
-		cache.Set(ctx, missTexts[j], dims, emb)
-		vectors[originalIndex] = truncateEmbedding(emb, dims)
+
+	cache.SetMany(ctx, chunkTexts, canonicalEmbeddingDim, embs)
+	for i, item := range chunk {
+		vec := truncateEmbedding(embs[i], dims)
+		vectors[item.firstSlot] = vec
+		for _, slot := range item.extraSlots {
+			vectors[slot] = vec
+		}
 	}
 	return nil
 }

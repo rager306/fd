@@ -3,6 +3,7 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -12,8 +13,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
+	fdcache "fd-api/cache"
 	"fd-api/embed"
 
 	"github.com/gin-gonic/gin"
@@ -22,9 +26,19 @@ import (
 )
 
 const (
-	helloInputJSON = `{"model":"test","input":"hello"}`
-	helloText      = "hello"
+	helloInputJSON     = `{"model":"test","input":"hello"}`
+	helloText          = "hello"
+	testEmbeddingsPath = "/v1/embeddings"
+	testBatchPath      = "/embeddings/batch"
+	testModelName      = "test-model"
 )
+
+type testEmbeddingsPayload struct {
+	Model          string   `json:"model"`
+	Input          []string `json:"input"`
+	Dimensions     int      `json:"dimensions,omitempty"`
+	EncodingFormat string   `json:"encoding_format,omitempty"`
+}
 
 type mockEmbedder struct {
 	embedFunc func(ctx context.Context, texts []string) ([][]float32, error)
@@ -41,18 +55,27 @@ type mockEmbeddingCache struct {
 	getManyIfPresentFunc func(ctx context.Context, keys []string, dim int) map[int][]float32
 	getIfPresentCalls    int
 	getManyCalls         int
-	// In-memory store for GetIfPresent / Set pair (mirrors the
-	// production TieredCache shape closely enough for handler tests).
+	setCalls             int
+	setManyCalls         int
+	// In-memory canonical store keyed by raw text (mirrors production
+	// TieredCache's canonical 1024-d storage and cap-clipped [:dim:dim] reads).
 	store map[string][]float32
 }
 
-func (m *mockEmbeddingCache) GetIfPresent(ctx context.Context, key string, dim int) ([]float32, bool) {
-	m.getIfPresentCalls++
-	if m.store == nil {
+func (m *mockEmbeddingCache) lookupLocked(key string, dim int) ([]float32, bool) {
+	if m.store == nil || dim <= 0 {
 		return nil, false
 	}
-	v, ok := m.store[fmt.Sprintf("%s:d%d", key, dim)]
-	return v, ok
+	v, ok := m.store[key]
+	if !ok || len(v) < dim {
+		return nil, false
+	}
+	return v[:dim:dim], true
+}
+
+func (m *mockEmbeddingCache) GetIfPresent(_ context.Context, key string, dim int) ([]float32, bool) {
+	m.getIfPresentCalls++
+	return m.lookupLocked(key, dim)
 }
 
 func (m *mockEmbeddingCache) GetManyIfPresent(ctx context.Context, keys []string, dim int) map[int][]float32 {
@@ -60,23 +83,38 @@ func (m *mockEmbeddingCache) GetManyIfPresent(ctx context.Context, keys []string
 	if m.getManyIfPresentFunc != nil {
 		return m.getManyIfPresentFunc(ctx, keys, dim)
 	}
-	hits := make(map[int][]float32)
+	hits := make(map[int][]float32, len(keys))
 	for i, key := range keys {
-		if v, ok := m.GetIfPresent(ctx, key, dim); ok {
+		if v, ok := m.lookupLocked(key, dim); ok {
 			hits[i] = v
 		}
 	}
 	return hits
 }
 
-func (m *mockEmbeddingCache) Set(ctx context.Context, key string, dim int, emb []float32) {
+func (m *mockEmbeddingCache) storeOne(key string, dim int, emb []float32) {
 	if m.store == nil {
-		m.store = map[string][]float32{}
+		m.store = make(map[string][]float32)
 	}
-	if len(emb) < dim {
+	if dim <= 0 || len(emb) < dim {
 		return
 	}
-	m.store[fmt.Sprintf("%s:d%d", key, dim)] = emb[:dim]
+	cp := make([]float32, len(emb))
+	copy(cp, emb)
+	m.store[key] = cp
+}
+
+func (m *mockEmbeddingCache) Set(_ context.Context, key string, dim int, emb []float32) {
+	m.setCalls++
+	m.storeOne(key, dim, emb)
+}
+
+func (m *mockEmbeddingCache) SetMany(_ context.Context, keys []string, dim int, embs [][]float32) {
+	m.setManyCalls++
+	n := min(len(keys), len(embs))
+	for i := 0; i < n; i++ {
+		m.storeOne(keys[i], dim, embs[i])
+	}
 }
 
 func (m *mockEmbeddingCache) GetOrLoad(ctx context.Context, key string, dim int, loader func(context.Context) ([]float32, error)) ([]float32, error) {
@@ -585,4 +623,338 @@ func TestEmbeddingsRequest_Unmarshal(t *testing.T) {
 			}
 		})
 	}
+}
+
+func deterministicTestVector(text string) []float32 {
+	sum := sha256.Sum256([]byte(text))
+	vec := make([]float32, 1024)
+	vec[0] = float32(len(text))
+	vec[1] = float32(sum[0]) + float32(sum[1])/256.0
+	vec[511] = float32(sum[2]) + 0.5
+	vec[512] = float32(sum[3]) + 0.25
+	vec[1023] = float32(sum[4]) + 0.125
+	return vec
+}
+
+func newRecordingEmbedder(seen *[][]string) *mockEmbedder {
+	return &mockEmbedder{embedFunc: func(_ context.Context, texts []string) ([][]float32, error) {
+		*seen = append(*seen, append([]string(nil), texts...))
+		vectors := make([][]float32, len(texts))
+		for i, text := range texts {
+			vectors[i] = deterministicTestVector(text)
+		}
+		return vectors, nil
+	}}
+}
+
+func decodeFloatEmbedding(t *testing.T, obj embed.EmbeddingObj) []float32 {
+	t.Helper()
+	raw, ok := obj.Embedding.([]interface{})
+	require.True(t, ok, "expected []interface{} embedding, got %T", obj.Embedding)
+	out := make([]float32, len(raw))
+	for i, v := range raw {
+		f, ok := v.(float64)
+		require.True(t, ok, "expected float64 at index %d, got %T", i, v)
+		out[i] = float32(f)
+	}
+	return out
+}
+
+func TestCreateEmbeddingPartialHit128DeduplicatesSortsAndPreservesOrder(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cachedTexts, inputs := buildPartialHit128TestInputs()
+
+	mockCache := &mockEmbeddingCache{}
+	for _, text := range cachedTexts {
+		mockCache.Set(context.Background(), text, 1024, deterministicTestVector(text))
+	}
+	mockCache.setCalls = 0
+
+	var seen [][]string
+	embedder := newRecordingEmbedder(&seen)
+	handler := NewEmbeddingsHandler(embedder, mockCache, testModelName, testLogger())
+	router := gin.New()
+	router.POST(testEmbeddingsPath, handler.CreateEmbedding)
+
+	body, err := json.Marshal(testEmbeddingsPayload{Model: testModelName, Input: inputs})
+	require.NoError(t, err)
+
+	w := postJSON(router, testEmbeddingsPath, string(body))
+	require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	require.Equal(t, cacheMiss, w.Header().Get(HeaderCache))
+	require.Equal(t, 1, mockCache.getManyCalls, "expected single whole-request GetManyIfPresent")
+	require.Equal(t, 0, mockCache.getIfPresentCalls)
+	require.Equal(t, 1, embedder.calls, "expected single TEI Embed call for 18 unique misses")
+	require.Equal(t, 1, mockCache.setManyCalls, "expected single SetMany backfill call")
+	require.Equal(t, 0, mockCache.setCalls, "expected no per-item Set calls")
+
+	require.Len(t, seen, 1)
+	require.Len(t, seen[0], 18)
+	for i := 1; i < len(seen[0]); i++ {
+		assert.LessOrEqual(t, len(seen[0][i-1]), len(seen[0][i]), "misses must be sorted by byte length")
+	}
+
+	var resp embed.EmbeddingsResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Len(t, resp.Data, len(inputs))
+
+	wantTokens := 0
+	for i, text := range inputs {
+		wantTokens += len(text) / 4
+		assert.Equal(t, i, resp.Data[i].Index)
+		gotVec := decodeFloatEmbedding(t, resp.Data[i])
+		assert.Equal(t, deterministicTestVector(text), gotVec, "slot %d mismatch for %q", i, text)
+	}
+	assert.Equal(t, wantTokens, resp.Usage.PromptTokens)
+	assert.Equal(t, wantTokens, resp.Usage.TotalTokens)
+
+	// Repeat request should be a 100% cache hit with zero extra Embed calls.
+	w2 := postJSON(router, testEmbeddingsPath, string(body))
+	require.Equal(t, http.StatusOK, w2.Code)
+	assert.Equal(t, cacheHit, w2.Header().Get(HeaderCache))
+	assert.Equal(t, 1, embedder.calls)
+	assert.Equal(t, w.Body.Bytes(), w2.Body.Bytes())
+}
+
+func buildPartialHit128TestInputs() (cachedTexts, inputs []string) {
+	cachedTexts = make([]string, 100)
+	for i := range cachedTexts {
+		cachedTexts[i] = fmt.Sprintf("cached-doc-%03d", i)
+	}
+	uniqueMisses := make([]string, 18)
+	for i := range uniqueMisses {
+		uniqueMisses[i] = fmt.Sprintf("miss-%02d-", i) + strings.Repeat("m", (18-i)*17)
+	}
+	allMisses := make([]string, 0, 28)
+	allMisses = append(allMisses, uniqueMisses...)
+	allMisses = append(allMisses, uniqueMisses[:10]...)
+
+	inputs = make([]string, 0, 128)
+	cachedIdx := 0
+	for chunk := 0; chunk < 4; chunk++ {
+		for i := 0; i < 25; i++ {
+			inputs = append(inputs, cachedTexts[cachedIdx])
+			cachedIdx++
+		}
+		for m := 0; m < 7; m++ {
+			inputs = append(inputs, allMisses[m*4+chunk])
+		}
+	}
+	return cachedTexts, inputs
+}
+
+func TestCreateEmbeddingHitMissByteForByteIdentity(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	combos := []struct {
+		name           string
+		dims           int
+		encodingFormat string
+	}{
+		{name: "float_1024", dims: 1024, encodingFormat: embed.EncodingFormatFloat},
+		{name: "float_512", dims: 512, encodingFormat: embed.EncodingFormatFloat},
+		{name: "base64_1024", dims: 1024, encodingFormat: embed.EncodingFormatBase64},
+		{name: "base64_512", dims: 512, encodingFormat: embed.EncodingFormatBase64},
+	}
+
+	const (
+		longInputText   = "longer input text here"
+		mediumInputText = "medium text"
+		shortInputText  = "short"
+	)
+	inputs := []string{longInputText, shortInputText, longInputText, mediumInputText, shortInputText}
+
+	for _, tc := range combos {
+		t.Run(tc.name, func(t *testing.T) {
+			local := fdcache.NewLocalCache(64, 0)
+			t.Cleanup(func() { _ = local.Close() })
+			tiered := fdcache.NewTieredCacheWithLogger(local, nil, time.Hour, testLogger())
+
+			var seen [][]string
+			embedder := newRecordingEmbedder(&seen)
+			handler := NewEmbeddingsHandler(embedder, tiered, testModelName, testLogger())
+			router := gin.New()
+			router.POST(testEmbeddingsPath, handler.CreateEmbedding)
+
+			payload, err := json.Marshal(testEmbeddingsPayload{
+				Model:          testModelName,
+				Input:          inputs,
+				Dimensions:     tc.dims,
+				EncodingFormat: tc.encodingFormat,
+			})
+			require.NoError(t, err)
+
+			first := postJSON(router, testEmbeddingsPath, string(payload))
+			require.Equal(t, http.StatusOK, first.Code, "body=%s", first.Body.String())
+			require.Equal(t, cacheMiss, first.Header().Get(HeaderCache))
+			require.Equal(t, 1, embedder.calls)
+			require.Equal(t, [][]string{{shortInputText, mediumInputText, longInputText}}, seen)
+
+			second := postJSON(router, testEmbeddingsPath, string(payload))
+			require.Equal(t, http.StatusOK, second.Code, "body=%s", second.Body.String())
+			require.Equal(t, cacheHit, second.Header().Get(HeaderCache))
+			require.Equal(t, 1, embedder.calls)
+
+			assert.Equal(t, first.Body.Bytes(), second.Body.Bytes(), "cache hit body must match cache miss byte-for-byte")
+			assert.Equal(t, sha256.Sum256(first.Body.Bytes()), sha256.Sum256(second.Body.Bytes()), "SHA-256 ETag digest must match across miss and hit")
+		})
+	}
+}
+
+func TestCreateEmbeddingMultiChunkMissAndPartialFailure(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	inputs := make([]string, 70)
+	for i := range inputs {
+		inputs[i] = fmt.Sprintf("chunk-item-%02d-", i) + strings.Repeat("z", (70-i)*5)
+	}
+	payload, err := json.Marshal(testEmbeddingsPayload{Model: testModelName, Input: inputs})
+	require.NoError(t, err)
+
+	t.Run("splits_70_unique_misses_into_32_32_6", func(t *testing.T) {
+		mockCache := &mockEmbeddingCache{}
+		var seen [][]string
+		embedder := newRecordingEmbedder(&seen)
+		handler := NewEmbeddingsHandler(embedder, mockCache, testModelName, testLogger())
+		router := gin.New()
+		router.POST(testEmbeddingsPath, handler.CreateEmbedding)
+
+		w := postJSON(router, testEmbeddingsPath, string(payload))
+		require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+		require.Equal(t, 1, mockCache.getManyCalls)
+		require.Equal(t, 3, embedder.calls)
+		require.Equal(t, 3, mockCache.setManyCalls)
+		require.Equal(t, 0, mockCache.setCalls)
+		require.Equal(t, []int{32, 32, 6}, []int{len(seen[0]), len(seen[1]), len(seen[2])})
+
+		var resp embed.EmbeddingsResponse
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		require.Len(t, resp.Data, 70)
+		for i, text := range inputs {
+			assert.Equal(t, deterministicTestVector(text), decodeFloatEmbedding(t, resp.Data[i]))
+		}
+	})
+
+	t.Run("chunk_2_failure_preserves_chunk_1_backfill", func(t *testing.T) {
+		mockCache := &mockEmbeddingCache{}
+		var seen [][]string
+		embedder := &mockEmbedder{embedFunc: func(_ context.Context, texts []string) ([][]float32, error) {
+			seen = append(seen, append([]string(nil), texts...))
+			if len(seen) == 2 {
+				return nil, errors.New("backend chunk 2 failed")
+			}
+			vectors := make([][]float32, len(texts))
+			for i, text := range texts {
+				vectors[i] = deterministicTestVector(text)
+			}
+			return vectors, nil
+		}}
+		handler := NewEmbeddingsHandler(embedder, mockCache, testModelName, testLogger())
+		router := gin.New()
+		router.POST(testEmbeddingsPath, handler.CreateEmbedding)
+
+		w := postJSON(router, testEmbeddingsPath, string(payload))
+		require.Equal(t, http.StatusInternalServerError, w.Code, "body=%s", w.Body.String())
+		var errResp ErrorResponse
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &errResp))
+		assert.Equal(t, CodeInternalError, errResp.Error.Code)
+		assert.Equal(t, "embedding generation failed", errResp.Error.Message)
+
+		assert.Equal(t, 2, embedder.calls, "must stop after chunk 2 error without dispatching chunk 3")
+		assert.Equal(t, 1, mockCache.setManyCalls, "chunk 1 must be backfilled before chunk 2 fails")
+		require.Len(t, seen, 2)
+		for _, text := range seen[0] {
+			_, ok := mockCache.GetIfPresent(context.Background(), text, 1024)
+			assert.True(t, ok, "chunk 1 text %q should already be cached", text)
+		}
+		for _, text := range seen[1] {
+			_, ok := mockCache.GetIfPresent(context.Background(), text, 1024)
+			assert.False(t, ok, "failed chunk 2 text %q must not be cached", text)
+		}
+	})
+
+	t.Run("count_mismatch_returns_distinct_message", func(t *testing.T) {
+		mockCache := &mockEmbeddingCache{}
+		embedder := &mockEmbedder{embedFunc: func(_ context.Context, texts []string) ([][]float32, error) {
+			return [][]float32{deterministicTestVector(texts[0])}, nil
+		}}
+		handler := NewEmbeddingsHandler(embedder, mockCache, testModelName, testLogger())
+		router := gin.New()
+		router.POST(testEmbeddingsPath, handler.CreateEmbedding)
+
+		w := postJSON(router, testEmbeddingsPath, `{"model":"test","input":["one","two"]}`)
+		require.Equal(t, http.StatusInternalServerError, w.Code)
+		var errResp ErrorResponse
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &errResp))
+		assert.Equal(t, CodeInternalError, errResp.Error.Code)
+		assert.Equal(t, "embedding generation failed: model returned wrong count", errResp.Error.Message)
+		assert.Equal(t, 0, mockCache.setManyCalls)
+	})
+}
+
+func TestCreateEmbeddingEmptyStringAndStableEqualLengthOrder(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	mockCache := &mockEmbeddingCache{}
+	var seen [][]string
+	embedder := newRecordingEmbedder(&seen)
+	handler := NewEmbeddingsHandler(embedder, mockCache, testModelName, testLogger())
+	router := gin.New()
+	router.POST(testEmbeddingsPath, handler.CreateEmbedding)
+
+	inputs := []string{"", "bb", "long-text", "", "aa", "cc", "bb"}
+	payload, err := json.Marshal(testEmbeddingsPayload{Model: testModelName, Input: inputs})
+	require.NoError(t, err)
+
+	w := postJSON(router, testEmbeddingsPath, string(payload))
+	require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	require.Equal(t, 1, embedder.calls)
+	require.Equal(t, 1, mockCache.setManyCalls)
+	// Stable byte-length sort: "" (0), then equal-length "bb", "aa", "cc" in first-seen order, then "long-text" (9).
+	require.Equal(t, [][]string{{"", "bb", "aa", "cc", "long-text"}}, seen)
+
+	var resp embed.EmbeddingsResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Len(t, resp.Data, len(inputs))
+	for i, text := range inputs {
+		assert.Equal(t, deterministicTestVector(text), decodeFloatEmbedding(t, resp.Data[i]))
+	}
+}
+
+func TestTruncateEmbeddingCapClips512View(t *testing.T) {
+	full := make([]float32, 1024)
+	full[511] = 11.5
+	full[512] = 42.25
+
+	short := truncateEmbedding(full, 512)
+	require.Len(t, short, 512)
+	require.Equal(t, 512, cap(short), "512-d view must be cap-clipped so append cannot mutate index 512")
+
+	short = append(short, 999.0)
+	assert.Equal(t, float32(999.0), short[512])
+	assert.Equal(t, float32(42.25), full[512], "appending to truncated view must not mutate backing canonical slice")
+}
+
+func TestCreateBatchEmbeddingsDeduplicatesAndSortsMisses(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	mockCache := &mockEmbeddingCache{}
+	mockCache.Set(context.Background(), "cached", 1024, deterministicTestVector("cached"))
+	mockCache.setCalls = 0
+
+	var seen [][]string
+	embedder := newRecordingEmbedder(&seen)
+	handler := NewBatchHandler(embedder, mockCache, testModelName, testLogger())
+	router := gin.New()
+	router.POST(testBatchPath, handler.CreateBatchEmbeddings)
+
+	w := postJSON(router, testBatchPath, `{"inputs":["longer-text","cached","short","longer-text"]}`)
+	require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	assert.Equal(t, 1, mockCache.getManyCalls)
+	assert.Equal(t, 1, embedder.calls)
+	assert.Equal(t, 1, mockCache.setManyCalls)
+	assert.Equal(t, 0, mockCache.setCalls)
+	assert.Equal(t, [][]string{{"short", "longer-text"}}, seen)
+
+	var resp embed.BatchEmbeddingsResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Equal(t, 4, resp.Count)
+	require.Len(t, resp.Embeddings, 4)
+	assert.Equal(t, resp.Embeddings[0], resp.Embeddings[3], "duplicate inputs must produce identical base64 vectors")
 }
