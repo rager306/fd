@@ -1,9 +1,12 @@
 package cache
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -285,5 +288,192 @@ func TestRedisCacheOptionsFromEnvNamespace(t *testing.T) {
 	}
 	if opts.Namespace.ModelID == "" || opts.Namespace.TokenizerVersion == "" || opts.Namespace.ChunkingVersion == "" {
 		t.Fatalf("namespace fields not populated: %+v", opts.Namespace)
+	}
+}
+
+func seedCanonicalRedisTexts(t *testing.T, srv *fakeRESPServer, rc *RedisCache, total int) []string {
+	t.Helper()
+	texts := make([]string, total)
+	for i := 0; i < total; i++ {
+		texts[i] = fmt.Sprintf("chunk-text-%03d", i)
+		blob, err := marshalEmbedding(makeTestVector(testCanonicalDim, float32(i)), testCanonicalDim)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		srv.SetRaw(rc.key(texts[i], testCanonicalDim), blob)
+	}
+	srv.ResetCommands()
+	return texts
+}
+
+func assertMGetChunks(t *testing.T, cmds [][]string, wantChunkLens []int) {
+	t.Helper()
+	if len(cmds) != len(wantChunkLens) {
+		t.Fatalf("MGET commands = %d, want %d", len(cmds), len(wantChunkLens))
+	}
+	for i, wantLen := range wantChunkLens {
+		if cmds[i][0] != respCmdMGet {
+			t.Fatalf("cmd[%d] = %q, want %s", i, cmds[i][0], respCmdMGet)
+		}
+		if gotLen := len(cmds[i]) - 1; gotLen != wantLen {
+			t.Fatalf("MGET chunk %d keys = %d, want %d", i, gotLen, wantLen)
+		}
+		for _, k := range cmds[i][1:] {
+			if !strings.HasSuffix(k, ":d1024") {
+				t.Fatalf("MGET key %q should use canonical :d1024 suffix", k)
+			}
+		}
+	}
+}
+
+func TestRedisCache_GetMany_ChunksAt128AndFailsFastWithPartialHits(t *testing.T) {
+	ctx := context.Background()
+	srv := newFakeRESPServer(t)
+	rc, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions(testRedisPrefix, 2))
+	if err != nil {
+		t.Fatalf("new cache: %v", err)
+	}
+	defer closeRedisCache(t, rc)
+
+	const total = 300
+	texts := seedCanonicalRedisTexts(t, srv, rc, total)
+
+	hits, err := rc.GetMany(ctx, texts, 512)
+	if err != nil {
+		t.Fatalf("GetMany full hit error: %v", err)
+	}
+	if len(hits) != total {
+		t.Fatalf("hits = %d, want %d", len(hits), total)
+	}
+	assertMGetChunks(t, srv.Commands(), []int{128, 128, 44})
+
+	// Fail chunk 2 and ensure chunk 3 is skipped while chunk 1's 128 hits survive.
+	srv.ResetCommands()
+	var mgetCount atomic.Int32
+	srv.SetHandler(func(cmd []string) ([]byte, bool) {
+		if cmd[0] == respCmdMGet && mgetCount.Add(1) == 2 {
+			return []byte("-ERR simulated chunk2 error\r\n"), true
+		}
+		return nil, false
+	})
+
+	partialHits, err := rc.GetMany(ctx, texts, testCanonicalDim)
+	if err == nil {
+		t.Fatal("expected error when chunk 2 fails")
+	}
+	if len(partialHits) != 128 {
+		t.Fatalf("partialHits = %d, want 128 from chunk 1", len(partialHits))
+	}
+	if gotCmds := len(srv.Commands()); gotCmds != 2 {
+		t.Fatalf("MGET commands after chunk 2 error = %d, want 2 (fail-fast)", gotCmds)
+	}
+}
+
+func TestRedisCache_Delete_EvictsBoth1024AndLegacy512Keys(t *testing.T) {
+	ctx := context.Background()
+	srv := newFakeRESPServer(t)
+	rc, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions(testRedisPrefix, 2))
+	if err != nil {
+		t.Fatalf("new cache: %v", err)
+	}
+	defer closeRedisCache(t, rc)
+
+	k1024 := rc.key("legacy-delete-target", 1024)
+	k512 := rc.key("legacy-delete-target", 512)
+	srv.SetRaw(k1024, []byte("v1024"))
+	srv.SetRaw(k512, []byte("v512"))
+	srv.ResetCommands()
+
+	if err := rc.Delete(ctx, "legacy-delete-target", 512); err != nil {
+		t.Fatalf("Delete error: %v", err)
+	}
+
+	cmds := srv.Commands()
+	if len(cmds) != 1 || cmds[0][0] != respCmdDel {
+		t.Fatalf("commands = %v, want single DEL", cmds)
+	}
+	if len(cmds[0])-1 != 2 {
+		t.Fatalf("DEL arg count = %d, want 2 (%v)", len(cmds[0])-1, cmds[0])
+	}
+	if _, ok := srv.GetRaw(k1024); ok {
+		t.Fatal(":d1024 key was not deleted")
+	}
+	if _, ok := srv.GetRaw(k512); ok {
+		t.Fatal("legacy :d512 key was not deleted")
+	}
+}
+
+func TestRedisCache_SetMany_PipelinesCanonical1024Entries(t *testing.T) {
+	ctx := context.Background()
+	srv := newFakeRESPServer(t)
+	rc, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions(testRedisPrefix, 1))
+	if err != nil {
+		t.Fatalf("new cache: %v", err)
+	}
+	defer closeRedisCache(t, rc)
+
+	const count = 32
+	texts := make([]string, count+1)
+	embs := make([][]float32, count+1)
+	for i := 0; i < count; i++ {
+		texts[i] = fmt.Sprintf("setmany-%02d", i)
+		embs[i] = makeTestVector(testCanonicalDim, float32(i+1))
+	}
+	// Non-1024 entry must be skipped without breaking the pipeline.
+	texts[count] = "non-canonical"
+	embs[count] = makeTestVector(512, 99)
+
+	srv.ResetCommands()
+	srv.RequirePipelinedSets(count)
+	if err := rc.SetMany(ctx, texts, embs); err != nil {
+		t.Fatalf("SetMany error: %v", err)
+	}
+	cmds := srv.Commands()
+	if len(cmds) != count {
+		t.Fatalf("SET commands = %d, want %d", len(cmds), count)
+	}
+	for _, cmd := range cmds {
+		if cmd[0] != respCmdSet {
+			t.Fatalf("unexpected command %q, want %s", cmd[0], respCmdSet)
+		}
+		if !strings.HasSuffix(cmd[1], ":d1024") {
+			t.Fatalf("key %q should end with :d1024", cmd[1])
+		}
+	}
+
+	srv.RequirePipelinedSets(0)
+	hits, err := rc.GetMany(ctx, texts, 1024)
+	if err != nil {
+		t.Fatalf("GetMany error: %v", err)
+	}
+	if len(hits) != count {
+		t.Fatalf("hits = %d, want %d", len(hits), count)
+	}
+	if _, ok := hits[count]; ok {
+		t.Fatal("non-canonical 512d vector should not have been stored by SetMany")
+	}
+}
+
+func TestRedisCache_GetMany_StopsOnCanceledContext(t *testing.T) {
+	srv := newFakeRESPServer(t)
+	rc, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions(testRedisPrefix, 2))
+	if err != nil {
+		t.Fatalf("new cache: %v", err)
+	}
+	defer closeRedisCache(t, rc)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	srv.ResetCommands()
+
+	hits, err := rc.GetMany(ctx, []string{"a", "b"}, 1024)
+	if err == nil {
+		t.Fatal("expected context canceled error")
+	}
+	if len(hits) != 0 {
+		t.Fatalf("hits = %d, want 0", len(hits))
+	}
+	if got := len(srv.Commands()); got != 0 {
+		t.Fatalf("commands sent on canceled context = %d, want 0", got)
 	}
 }

@@ -2,10 +2,8 @@ package main
 
 import (
 	"context"
-	"encoding/binary"
 	"io"
 	"log/slog"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -33,18 +31,13 @@ func newLocalVectorCache(maxSize int, metrics *observability.Metrics) *localVect
 }
 
 func (c *localVectorCache) GetIfPresent(ctx context.Context, key string, dim int) ([]float32, bool) {
-	data, ok := c.local.Get(ctx, key)
-	if !ok {
-		c.observeCacheResult("miss")
-		return nil, false
-	}
-	vec, ok := decodeTestVector(data, dim)
-	if !ok {
+	vec, ok := c.local.Get(ctx, cache.TextDigest(key))
+	if !ok || dim <= 0 || len(vec) < dim {
 		c.observeCacheResult("miss")
 		return nil, false
 	}
 	c.observeCacheResult("hit")
-	return vec, true
+	return vec[:dim:dim], true
 }
 
 func (c *localVectorCache) GetManyIfPresent(ctx context.Context, keys []string, dim int) map[int][]float32 {
@@ -58,7 +51,16 @@ func (c *localVectorCache) GetManyIfPresent(ctx context.Context, keys []string, 
 }
 
 func (c *localVectorCache) Set(ctx context.Context, key string, _ int, emb []float32) {
-	c.local.Set(ctx, key, encodeTestVector(emb), testVectorCacheTTL)
+	cp := make([]float32, len(emb))
+	copy(cp, emb)
+	c.local.Set(ctx, cache.TextDigest(key), cp, testVectorCacheTTL)
+}
+
+func (c *localVectorCache) SetMany(ctx context.Context, keys []string, dim int, embs [][]float32) {
+	n := min(len(keys), len(embs))
+	for i := 0; i < n; i++ {
+		c.Set(ctx, keys[i], dim, embs[i])
+	}
 }
 
 func (c *localVectorCache) GetOrLoad(ctx context.Context, key string, dim int, loader func(context.Context) ([]float32, error)) ([]float32, error) {
@@ -70,6 +72,9 @@ func (c *localVectorCache) GetOrLoad(ctx context.Context, key string, dim int, l
 		return nil, err
 	}
 	c.Set(ctx, key, dim, vec)
+	if dim > 0 && len(vec) >= dim {
+		return vec[:dim:dim], nil
+	}
 	return vec, nil
 }
 
@@ -79,25 +84,6 @@ func (c *localVectorCache) observeCacheResult(result string) {
 	if c.metrics != nil {
 		c.metrics.ObserveCacheResult(result)
 	}
-}
-
-func encodeTestVector(vec []float32) []byte {
-	data := make([]byte, 4*len(vec))
-	for i, v := range vec {
-		binary.LittleEndian.PutUint32(data[i*4:], math.Float32bits(v))
-	}
-	return data
-}
-
-func decodeTestVector(data []byte, dim int) ([]float32, bool) {
-	if len(data) != 4*dim {
-		return nil, false
-	}
-	vec := make([]float32, dim)
-	for i := range vec {
-		vec[i] = math.Float32frombits(binary.LittleEndian.Uint32(data[i*4:]))
-	}
-	return vec, true
 }
 
 func TestFdV2CacheMissThenHit(t *testing.T) {

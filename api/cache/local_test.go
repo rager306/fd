@@ -3,7 +3,6 @@ package cache
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -27,8 +26,10 @@ func TestLocalCacheFlushRemovesAllEntries(t *testing.T) {
 		}
 	}()
 	ctx := context.Background()
-	c.Set(ctx, "a", []byte{1}, time.Minute)
-	c.Set(ctx, "b", []byte{2}, time.Minute)
+	ka := TextDigest("a")
+	kb := TextDigest("b")
+	c.Set(ctx, ka, []float32{1}, time.Minute)
+	c.Set(ctx, kb, []float32{2}, time.Minute)
 	if c.currentSize() != 2 {
 		t.Fatalf("size before flush = %d, want 2", c.currentSize())
 	}
@@ -36,7 +37,7 @@ func TestLocalCacheFlushRemovesAllEntries(t *testing.T) {
 	if c.currentSize() != 0 {
 		t.Fatalf("size after flush = %d, want 0", c.currentSize())
 	}
-	if _, ok := c.Get(ctx, "a"); ok {
+	if _, ok := c.Get(ctx, ka); ok {
 		t.Fatal("key a survived flush")
 	}
 }
@@ -49,8 +50,8 @@ func TestLocalCacheSizeReportsCurrentEntries(t *testing.T) {
 		}
 	}()
 	ctx := context.Background()
-	c.Set(ctx, "a", []byte{1}, time.Minute)
-	c.Set(ctx, "b", []byte{2}, time.Minute)
+	c.Set(ctx, TextDigest("a"), []float32{1}, time.Minute)
+	c.Set(ctx, TextDigest("b"), []float32{2}, time.Minute)
 	if got := c.Size(); got != 2 {
 		t.Fatalf("Size = %d, want 2", got)
 	}
@@ -64,6 +65,7 @@ func TestLocalCache_ConcurrentOverwriteKeepsSingleEntry(t *testing.T) {
 		}
 	}()
 	ctx := context.Background()
+	key := TextDigest("same-key")
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	for i := 0; i < 200; i++ {
@@ -71,7 +73,7 @@ func TestLocalCache_ConcurrentOverwriteKeepsSingleEntry(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			c.Set(ctx, "same-key", []byte{1}, time.Minute)
+			c.Set(ctx, key, []float32{1}, time.Minute)
 		}()
 	}
 	close(start)
@@ -80,18 +82,20 @@ func TestLocalCache_ConcurrentOverwriteKeepsSingleEntry(t *testing.T) {
 	if c.currentSize() != 1 {
 		t.Fatalf("size=%d, want 1 after concurrent overwrites", c.currentSize())
 	}
-	if _, ok := c.Get(ctx, "same-key"); !ok {
+	if _, ok := c.Get(ctx, key); !ok {
 		t.Fatal("expected same-key to be retained")
 	}
 }
 
 func TestLocalCache_SetAndGet(t *testing.T) {
 	c := NewLocalCache(1000, 30*time.Second)
+	t.Cleanup(func() { _ = c.Close() })
 	ctx := context.Background()
+	key := TextDigest("key1")
 
-	c.Set(ctx, "key1", []byte{1, 2, 3}, 10*time.Second)
+	c.Set(ctx, key, []float32{1, 2, 3}, 10*time.Second)
 
-	got, ok := c.Get(ctx, "key1")
+	got, ok := c.Get(ctx, key)
 	if !ok {
 		t.Fatal("expected to find key1")
 	}
@@ -102,12 +106,14 @@ func TestLocalCache_SetAndGet(t *testing.T) {
 
 func TestLocalCache_TTLExpired(t *testing.T) {
 	c := NewLocalCache(1000, time.Millisecond)
+	t.Cleanup(func() { _ = c.Close() })
 	ctx := context.Background()
+	key := TextDigest("key1")
 
-	c.Set(ctx, "key1", []byte{1}, 1*time.Millisecond)
+	c.Set(ctx, key, []float32{1}, 1*time.Millisecond)
 	time.Sleep(10 * time.Millisecond)
 
-	_, ok := c.Get(ctx, "key1")
+	_, ok := c.Get(ctx, key)
 	if ok {
 		t.Error("expected key to be expired")
 	}
@@ -115,13 +121,15 @@ func TestLocalCache_TTLExpired(t *testing.T) {
 
 func TestLocalCache_SetRefreshesExistingValueAndTTL(t *testing.T) {
 	c := NewLocalCache(1000, time.Minute)
+	t.Cleanup(func() { _ = c.Close() })
 	ctx := context.Background()
+	key := TextDigest("key1")
 
-	c.Set(ctx, "key1", []byte{1}, 1*time.Millisecond)
-	c.Set(ctx, "key1", []byte{2, 3}, time.Minute)
+	c.Set(ctx, key, []float32{1}, 1*time.Millisecond)
+	c.Set(ctx, key, []float32{2, 3}, time.Minute)
 	time.Sleep(10 * time.Millisecond)
 
-	got, ok := c.Get(ctx, "key1")
+	got, ok := c.Get(ctx, key)
 	if !ok {
 		t.Fatal("expected refreshed key to still exist")
 	}
@@ -135,28 +143,32 @@ func TestLocalCache_SetRefreshesExistingValueAndTTL(t *testing.T) {
 
 func TestLocalCache_EnforcesMaxSize(t *testing.T) {
 	c := NewLocalCache(2, time.Minute)
+	t.Cleanup(func() { _ = c.Close() })
 	ctx := context.Background()
 
-	c.Set(ctx, "key1", []byte{1}, time.Minute)
-	c.Set(ctx, "key2", []byte{2}, time.Minute)
-	c.Set(ctx, "key3", []byte{3}, time.Minute)
+	c.Set(ctx, TextDigest("key1"), []float32{1}, time.Minute)
+	c.Set(ctx, TextDigest("key2"), []float32{2}, time.Minute)
+	k3 := TextDigest("key3")
+	c.Set(ctx, k3, []float32{3}, time.Minute)
 
 	if c.currentSize() > 2 {
 		t.Fatalf("size=%d, want <= 2", c.currentSize())
 	}
-	if _, ok := c.Get(ctx, "key3"); !ok {
+	if _, ok := c.Get(ctx, k3); !ok {
 		t.Fatal("expected newest key to be retained")
 	}
 }
 
 func TestLocalCache_Delete(t *testing.T) {
 	c := NewLocalCache(1000, time.Minute)
+	t.Cleanup(func() { _ = c.Close() })
 	ctx := context.Background()
+	key := TextDigest("key1")
 
-	c.Set(ctx, "key1", []byte{1}, time.Minute)
-	c.Delete(ctx, "key1")
+	c.Set(ctx, key, []float32{1}, time.Minute)
+	c.Delete(ctx, key)
 
-	_, ok := c.Get(ctx, "key1")
+	_, ok := c.Get(ctx, key)
 	if ok {
 		t.Error("expected cache miss after delete")
 	}
@@ -164,9 +176,10 @@ func TestLocalCache_Delete(t *testing.T) {
 
 func TestLocalCache_NotFound(t *testing.T) {
 	c := NewLocalCache(1000, time.Minute)
+	t.Cleanup(func() { _ = c.Close() })
 	ctx := context.Background()
 
-	_, ok := c.Get(ctx, "nonexistent")
+	_, ok := c.Get(ctx, TextDigest("nonexistent"))
 	if ok {
 		t.Error("expected cache miss for nonexistent key")
 	}
@@ -186,7 +199,7 @@ func TestLocalCacheReportsCapacityEvictions(t *testing.T) {
 
 	ctx := context.Background()
 	for _, key := range []string{"k1", "k2", "k3", "k4", "k5"} {
-		c.Set(ctx, key, []byte("value"), time.Minute)
+		c.Set(ctx, TextDigest(key), []float32{1, 2}, time.Minute)
 	}
 
 	evicted := 0
@@ -240,7 +253,7 @@ func TestLocalCacheSetJittersExpiry(t *testing.T) {
 	ctx := context.Background()
 	before := time.Now()
 	for i := 0; i < entries; i++ {
-		c.Set(ctx, fmt.Sprintf("k%d", i), []byte{1}, ttl)
+		c.Set(ctx, TextDigest(fmt.Sprintf("k%d", i)), []float32{1}, ttl)
 	}
 	after := time.Now()
 
@@ -251,7 +264,7 @@ func TestLocalCacheSetJittersExpiry(t *testing.T) {
 	for key, elem := range c.data {
 		e := elem.Value.(*l1Entry)
 		if e.expiresAt.Before(low) || e.expiresAt.After(high) {
-			t.Fatalf("%s expiresAt = %s, want within [%s, %s]", key, e.expiresAt, low, high)
+			t.Fatalf("%x expiresAt = %s, want within [%s, %s]", key, e.expiresAt, low, high)
 		}
 		expiries[e.expiresAt] = struct{}{}
 	}
@@ -269,13 +282,14 @@ func TestLocalCacheWithoutObserverStillEvicts(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	c.Set(ctx, "k1", []byte("value"), time.Minute)
-	c.Set(ctx, "k2", []byte("value"), time.Minute)
+	c.Set(ctx, TextDigest("k1"), []float32{1}, time.Minute)
+	k2 := TextDigest("k2")
+	c.Set(ctx, k2, []float32{2}, time.Minute)
 
 	if got := c.Size(); got != 1 {
 		t.Fatalf("Size() = %d, want 1", got)
 	}
-	if _, ok := c.Get(ctx, "k2"); !ok {
+	if _, ok := c.Get(ctx, k2); !ok {
 		t.Fatal("most recently written entry was dropped")
 	}
 }
@@ -289,21 +303,22 @@ func TestLocalCache_LRUOrderEvictsLeastRecentlyUsed(t *testing.T) {
 	})
 	ctx := context.Background()
 
-	c.Set(ctx, "a", []byte("1"), time.Minute)
-	c.Set(ctx, "b", []byte("1"), time.Minute)
-	c.Set(ctx, "c", []byte("1"), time.Minute)
+	ka, kb, kc, kd := TextDigest("a"), TextDigest("b"), TextDigest("c"), TextDigest("d")
+	c.Set(ctx, ka, []float32{1}, time.Minute)
+	c.Set(ctx, kb, []float32{1}, time.Minute)
+	c.Set(ctx, kc, []float32{1}, time.Minute)
 	// Recency order is now c, b, a. Touching a makes b the oldest entry.
-	if _, ok := c.Get(ctx, "a"); !ok {
+	if _, ok := c.Get(ctx, ka); !ok {
 		t.Fatal("expected a to be present")
 	}
-	c.Set(ctx, "d", []byte("1"), time.Minute)
+	c.Set(ctx, kd, []float32{1}, time.Minute)
 
-	if _, ok := c.Get(ctx, "b"); ok {
+	if _, ok := c.Get(ctx, kb); ok {
 		t.Fatal("b should have been evicted as least recently used")
 	}
-	for _, key := range []string{"a", "c", "d"} {
+	for _, key := range [][32]byte{ka, kc, kd} {
 		if _, ok := c.Get(ctx, key); !ok {
-			t.Fatalf("%s should have survived eviction", key)
+			t.Fatalf("%x should have survived eviction", key)
 		}
 	}
 	assertLocalCacheAccounting(t, c)
@@ -318,23 +333,24 @@ func TestLocalCache_KeepsHotKeyUnderInsertPressure(t *testing.T) {
 	})
 	ctx := context.Background()
 
-	c.Set(ctx, "hot", []byte("hot"), time.Minute)
+	hot := TextDigest("hot")
+	c.Set(ctx, hot, []float32{1}, time.Minute)
 	for i := 0; i < 200; i++ {
-		if _, ok := c.Get(ctx, "hot"); !ok {
+		if _, ok := c.Get(ctx, hot); !ok {
 			t.Fatalf("hot key evicted after %d cold inserts", i)
 		}
-		c.Set(ctx, fmt.Sprintf("cold-%d", i), []byte("cold"), time.Minute)
+		c.Set(ctx, TextDigest(fmt.Sprintf("cold-%d", i)), []float32{2}, time.Minute)
 	}
-	if _, ok := c.Get(ctx, "hot"); !ok {
+	if _, ok := c.Get(ctx, hot); !ok {
 		t.Fatal("hot key evicted at the end of the run")
 	}
 	assertLocalCacheAccounting(t, c)
 }
 
 func TestLocalCache_MaxBytesEvictsLeastRecentlyUsed(t *testing.T) {
-	// Every key is one byte and every value is four bytes, so one entry
-	// accounts for five payload bytes and the budget holds three entries.
-	c := NewLocalCacheWithBudget(0, 15, 0)
+	// Every digest key is 32 bytes and every 4-float vector is 16 bytes, so one
+	// entry accounts for 48 payload bytes and a 144-byte budget holds 3 entries.
+	c := NewLocalCacheWithBudget(0, 144, 0)
 	t.Cleanup(func() {
 		if err := c.Close(); err != nil {
 			t.Errorf("Close() returned error: %v", err)
@@ -342,40 +358,41 @@ func TestLocalCache_MaxBytesEvictsLeastRecentlyUsed(t *testing.T) {
 	})
 	ctx := context.Background()
 
-	c.Set(ctx, "a", []byte("1111"), time.Minute)
-	c.Set(ctx, "b", []byte("1111"), time.Minute)
-	c.Set(ctx, "c", []byte("1111"), time.Minute)
-	if c.bytes != 15 {
-		t.Fatalf("bytes = %d, want 15", c.bytes)
+	ka, kb, kc, kd, ke := TextDigest("a"), TextDigest("b"), TextDigest("c"), TextDigest("d"), TextDigest("e")
+	c.Set(ctx, ka, []float32{1, 1, 1, 1}, time.Minute)
+	c.Set(ctx, kb, []float32{1, 1, 1, 1}, time.Minute)
+	c.Set(ctx, kc, []float32{1, 1, 1, 1}, time.Minute)
+	if c.bytes != 144 {
+		t.Fatalf("bytes = %d, want 144", c.bytes)
 	}
 
-	c.Set(ctx, "d", []byte("2222"), time.Minute)
-	if _, ok := c.Get(ctx, "a"); ok {
+	c.Set(ctx, kd, []float32{2, 2, 2, 2}, time.Minute)
+	if _, ok := c.Get(ctx, ka); ok {
 		t.Fatal("a should have been evicted to make room for d")
 	}
-	if _, ok := c.Get(ctx, "d"); !ok {
+	if _, ok := c.Get(ctx, kd); !ok {
 		t.Fatal("the entry just written was evicted")
 	}
 
 	// Touching b makes c the oldest entry before e is inserted.
-	if _, ok := c.Get(ctx, "b"); !ok {
+	if _, ok := c.Get(ctx, kb); !ok {
 		t.Fatal("expected b to be present")
 	}
-	c.Set(ctx, "e", []byte("3333"), time.Minute)
-	if _, ok := c.Get(ctx, "c"); ok {
+	c.Set(ctx, ke, []float32{3, 3, 3, 3}, time.Minute)
+	if _, ok := c.Get(ctx, kc); ok {
 		t.Fatal("c should have been evicted as least recently used")
 	}
-	if _, ok := c.Get(ctx, "e"); !ok {
+	if _, ok := c.Get(ctx, ke); !ok {
 		t.Fatal("the entry just written was evicted")
 	}
-	if c.bytes > 15 {
-		t.Fatalf("bytes = %d, want <= 15", c.bytes)
+	if c.bytes > 144 {
+		t.Fatalf("bytes = %d, want <= 144", c.bytes)
 	}
 	assertLocalCacheAccounting(t, c)
 }
 
 func TestLocalCache_MaxBytesKeepsOversizedWriteAlone(t *testing.T) {
-	c := NewLocalCacheWithBudget(0, 4, 0)
+	c := NewLocalCacheWithBudget(0, 40, 0)
 	t.Cleanup(func() {
 		if err := c.Close(); err != nil {
 			t.Errorf("Close() returned error: %v", err)
@@ -383,10 +400,11 @@ func TestLocalCache_MaxBytesKeepsOversizedWriteAlone(t *testing.T) {
 	})
 	ctx := context.Background()
 
-	// 3 key bytes + 5 value bytes exceed the budget on their own, so the
-	// write must not evict itself.
-	c.Set(ctx, "big", []byte("12345"), time.Minute)
-	if _, ok := c.Get(ctx, "big"); !ok {
+	// 32 key bytes + 16 value bytes (48) exceed the 40-byte budget on their own,
+	// so the write must not evict itself.
+	big := TextDigest("big")
+	c.Set(ctx, big, []float32{1, 2, 3, 4}, time.Minute)
+	if _, ok := c.Get(ctx, big); !ok {
 		t.Fatal("oversized entry evicted itself")
 	}
 	if c.Size() != 1 {
@@ -404,26 +422,27 @@ func TestLocalCache_TracksPayloadBytesAcrossMutations(t *testing.T) {
 	})
 	ctx := context.Background()
 
-	c.Set(ctx, "a", []byte("123"), time.Minute) // 4 payload bytes
-	c.Set(ctx, "b", []byte("12"), time.Minute)  // 3 payload bytes
-	if c.bytes != 7 {
-		t.Fatalf("bytes after inserts = %d, want 7", c.bytes)
+	ka, kb := TextDigest("a"), TextDigest("b")
+	c.Set(ctx, ka, []float32{1, 2, 3}, time.Minute) // 32 + 12 = 44 payload bytes
+	c.Set(ctx, kb, []float32{1, 2}, time.Minute)    // 32 + 8  = 40 payload bytes
+	if c.bytes != 84 {
+		t.Fatalf("bytes after inserts = %d, want 84", c.bytes)
 	}
 
-	c.Set(ctx, "a", []byte("12345"), time.Minute) // a grows to 6
-	if c.bytes != 9 {
-		t.Fatalf("bytes after grow = %d, want 9", c.bytes)
+	c.Set(ctx, ka, []float32{1, 2, 3, 4, 5}, time.Minute) // a grows to 32 + 20 = 52
+	if c.bytes != 92 {
+		t.Fatalf("bytes after grow = %d, want 92", c.bytes)
 	}
 
-	c.Set(ctx, "a", []byte("1"), time.Minute) // a shrinks to 2
-	if c.bytes != 5 {
-		t.Fatalf("bytes after shrink = %d, want 5", c.bytes)
+	c.Set(ctx, ka, []float32{1}, time.Minute) // a shrinks to 32 + 4 = 36
+	if c.bytes != 76 {
+		t.Fatalf("bytes after shrink = %d, want 76", c.bytes)
 	}
 
-	c.Delete(ctx, "a")
-	c.Delete(ctx, "missing")
-	if c.bytes != 3 {
-		t.Fatalf("bytes after delete = %d, want 3", c.bytes)
+	c.Delete(ctx, ka)
+	c.Delete(ctx, TextDigest("missing"))
+	if c.bytes != 40 {
+		t.Fatalf("bytes after delete = %d, want 40", c.bytes)
 	}
 
 	c.Flush(ctx)
@@ -442,15 +461,18 @@ func TestLocalCache_TTLExpiryUpdatesByteAccounting(t *testing.T) {
 	})
 	ctx := context.Background()
 
-	c.Set(ctx, "short", []byte("v"), time.Millisecond)
-	c.Set(ctx, "long", []byte("v"), time.Minute)
+	shortKey := TextDigest("short")
+	longKey := TextDigest("long")
+	c.Set(ctx, shortKey, []float32{1}, time.Millisecond)
+	c.Set(ctx, longKey, []float32{2}, time.Minute)
 	time.Sleep(10 * time.Millisecond)
 
-	if _, ok := c.Get(ctx, "short"); ok {
+	if _, ok := c.Get(ctx, shortKey); ok {
 		t.Fatal("expected short entry to be expired")
 	}
-	if c.bytes != int64(len("long")+1) {
-		t.Fatalf("bytes after lazy expiry = %d, want %d", c.bytes, len("long")+1)
+	const wantBytes = int64(32 + float32ByteSize)
+	if c.bytes != wantBytes {
+		t.Fatalf("bytes after lazy expiry = %d, want %d", c.bytes, wantBytes)
 	}
 	assertLocalCacheAccounting(t, c)
 }
@@ -464,7 +486,7 @@ func TestLocalCache_BackgroundEvictionRemovesExpiredEntries(t *testing.T) {
 	})
 	ctx := context.Background()
 
-	c.Set(ctx, "k", []byte("v"), time.Millisecond)
+	c.Set(ctx, TextDigest("k"), []float32{1}, time.Millisecond)
 	deadline := time.Now().Add(2 * time.Second)
 	for c.Size() != 0 {
 		if time.Now().After(deadline) {
@@ -479,7 +501,7 @@ func TestLocalCache_BackgroundEvictionRemovesExpiredEntries(t *testing.T) {
 }
 
 func TestLocalCacheReportsByteBudgetEvictions(t *testing.T) {
-	c := NewLocalCacheWithBudget(0, 10, 0)
+	c := NewLocalCacheWithBudget(0, 96, 0)
 	t.Cleanup(func() {
 		if err := c.Close(); err != nil {
 			t.Errorf("Close() returned error: %v", err)
@@ -491,7 +513,7 @@ func TestLocalCacheReportsByteBudgetEvictions(t *testing.T) {
 
 	ctx := context.Background()
 	for _, key := range []string{"a", "b", "c"} {
-		c.Set(ctx, key, make([]byte, 4), time.Minute) // 5 payload bytes each
+		c.Set(ctx, TextDigest(key), make([]float32, 4), time.Minute) // 48 payload bytes each
 	}
 	if evicted != 1 {
 		t.Fatalf("evicted %d entries, want 1", evicted)
@@ -508,16 +530,21 @@ func TestLocalCache_ConcurrentSetGetDelete(t *testing.T) {
 	})
 	ctx := context.Background()
 
+	keys := make([][32]byte, 100)
+	for i := range keys {
+		keys[i] = TextDigest(fmt.Sprintf("k%d", i))
+	}
+
 	var wg sync.WaitGroup
 	for g := 0; g < 8; g++ {
 		wg.Add(1)
 		go func(g int) {
 			defer wg.Done()
 			for i := 0; i < 500; i++ {
-				key := fmt.Sprintf("k%d", (g*7+i)%100)
+				key := keys[(g*7+i)%len(keys)]
 				switch i % 3 {
 				case 0:
-					c.Set(ctx, key, []byte(strings.Repeat("v", i%8)), time.Minute)
+					c.Set(ctx, key, make([]float32, i%8), time.Minute)
 				case 1:
 					c.Get(ctx, key)
 				default:
@@ -548,8 +575,9 @@ func assertLocalCacheAccounting(t *testing.T, c *LocalCache) {
 	for _, elem := range c.data {
 		e := elem.Value.(*l1Entry)
 		sum += e.bytes
-		if e.bytes != int64(len(e.key)+len(e.value)) {
-			t.Fatalf("entry %q accounts %d bytes, want %d", e.key, e.bytes, len(e.key)+len(e.value))
+		want := int64(len(e.key)) + int64(len(e.value))*float32ByteSize
+		if e.bytes != want {
+			t.Fatalf("entry %x accounts %d bytes, want %d", e.key, e.bytes, want)
 		}
 	}
 	if sum != c.bytes {

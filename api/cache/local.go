@@ -9,9 +9,11 @@ import (
 	"time"
 )
 
+const float32ByteSize = 4
+
 type l1Entry struct {
-	key       string
-	value     []byte
+	key       [32]byte
+	value     []float32
 	expiresAt time.Time
 	bytes     int64
 }
@@ -19,17 +21,19 @@ type l1Entry struct {
 // LocalCache is an in-memory TTL-aware cache used as fd's L1 layer
 // (Redis is the L2). It is goroutine-safe.
 //
-// Entries are kept in least-recently-used order: Get and Set move an entry to
-// the front, and capacity eviction drops entries from the back. Two limits
-// bound the cache, an entry count and a byte budget; a limit of 0 disables
-// that dimension. The byte budget counts payload bytes as len(key)+len(value)
-// per entry. That is payload accounting, not Go heap usage: map and list
-// overhead and slice capacity slack are not counted.
+// Entries are keyed by fixed-size 32-byte SHA-256 text digests mapped to
+// immutable embedding vectors, and kept in least-recently-used order: Get and
+// Set move an entry to the front, and capacity eviction drops entries from the
+// back. Two limits bound the cache, an entry count and a byte budget; a limit
+// of 0 disables that dimension. The byte budget counts payload bytes as
+// len(key)+len(value)*4 (32 + 4*len(value)) per entry. That is payload
+// accounting, not Go heap usage: map and list overhead and slice capacity slack
+// are not counted.
 type LocalCache struct {
 	mu sync.Mutex
-	// data maps each key to its element in lru; lru.Front is the most
+	// data maps each digest key to its element in lru; lru.Front is the most
 	// recently used entry and lru.Back the least recently used.
-	data       map[string]*list.Element
+	data       map[[32]byte]*list.Element
 	lru        list.List
 	maxEntries int
 	maxBytes   int64
@@ -57,7 +61,7 @@ func NewLocalCache(maxSize int, evictTTL time.Duration) *LocalCache {
 // NewLocalCache.
 func NewLocalCacheWithBudget(maxEntries int, maxBytes int64, evictTTL time.Duration) *LocalCache {
 	c := &LocalCache{
-		data:       make(map[string]*list.Element),
+		data:       make(map[[32]byte]*list.Element),
 		maxEntries: maxEntries,
 		maxBytes:   maxBytes,
 		evictTTL:   evictTTL,
@@ -81,11 +85,11 @@ func (c *LocalCache) Close() error {
 	return nil
 }
 
-// Get returns the value stored under key, or (nil, false) on miss
-// or expired entry. The context is accepted for interface symmetry
-// with the cache interfaces; it is not currently used by the in-memory
+// Get returns the immutable embedding vector stored under key, or (nil, false)
+// on miss or expired entry. The context is accepted for interface symmetry with
+// the cache interfaces; it is not currently used by the in-memory
 // implementation.
-func (c *LocalCache) Get(_ context.Context, key string) ([]byte, bool) {
+func (c *LocalCache) Get(_ context.Context, key [32]byte) ([]float32, bool) {
 	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -113,13 +117,13 @@ func (c *LocalCache) SetEvictionObserver(observer func(int)) {
 }
 
 // Set stores value under key with a per-entry TTL and marks the key as most
-// recently used. If key already exists the value and TTL are refreshed in
-// place; the entry is not duplicated. When the write pushes the cache past
-// maxEntries or maxBytes, the entries dropped to make room are reported to the
-// eviction observer. The entry just written is kept whenever another entry can
-// be dropped instead.
-func (c *LocalCache) Set(_ context.Context, key string, value []byte, ttl time.Duration) {
-	size := int64(len(key) + len(value))
+// recently used. Callers must treat value as immutable after storing it. If key
+// already exists the value and TTL are refreshed in place; the entry is not
+// duplicated. When the write pushes the cache past maxEntries or maxBytes, the
+// entries dropped to make room are reported to the eviction observer. The entry
+// just written is kept whenever another entry can be dropped instead.
+func (c *LocalCache) Set(_ context.Context, key [32]byte, value []float32, ttl time.Duration) {
+	size := int64(len(key)) + int64(len(value))*float32ByteSize
 	c.mu.Lock()
 	if elem, ok := c.data[key]; ok {
 		e := elem.Value.(*l1Entry)
@@ -164,7 +168,7 @@ func jitteredTTL(ttl time.Duration) time.Duration {
 }
 
 // Delete removes the entry under key. No-op if the key is absent.
-func (c *LocalCache) Delete(_ context.Context, key string) {
+func (c *LocalCache) Delete(_ context.Context, key [32]byte) {
 	c.mu.Lock()
 	if elem, ok := c.data[key]; ok {
 		c.removeLocked(elem)
@@ -175,7 +179,7 @@ func (c *LocalCache) Delete(_ context.Context, key string) {
 // Flush removes all entries from the local cache.
 func (c *LocalCache) Flush(_ context.Context) {
 	c.mu.Lock()
-	c.data = make(map[string]*list.Element)
+	c.data = make(map[[32]byte]*list.Element)
 	c.lru.Init()
 	c.bytes = 0
 	c.mu.Unlock()
@@ -190,7 +194,7 @@ func (c *LocalCache) Size() int {
 // within maxEntries and maxBytes, and returns how many it dropped.
 // protectedKey — the entry just written, which sits at the front — is never
 // dropped while another entry remains. Callers must hold c.mu.
-func (c *LocalCache) enforceLimitsLocked(protectedKey string) int {
+func (c *LocalCache) enforceLimitsLocked(protectedKey [32]byte) int {
 	evicted := 0
 	for c.overLimitLocked() {
 		elem := c.lru.Back()

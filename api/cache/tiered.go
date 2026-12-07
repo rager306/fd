@@ -2,14 +2,27 @@ package cache
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/singleflight"
 )
 
-// TieredCache provides two-tier cache-aside: L1 (local, []byte) → L2 (Redis, []float32).
-// singleflight deduplicates concurrent requests for the same key.
+const (
+	defaultL2Cooldown = 5 * time.Second
+
+	lookupTierMiss uint8 = 0
+	lookupTierL1   uint8 = 1
+	lookupTierL2   uint8 = 2
+)
+
+// TieredCache provides two-tier canonical cache-aside:
+// L1 (local, [32]byte digest -> immutable 1024-d []float32) -> L2 (Redis :d1024).
+// singleflight deduplicates concurrent loads by canonical text digest, and
+// outer read boundaries return cap-clipped [:dim:dim] views.
 type TieredCache struct {
 	local    *LocalCache
 	redis    *RedisCache
@@ -17,9 +30,12 @@ type TieredCache struct {
 	logger   *slog.Logger
 	sf       singleflight.Group
 
-	observer Observer
-
+	observer         Observer
 	lookupDurationFn func(time.Duration)
+
+	l2Cooldown      time.Duration
+	l2CooldownUntil atomic.Int64
+	now             func() time.Time
 }
 
 // Observer is invoked on every cache look-up outcome with the tier that
@@ -39,16 +55,18 @@ func NewTieredCacheWithLogger(local *LocalCache, redis *RedisCache, localTTL tim
 		logger = slog.Default().With("component", "tiered_cache")
 	}
 	return &TieredCache{
-		local:    local,
-		redis:    redis,
-		localTTL: localTTL,
-		logger:   logger,
+		local:      local,
+		redis:      redis,
+		localTTL:   localTTL,
+		logger:     logger,
+		l2Cooldown: defaultL2Cooldown,
+		now:        time.Now,
 	}
 }
 
 // SetCacheObserver registers a callback that receives every cache look-up
-// outcome (tier name + hit boolean). Safe to call before or after the cache
-// starts handling traffic. Pass nil to detach. Observers are invoked
+// outcome (tier name + hit boolean). Must be called at startup before the cache
+// begins serving concurrent traffic. Pass nil to detach. Observers are invoked
 // synchronously on the read path; they must be non-blocking.
 func (tc *TieredCache) SetCacheObserver(observer Observer) {
 	tc.observer = observer
@@ -63,7 +81,8 @@ func (tc *TieredCache) observe(tier string, hit bool) {
 }
 
 // SetLookupDurationObserver registers a callback invoked at the end of every
-// GetManyIfPresent (the hot-path cache lookup). Observers must be cheap.
+// GetManyIfPresent (the hot-path cache lookup). Must be called at startup
+// before the cache begins serving concurrent traffic. Observers must be cheap.
 func (tc *TieredCache) SetLookupDurationObserver(fn func(time.Duration)) {
 	tc.lookupDurationFn = fn
 }
@@ -75,73 +94,107 @@ func (tc *TieredCache) recordLookupDuration(d time.Duration) {
 	}
 }
 
-// GetOrLoad checks L1 then L2, invoking loader if both miss.
-func (tc *TieredCache) GetOrLoad(ctx context.Context, key string, dim int, loader func(context.Context) ([]float32, error)) ([]float32, error) {
-	localKey := localCacheKey(key, dim)
-	keyHash := shortHash(key)
+func (tc *TieredCache) currentTime() time.Time {
+	if tc.now != nil {
+		return tc.now()
+	}
+	return time.Now()
+}
 
-	// L1 check — returns []byte
-	if data, ok := tc.local.Get(ctx, localKey); ok {
-		emb, d := unmarshalEmbedding(data)
-		if d == dim {
+func (tc *TieredCache) inL2Cooldown() bool {
+	until := tc.l2CooldownUntil.Load()
+	if until == 0 {
+		return false
+	}
+	return tc.currentTime().UnixNano() < until
+}
+
+func (tc *TieredCache) noteL2Error(ctx context.Context, err error) {
+	if err == nil || tc.l2Cooldown <= 0 {
+		return
+	}
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	until := tc.currentTime().Add(tc.l2Cooldown).UnixNano()
+	for {
+		cur := tc.l2CooldownUntil.Load()
+		if cur >= until {
+			return
+		}
+		if tc.l2CooldownUntil.CompareAndSwap(cur, until) {
+			return
+		}
+	}
+}
+
+// canonicalL1Copy returns an immutable exact-capacity 1024-dimension copy of
+// emb suitable for storing in LocalCache, or (nil, false) if len(emb) != 1024.
+func canonicalL1Copy(emb []float32) ([]float32, bool) {
+	if len(emb) != canonicalEmbeddingDim {
+		return nil, false
+	}
+	cp := make([]float32, canonicalEmbeddingDim)
+	copy(cp, emb)
+	return cp, true
+}
+
+// clipEmbedding returns a cap-clipped [:dim:dim] view of emb so appending to a
+// shortened view cannot mutate trailing elements of a shared canonical slice.
+func clipEmbedding(emb []float32, dim int) ([]float32, bool) {
+	if dim <= 0 || len(emb) < dim {
+		return nil, false
+	}
+	return emb[:dim:dim], true
+}
+
+func (tc *TieredCache) getLocalCanonical(ctx context.Context, digest [32]byte) ([]float32, bool) {
+	if tc.local == nil {
+		return nil, false
+	}
+	emb, ok := tc.local.Get(ctx, digest)
+	if !ok || len(emb) != canonicalEmbeddingDim {
+		return nil, false
+	}
+	return emb, true
+}
+
+func (tc *TieredCache) setLocalRaw(ctx context.Context, digest [32]byte, canonical []float32) {
+	if tc.local != nil {
+		tc.local.Set(ctx, digest, canonical, tc.localTTL)
+	}
+}
+
+func (tc *TieredCache) setRedisByDigest(ctx context.Context, digest [32]byte, keyHash string, canonical []float32) {
+	if tc.redis == nil || tc.inL2Cooldown() {
+		return
+	}
+	if err := tc.redis.setByDigest(ctx, digest, canonical); err != nil {
+		tc.noteL2Error(ctx, err)
+		tc.logger.Warn("cache l2 set failed", "event", "cache_l2_set_failed", "key_hash", keyHash, "dim", canonicalEmbeddingDim, "error", err)
+	}
+}
+
+// GetOrLoad checks L1 then L2, invoking loader if both miss. Concurrent callers
+// requesting different output dimensions for the same text coalesce on the
+// canonical digest and each receives a cap-clipped [:dim:dim] view.
+func (tc *TieredCache) GetOrLoad(ctx context.Context, key string, dim int, loader func(context.Context) ([]float32, error)) ([]float32, error) {
+	if dim <= 0 {
+		return nil, fmt.Errorf("dimension must be positive, got %d", dim)
+	}
+	digest := TextDigest(key)
+	keyHash := shortHashDigest(digest)
+
+	if emb, ok := tc.getLocalCanonical(ctx, digest); ok {
+		if view, ok := clipEmbedding(emb, dim); ok {
 			tc.logger.Debug("cache l1 hit", "event", "cache_l1_hit", "key_hash", keyHash, "dim", dim)
 			tc.observe("l1", true)
-			return emb, nil
+			return view, nil
 		}
-		tc.logger.Debug("cache l1 dimension mismatch", "event", "cache_l1_dim_mismatch", "key_hash", keyHash, "requested_dim", dim, "stored_dim", d)
-		// dim mismatch — treat as miss
 	}
 
-	// singleflight — dedup concurrent requests for the same text and dimension.
-	r, err, shared := tc.sf.Do(localKey, func() (any, error) {
-		// Double-check L1
-		if data, ok := tc.local.Get(ctx, localKey); ok {
-			emb, d := unmarshalEmbedding(data)
-			if d == dim {
-				tc.logger.Debug("cache l1 hit", "event", "cache_l1_hit", "key_hash", keyHash, "dim", dim, "source", "singleflight_double_check")
-				tc.observe("l1", true)
-				return emb, nil
-			}
-			tc.logger.Debug("cache l1 dimension mismatch", "event", "cache_l1_dim_mismatch", "key_hash", keyHash, "requested_dim", dim, "stored_dim", d, "source", "singleflight_double_check")
-		}
-
-		// L2 check — Redis returns []float32
-		emb, ok, err := tc.redis.Get(ctx, key, dim)
-		if err != nil {
-			tc.logger.Warn("cache l2 get failed", "event", "cache_l2_get_failed", "key_hash", keyHash, "dim", dim, "error", err)
-		} else if ok {
-			tc.logger.Debug("cache l2 hit", "event", "cache_l2_hit", "key_hash", keyHash, "dim", dim)
-			tc.observe("l2", true)
-			// backfill L1 with binary
-			data, err := marshalEmbedding(emb, dim)
-			if err != nil {
-				return nil, err
-			}
-			tc.local.Set(ctx, localKey, data, tc.localTTL)
-			return emb, nil
-		}
-
-		// Both miss — invoke loader
-		tc.logger.Debug("cache miss load", "event", "cache_miss_load", "key_hash", keyHash, "dim", dim)
-		tc.observe("miss", false)
-		emb, err = loader(ctx)
-		if err != nil {
-			return nil, err
-		}
-
-		// Backfill L1 with binary
-		data, err := marshalEmbedding(emb, dim)
-		if err != nil {
-			return nil, err
-		}
-		tc.local.Set(ctx, localKey, data, tc.localTTL)
-
-		// Backfill L2
-		if err := tc.redis.SetBytes(ctx, key, data, dim); err != nil {
-			tc.logger.Warn("cache l2 set failed", "event", "cache_l2_set_failed", "key_hash", keyHash, "dim", dim, "error", err)
-		}
-
-		return emb[:dim], nil
+	r, err, shared := tc.sf.Do(hexDigest(digest), func() (any, error) {
+		return tc.loadCanonical(ctx, digest, keyHash, dim, loader)
 	})
 	if err != nil {
 		return nil, err
@@ -149,18 +202,63 @@ func (tc *TieredCache) GetOrLoad(ctx context.Context, key string, dim int, loade
 	if shared {
 		tc.logger.Debug("cache singleflight shared", "event", "cache_singleflight_shared", "key_hash", keyHash, "dim", dim)
 	}
-	return r.([]float32), nil
+	full := r.([]float32)
+	view, ok := clipEmbedding(full, dim)
+	if !ok {
+		return nil, fmt.Errorf("embedding length %d shorter than requested dimension %d", len(full), dim)
+	}
+	return view, nil
 }
 
-// Delete removes the cached embedding for (key, dim) from both cache tiers.
-func (tc *TieredCache) Delete(ctx context.Context, key string, dim int) error {
+func (tc *TieredCache) loadCanonical(ctx context.Context, digest [32]byte, keyHash string, dim int, loader func(context.Context) ([]float32, error)) ([]float32, error) {
+	if emb, ok := tc.getLocalCanonical(ctx, digest); ok {
+		tc.logger.Debug("cache l1 hit", "event", "cache_l1_hit", "key_hash", keyHash, "dim", dim, "source", "singleflight_double_check")
+		tc.observe("l1", true)
+		return emb, nil
+	}
+
+	if tc.redis != nil && !tc.inL2Cooldown() {
+		emb, ok, err := tc.redis.getByDigest(ctx, digest)
+		if err != nil {
+			tc.noteL2Error(ctx, err)
+			tc.logger.Warn("cache l2 get failed", "event", "cache_l2_get_failed", "key_hash", keyHash, "dim", dim, "error", err)
+		} else if ok {
+			tc.logger.Debug("cache l2 hit", "event", "cache_l2_hit", "key_hash", keyHash, "dim", dim)
+			tc.observe("l2", true)
+			tc.setLocalRaw(ctx, digest, emb)
+			return emb, nil
+		}
+	}
+
+	tc.logger.Debug("cache miss load", "event", "cache_miss_load", "key_hash", keyHash, "dim", dim)
+	tc.observe("miss", false)
+	emb, err := loader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(emb) < dim {
+		return nil, fmt.Errorf("embedding length %d shorter than requested dimension %d", len(emb), dim)
+	}
+
+	if canonical, ok := canonicalL1Copy(emb); ok {
+		tc.setLocalRaw(ctx, digest, canonical)
+		tc.setRedisByDigest(ctx, digest, keyHash, canonical)
+		return canonical, nil
+	}
+	return emb, nil
+}
+
+// Delete removes the canonical embedding for key from L1 and evicts both
+// canonical :d1024 and legacy :d512 entries from Redis regardless of dim.
+func (tc *TieredCache) Delete(ctx context.Context, key string, _ int) error {
+	digest := TextDigest(key)
 	if tc.local != nil {
-		tc.local.Delete(ctx, localCacheKey(key, dim))
+		tc.local.Delete(ctx, digest)
 	}
 	if tc.redis == nil {
 		return nil
 	}
-	return tc.redis.Delete(ctx, key, dim)
+	return tc.redis.deleteByDigest(ctx, digest)
 }
 
 // Flush removes all local entries and all Redis entries in this cache namespace.
@@ -198,11 +296,17 @@ func (tc *TieredCache) RedisSize(ctx context.Context) int {
 
 // Ping checks L2 (Redis) connectivity.
 func (tc *TieredCache) Ping(ctx context.Context) error {
+	if tc.redis == nil {
+		return nil
+	}
 	return tc.redis.Ping(ctx)
 }
 
 // Close closes the Redis connection.
 func (tc *TieredCache) Close() error {
+	if tc.redis == nil {
+		return nil
+	}
 	return tc.redis.Close()
 }
 
@@ -225,87 +329,137 @@ func (tc *TieredCache) ObserveCacheLookup(tier string, hit bool) {
 }
 
 // GetManyIfPresent returns cached embeddings for keys without triggering a
-// model load. L1 is checked first for each key; L2 misses are fetched with a
-// single Redis MGET and backfilled into L1. Hits are keyed by input index so
-// callers can preserve duplicate text positions and response order.
+// model load. Inputs are deduplicated by canonical digest before probing L1 and
+// bounded L2 MGET chunks, backfilling any L2 hits (including partial hits before
+// a chunk error) into L1. Returned hits are keyed by original input index with
+// cap-clipped [:dim:dim] views, and cache outcomes are observed once per
+// original input slot.
 func (tc *TieredCache) GetManyIfPresent(ctx context.Context, keys []string, dim int) map[int][]float32 {
 	started := time.Now()
 	defer func() { tc.recordLookupDuration(time.Since(started)) }()
+
 	hits := make(map[int][]float32, len(keys))
-	missIndexes := make([]int, 0, len(keys))
-	missKeys := make([]string, 0, len(keys))
-
-	for i, key := range keys {
-		localKey := localCacheKey(key, dim)
-		data, ok := tc.local.Get(ctx, localKey)
-		if !ok {
-			missIndexes = append(missIndexes, i)
-			missKeys = append(missKeys, key)
-			continue
-		}
-		emb, d := unmarshalEmbedding(data)
-		if d != dim {
-			missIndexes = append(missIndexes, i)
-			missKeys = append(missKeys, key)
-			continue
-		}
-		hits[i] = emb[:dim]
-		tc.observe("l1", true)
-	}
-	if len(missKeys) == 0 || tc.redis == nil {
-		for range missKeys {
-			tc.observe("miss", false)
-		}
+	if len(keys) == 0 || dim <= 0 {
 		return hits
 	}
 
-	redisHits, err := tc.redis.GetMany(ctx, missKeys, dim)
-	if err != nil {
-		tc.logger.Warn("cache l2 mget failed", "event", "cache_l2_mget_failed", "dim", dim, "miss_count", len(missKeys), "error", err)
-		for range missKeys {
+	uniqueDigests, slotToUnique := deduplicateKeys(keys)
+	uniqueVecs := make([][]float32, len(uniqueDigests))
+	uniqueTiers := make([]uint8, len(uniqueDigests))
+	var (
+		missUniqueIdxs []int
+		missDigests    [][32]byte
+	)
+
+	for u, digest := range uniqueDigests {
+		if emb, ok := tc.getLocalCanonical(ctx, digest); ok {
+			if view, ok := clipEmbedding(emb, dim); ok {
+				uniqueVecs[u] = view
+				uniqueTiers[u] = lookupTierL1
+				continue
+			}
+		}
+		missUniqueIdxs = append(missUniqueIdxs, u)
+		missDigests = append(missDigests, digest)
+	}
+
+	if len(missDigests) > 0 && tc.redis != nil && !tc.inL2Cooldown() {
+		tc.backfillFromL2(ctx, missUniqueIdxs, missDigests, dim, uniqueVecs, uniqueTiers)
+	}
+
+	for i, u := range slotToUnique {
+		switch uniqueTiers[u] {
+		case lookupTierL1:
+			hits[i] = uniqueVecs[u]
+			tc.observe("l1", true)
+		case lookupTierL2:
+			hits[i] = uniqueVecs[u]
+			tc.observe("l2", true)
+		default:
 			tc.observe("miss", false)
 		}
-		return hits
-	}
-	missSeen := make(map[int]bool, len(missIndexes))
-	for i := range missKeys {
-		missSeen[i] = true
-	}
-	for missOffset, emb := range redisHits {
-		if len(emb) < dim {
-			continue
-		}
-		originalIndex := missIndexes[missOffset]
-		key := keys[originalIndex]
-		localKey := localCacheKey(key, dim)
-		data, err := marshalEmbedding(emb[:dim], dim)
-		if err == nil {
-			tc.local.Set(ctx, localKey, data, tc.localTTL)
-		}
-		hits[originalIndex] = emb[:dim]
-		tc.observe("l2", true)
-		delete(missSeen, missOffset)
-	}
-	for range missSeen {
-		tc.observe("miss", false)
 	}
 	return hits
 }
 
-// Set stores an embedding in both L1 and L2 caches. Used by the
-// embeddings handler to backfill the cache after a model call so the
-// next request can use GetIfPresent.
-func (tc *TieredCache) Set(ctx context.Context, key string, dim int, emb []float32) {
-	if len(emb) < dim {
-		return
+func deduplicateKeys(keys []string) (uniqueDigests [][32]byte, slotToUnique []int) {
+	seen := make(map[string]int, len(keys))
+	uniqueDigests = make([][32]byte, 0, len(keys))
+	slotToUnique = make([]int, len(keys))
+	for i, key := range keys {
+		u, exists := seen[key]
+		if !exists {
+			u = len(uniqueDigests)
+			seen[key] = u
+			uniqueDigests = append(uniqueDigests, TextDigest(key))
+		}
+		slotToUnique[i] = u
 	}
-	localKey := localCacheKey(key, dim)
-	data, err := marshalEmbedding(emb[:dim], dim)
+	return uniqueDigests, slotToUnique
+}
+
+func (tc *TieredCache) backfillFromL2(
+	ctx context.Context,
+	missUniqueIdxs []int,
+	missDigests [][32]byte,
+	dim int,
+	uniqueVecs [][]float32,
+	uniqueTiers []uint8,
+) {
+	redisHits, err := tc.redis.getManyByDigests(ctx, missDigests)
 	if err != nil {
+		tc.noteL2Error(ctx, err)
+		tc.logger.Warn("cache l2 mget failed", "event", "cache_l2_mget_failed", "dim", dim, "miss_count", len(missDigests), "error", err)
+	}
+	for missOffset, emb := range redisHits {
+		view, ok := clipEmbedding(emb, dim)
+		if !ok {
+			continue
+		}
+		u := missUniqueIdxs[missOffset]
+		tc.setLocalRaw(ctx, missDigests[missOffset], emb)
+		uniqueVecs[u] = view
+		uniqueTiers[u] = lookupTierL2
+	}
+}
+
+// Set stores a canonical 1024-dimension embedding in both L1 and L2 caches.
+// Vectors whose length is not 1024 are skipped so non-canonical payloads never
+// enter the shared canonical cache.
+func (tc *TieredCache) Set(ctx context.Context, key string, _ int, emb []float32) {
+	canonical, ok := canonicalL1Copy(emb)
+	if !ok {
 		return
 	}
-	tc.local.Set(ctx, localKey, data, tc.localTTL)
-	if err := tc.redis.SetBytes(ctx, key, data, dim); err != nil {
-		tc.logger.Warn("cache l2 set failed", "event", "cache_l2_set_failed", "key_hash", shortHash(key), "dim", dim, "error", err)
+	digest := TextDigest(key)
+	tc.setLocalRaw(ctx, digest, canonical)
+	tc.setRedisByDigest(ctx, digest, shortHashDigest(digest), canonical)
+}
+
+// SetMany stores canonical 1024-dimension embeddings in L1 and backfills L2 in
+// a single Redis pipeline. Entries whose length is not 1024 are skipped.
+func (tc *TieredCache) SetMany(ctx context.Context, keys []string, _ int, embs [][]float32) {
+	n := min(len(keys), len(embs))
+	if n == 0 {
+		return
+	}
+	digests := make([][32]byte, 0, n)
+	canonicals := make([][]float32, 0, n)
+	for i := 0; i < n; i++ {
+		canonical, ok := canonicalL1Copy(embs[i])
+		if !ok {
+			continue
+		}
+		digest := TextDigest(keys[i])
+		tc.setLocalRaw(ctx, digest, canonical)
+		digests = append(digests, digest)
+		canonicals = append(canonicals, canonical)
+	}
+	if len(digests) == 0 || tc.redis == nil || tc.inL2Cooldown() {
+		return
+	}
+	if err := tc.redis.setManyByDigests(ctx, digests, canonicals); err != nil {
+		tc.noteL2Error(ctx, err)
+		tc.logger.Warn("cache l2 set many failed", "event", "cache_l2_set_many_failed", "count", len(digests), "error", err)
 	}
 }
