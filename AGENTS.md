@@ -60,3 +60,11 @@ Re-index after pulling or rebasing: `gitnexus analyze --index-only` (about 40 s,
 - `graph` `status` prints the store path and node/edge/file counts (one store per project, outside the repo).
 - `graph` `index` re-parses the tree; `reindex` repairs the incremental closure. Run `index` after large moves, or when `status` reports 0 nodes.
 - A fresh clone has no index — build it before the first navigation query.
+
+## Workflow and knowledge notes
+
+- `docs/solutions/` — documented solutions to past problems (bugs, best practices, workflow patterns), organized by category with YAML frontmatter (`module`, `tags`, `problem_type`); relevant when implementing or debugging in a documented area.
+- `CODING_STANDARDS.md` — rules for code defect classes in this repository; read before writing or reviewing code, and update when a change establishes or retires a rule.
+- `REVIEW.md` — review policy and required evidence for this repository; read before reviewing code, and update when review expectations change.
+- After a solved, verified problem, automatically invoke the `ce-compound` skill with `mode:non-interactive` at the completion checkpoint when the work corrected a wrong belief about how something behaves: an approach that failed, a review finding that exposed a real defect, or an assumption, document, or first diagnosis that turned out wrong. A naming, style, or preference change does not count. Work that went as first planned does not need it. Do not judge whether the lesson deserves a document: `ce-compound` decides whether it qualifies and what holds it (a test, a lint rule, a coding standard, or a learning), and writes nothing when nothing qualifies. Capture at the checkpoint so what it writes can ship in the PR that produced it, and only where the repository treats captured learnings as tracked, committed knowledge.
+- Write every report, summary, or handoff to the user through the `ce-noslop` skill. This applies when you are the top-level agent writing to the user, not when you are a subagent reporting to its caller. Do not apply it to code, config, verbatim quotes, or text the user asked to post as written.

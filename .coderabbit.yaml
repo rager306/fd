@@ -35,25 +35,24 @@ reviews:
     - "!.gitnexus/**"
 
   path_instructions:
+    - path: "**/*"
+      instructions: |
+        Apply the defect-class rules in CODING_STANDARDS.md, the review policy
+        and evidence bar in REVIEW.md, and the pre-change caller-analysis
+        requirements in AGENTS.md.
     - path: "api/**/*.go"
       instructions: |
         Go 1.26 embedding proxy (Gin, Prometheus, Redis L2 + in-memory L1).
-        Check goroutine/context lifetime and cancellation, data races and lock
-        scope, request/batch size bounds, cache key/namespace and TTL/LRU
-        correctness, HTTP status/error envelope compatibility, and whether new
-        behavior has tests (including -race for concurrent paths). Follow
-        AGENTS.md: callers must be checked before changing a symbol; do not
-        propose style-only edits.
+        Enforce CODING_STANDARDS.md and REVIEW.md; check goroutine/context
+        lifetime, data races (-race tests for concurrent paths), and caller
+        analysis per AGENTS.md.
     - path: "tools/model_ab/**/*.py"
       instructions: |
-        Python 3 stdlib + requests evaluation rig. Check cosine/Recall@k/MRR/
-        nDCG math, empty-input and division-by-zero handling, deterministic
-        tie-breaking, that reports never contain raw input texts, and that no
-        model artifacts are committed.
+        Python 3 stdlib + requests evaluation rig. Enforce the evaluation
+        tooling and sensitive-data rules in CODING_STANDARDS.md.
     - path: ".github/workflows/**"
       instructions: |
-        Check action pinning by commit SHA, least-privilege permissions, and
-        that required checks still report on PRs that do not touch api/**.
+        Enforce the CI workflow rules in CODING_STANDARDS.md.
 
   tools:
     golangci-lint:
