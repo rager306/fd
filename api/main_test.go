@@ -641,16 +641,18 @@ func TestEmbeddingsHandlerKeeps30sDeadlineIndependentOfWriteTimeout(t *testing.T
 
 	gin.SetMode(gin.TestMode)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	var (
+	type observedDeadline struct {
 		hasDeadline bool
 		remaining   time.Duration
-	)
+	}
+	deadlineCh := make(chan observedDeadline, 1)
 	model := warmupModelFunc(func(ctx context.Context, _ []string) ([][]float32, error) {
-		var deadline time.Time
-		deadline, hasDeadline = ctx.Deadline()
+		deadline, hasDeadline := ctx.Deadline()
+		var remaining time.Duration
 		if hasDeadline {
 			remaining = time.Until(deadline)
 		}
+		deadlineCh <- observedDeadline{hasDeadline: hasDeadline, remaining: remaining}
 		return [][]float32{make([]float32, 1024)}, nil
 	})
 	r := gin.New()
@@ -683,10 +685,11 @@ func TestEmbeddingsHandlerKeeps30sDeadlineIndependentOfWriteTimeout(t *testing.T
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
-	if !hasDeadline {
+	obs := <-deadlineCh
+	if !obs.hasDeadline {
 		t.Fatal("/v1/embeddings embedder context missing deadline")
 	}
-	if remaining > 30*time.Second+500*time.Millisecond || remaining < 25*time.Second {
-		t.Fatalf("/v1/embeddings remaining deadline = %s, want ~30s independent of 165s WriteTimeout", remaining)
+	if obs.remaining > 30*time.Second+500*time.Millisecond || obs.remaining < 25*time.Second {
+		t.Fatalf("/v1/embeddings remaining deadline = %s, want ~30s independent of 165s WriteTimeout", obs.remaining)
 	}
 }

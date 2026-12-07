@@ -208,29 +208,35 @@ func TestDeepHealthReportsLastErrorCapacityAndDependencies(t *testing.T) {
 }
 
 func TestDependencyChecksRunConcurrently(t *testing.T) {
+	teiEntered := make(chan struct{})
+	redisEntered := make(chan struct{})
 	checks := &DependencyChecks{
-		TEI: DependencyProbeFunc(func(_ context.Context) DependencyStatus {
-			time.Sleep(100 * time.Millisecond)
-			return DependencyStatus{Reachable: true, LatencyMS: 100}
+		TEI: DependencyProbeFunc(func(ctx context.Context) DependencyStatus {
+			close(teiEntered)
+			select {
+			case <-redisEntered:
+				return DependencyStatus{Reachable: true, LatencyMS: 1}
+			case <-ctx.Done():
+				return DependencyStatus{Reachable: false, Error: ctx.Err().Error()}
+			}
 		}),
-		Redis: DependencyProbeFunc(func(_ context.Context) DependencyStatus {
-			time.Sleep(100 * time.Millisecond)
-			return DependencyStatus{Reachable: true, LatencyMS: 100}
+		Redis: DependencyProbeFunc(func(ctx context.Context) DependencyStatus {
+			close(redisEntered)
+			select {
+			case <-teiEntered:
+				return DependencyStatus{Reachable: true, LatencyMS: 1}
+			case <-ctx.Done():
+				return DependencyStatus{Reachable: false, Error: ctx.Err().Error()}
+			}
 		}),
 	}
 
-	started := time.Now()
 	deps := checks.Check(context.Background(), 500*time.Millisecond)
-	elapsed := time.Since(started)
-
 	if deps == nil || deps.TEI == nil || deps.Redis == nil {
 		t.Fatalf("deps = %+v, want both TEI and Redis populated", deps)
 	}
 	if !deps.TEI.Reachable || !deps.Redis.Reachable {
-		t.Fatalf("expected both dependencies reachable, got tei=%+v redis=%+v", deps.TEI, deps.Redis)
-	}
-	if elapsed >= 180*time.Millisecond {
-		t.Fatalf("dependency probes ran in %s, want <180ms concurrent execution", elapsed)
+		t.Fatalf("expected concurrent rendezvous to succeed, got tei=%+v redis=%+v", deps.TEI, deps.Redis)
 	}
 }
 

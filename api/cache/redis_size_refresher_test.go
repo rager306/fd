@@ -73,18 +73,15 @@ func TestRedisSizeRefresher_RetainsLastGoodCountAndLogsOnErrorOrTimeout(t *testi
 	defer r.Stop()
 
 	waitForRefresherCondition(t, func() bool {
-		return call.Load() >= 3
-	}, "refresher did not run error and timeout scans")
+		logMu.Lock()
+		logs := logBuf.String()
+		logMu.Unlock()
+		return strings.Contains(logs, "redis scan failed") &&
+			strings.Contains(logs, context.DeadlineExceeded.Error())
+	}, "refresher did not complete and log both error and timeout scans")
 
 	if got := r.CachedSize(); got != 25 {
 		t.Fatalf("CachedSize after error/timeout = %d, want last good count 25", got)
-	}
-
-	logMu.Lock()
-	logs := logBuf.String()
-	logMu.Unlock()
-	if !strings.Contains(logs, "redis scan failed") {
-		t.Fatalf("expected warning log for failed scan, got: %s", logs)
 	}
 }
 
