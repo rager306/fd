@@ -24,6 +24,23 @@ func makeTestVector(dim int, base float32) []float32 {
 	return emb
 }
 
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func newDiscardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
@@ -96,7 +113,9 @@ func TestTieredCache_GetOrLoad_SingleflightMixedDimensions(t *testing.T) {
 	redisCache, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions("test:", 2))
 	require.NoError(t, err)
 	defer func() { assert.NoError(t, redisCache.Close()) }()
-	tc := NewTieredCacheWithLogger(local, redisCache, time.Minute, newDiscardLogger())
+	var logs syncLogBuffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	tc := NewTieredCacheWithLogger(local, redisCache, time.Minute, logger)
 
 	loaderEntered := make(chan struct{})
 	releaseLoader := make(chan struct{})
@@ -135,13 +154,14 @@ func TestTieredCache_GetOrLoad_SingleflightMixedDimensions(t *testing.T) {
 	}()
 
 	// Give the 1024-d follower a moment to park on singleflight.Do before releasing.
-	time.Sleep(20 * time.Millisecond)
+	time.Sleep(25 * time.Millisecond)
 	close(releaseLoader)
 	wg.Wait()
 
 	require.NoError(t, err512)
 	require.NoError(t, err1024)
 	assert.Equal(t, int32(1), loads.Load(), "singleflight should coalesce 512 and 1024 callers")
+	assert.Contains(t, logs.String(), "cache_singleflight_shared", "follower must actually coalesce via singleflight rather than hitting L1 after completion")
 	require.Len(t, got512, 512)
 	assert.Equal(t, 512, cap(got512))
 	require.Len(t, got1024, 1024)
@@ -278,9 +298,10 @@ func TestTieredCache_L2CooldownExpiresAndIgnoresContextCancellation(t *testing.T
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_ = tc.GetManyIfPresent(canceledCtx, []string{"cancel-key"}, 1024)
-	assert.False(t, tc.inL2Cooldown(), "context cancellation must not trip L2 cooldown")
+	assert.False(t, tc.inL2ReadCooldown(), "context cancellation must not trip L2 read cooldown")
+	assert.False(t, tc.inL2WriteCooldown(), "context cancellation must not trip L2 write cooldown")
 
-	// Transport error trips cooldown until clock advances past defaultL2Cooldown.
+	// Transport error trips both read and write cooldowns until clock advances past defaultL2Cooldown.
 	srv.SetHandler(func(cmd []string) ([]byte, bool) {
 		if cmd[0] == respCmdMGet {
 			return []byte("-ERR temporary blip\r\n"), true
@@ -288,12 +309,14 @@ func TestTieredCache_L2CooldownExpiresAndIgnoresContextCancellation(t *testing.T
 		return nil, false
 	})
 	_ = tc.GetManyIfPresent(context.Background(), []string{"blip-key"}, 1024)
-	assert.True(t, tc.inL2Cooldown())
+	assert.True(t, tc.inL2ReadCooldown())
+	assert.True(t, tc.inL2WriteCooldown())
 
 	srv.SetHandler(nil)
 	srv.ResetCommands()
 	clock = clock.Add(defaultL2Cooldown + time.Millisecond)
-	assert.False(t, tc.inL2Cooldown(), "cooldown should expire once deadline passes")
+	assert.False(t, tc.inL2ReadCooldown(), "read cooldown should expire once deadline passes")
+	assert.False(t, tc.inL2WriteCooldown(), "write cooldown should expire once deadline passes")
 
 	_ = tc.GetManyIfPresent(context.Background(), []string{"after-cooldown"}, 1024)
 	require.Len(t, srv.Commands(), 1)

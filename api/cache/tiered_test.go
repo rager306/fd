@@ -294,8 +294,53 @@ func TestTieredCache_SetMany_PipelinesCanonicalWritesAndHonorsCooldown(t *testin
 	srv.ResetCommands()
 
 	tc.SetMany(ctx, []string{"during-cooldown"}, 1024, [][]float32{makeTestVector(testCanonicalDim, 42)})
-	assert.Empty(t, srv.Commands(), "SetMany must skip Redis during L2 cooldown")
+	assert.Empty(t, srv.Commands(), "SetMany must skip Redis during L2 write cooldown")
 	gotCool, ok := tc.GetIfPresent(ctx, "during-cooldown", 512)
-	require.True(t, ok, "SetMany must still populate L1 during L2 cooldown")
+	require.True(t, ok, "SetMany must still populate L1 during L2 write cooldown")
 	assert.Equal(t, float32(42), gotCool[0])
+}
+
+func TestTieredCache_WriteOnlyL2ErrorDoesNotDisableReads(t *testing.T) {
+	ctx := context.Background()
+	srv := newFakeRESPServer(t)
+	local := NewLocalCache(100, time.Minute)
+	defer func() { require.NoError(t, local.Close()) }()
+	redisCache, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions("test:", 2))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, redisCache.Close()) }()
+	tc := NewTieredCacheWithLogger(local, redisCache, time.Minute, newDiscardLogger())
+
+	require.NoError(t, redisCache.Set(ctx, "warm-l2-only", makeTestVector(testCanonicalDim, 77), 1024))
+
+	srv.SetHandler(func(cmd []string) ([]byte, bool) {
+		if cmd[0] == respCmdSet {
+			return []byte("-MISCONF Redis is configured to save RDB snapshots\r\n"), true
+		}
+		return nil, false
+	})
+	tc.SetMany(ctx, []string{"write-fail-key"}, 1024, [][]float32{makeTestVector(testCanonicalDim, 1)})
+	assert.True(t, tc.inL2WriteCooldown(), "write error should arm L2 write cooldown")
+	assert.False(t, tc.inL2ReadCooldown(), "write-only Redis error must not disable L2 reads")
+
+	srv.ResetCommands()
+	var tiers []string
+	tc.SetCacheObserver(func(tier string, hit bool) {
+		if hit {
+			tiers = append(tiers, tier)
+		}
+	})
+	got, ok := tc.GetIfPresent(ctx, "warm-l2-only", 512)
+	require.True(t, ok, "L2 reads must remain active during write-only Redis fault")
+	require.Len(t, got, 512)
+	assert.Equal(t, 512, cap(got))
+	assert.Equal(t, float32(77), got[0])
+	assert.Equal(t, []string{"l2"}, tiers)
+
+	srv.ResetCommands()
+	gotL1, ok := tc.GetIfPresent(ctx, "warm-l2-only", 1024)
+	require.True(t, ok)
+	require.Len(t, gotL1, 1024)
+	assert.Equal(t, 1024, cap(gotL1))
+	assert.Empty(t, srv.Commands(), "single-key L2 hit must backfill L1")
+	assert.Equal(t, []string{"l2", "l1"}, tiers)
 }

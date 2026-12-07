@@ -411,11 +411,6 @@ func (c *RedisCache) setByDigest(ctx context.Context, digest [32]byte, embedding
 	return c.client.Set(ctx, c.keyFromDigest(digest, canonicalEmbeddingDim), data, c.expiration()).Err()
 }
 
-// SetBytes stores a pre-marshaled canonical binary embedding under :d1024.
-func (c *RedisCache) SetBytes(ctx context.Context, text string, data []byte, _ int) error {
-	return c.client.Set(ctx, c.keyFromDigest(TextDigest(text), canonicalEmbeddingDim), data, c.expiration()).Err()
-}
-
 // SetMany stores canonical 1024-dimension embeddings for texts under :d1024 in
 // a single Redis pipeline. Entries whose length is not 1024 are skipped; if no
 // valid entries remain, SetMany returns nil without contacting Redis.

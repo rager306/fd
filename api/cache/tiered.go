@@ -33,9 +33,10 @@ type TieredCache struct {
 	observer         Observer
 	lookupDurationFn func(time.Duration)
 
-	l2Cooldown      time.Duration
-	l2CooldownUntil atomic.Int64
-	now             func() time.Time
+	l2Cooldown           time.Duration
+	l2ReadCooldownUntil  atomic.Int64
+	l2WriteCooldownUntil atomic.Int64
+	now                  func() time.Time
 }
 
 // Observer is invoked on every cache look-up outcome with the tier that
@@ -101,31 +102,56 @@ func (tc *TieredCache) currentTime() time.Time {
 	return time.Now()
 }
 
-func (tc *TieredCache) inL2Cooldown() bool {
-	until := tc.l2CooldownUntil.Load()
+func (tc *TieredCache) inCooldown(deadline *atomic.Int64) bool {
+	until := deadline.Load()
 	if until == 0 {
 		return false
 	}
 	return tc.currentTime().UnixNano() < until
 }
 
-func (tc *TieredCache) noteL2Error(ctx context.Context, err error) {
-	if err == nil || tc.l2Cooldown <= 0 {
-		return
-	}
-	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return
-	}
-	until := tc.currentTime().Add(tc.l2Cooldown).UnixNano()
+func (tc *TieredCache) inL2ReadCooldown() bool {
+	return tc.inCooldown(&tc.l2ReadCooldownUntil)
+}
+
+func (tc *TieredCache) inL2WriteCooldown() bool {
+	return tc.inCooldown(&tc.l2WriteCooldownUntil)
+}
+
+func armCooldown(deadline *atomic.Int64, until int64) {
 	for {
-		cur := tc.l2CooldownUntil.Load()
+		cur := deadline.Load()
 		if cur >= until {
 			return
 		}
-		if tc.l2CooldownUntil.CompareAndSwap(cur, until) {
+		if deadline.CompareAndSwap(cur, until) {
 			return
 		}
 	}
+}
+
+func (tc *TieredCache) shouldArmL2Cooldown(ctx context.Context, err error) bool {
+	if err == nil || tc.l2Cooldown <= 0 {
+		return false
+	}
+	return ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+}
+
+func (tc *TieredCache) noteL2ReadError(ctx context.Context, err error) {
+	if !tc.shouldArmL2Cooldown(ctx, err) {
+		return
+	}
+	until := tc.currentTime().Add(tc.l2Cooldown).UnixNano()
+	armCooldown(&tc.l2ReadCooldownUntil, until)
+	armCooldown(&tc.l2WriteCooldownUntil, until)
+}
+
+func (tc *TieredCache) noteL2WriteError(ctx context.Context, err error) {
+	if !tc.shouldArmL2Cooldown(ctx, err) {
+		return
+	}
+	until := tc.currentTime().Add(tc.l2Cooldown).UnixNano()
+	armCooldown(&tc.l2WriteCooldownUntil, until)
 }
 
 func canonicalL1Copy(emb []float32) ([]float32, bool) {
@@ -162,11 +188,11 @@ func (tc *TieredCache) setLocalRaw(ctx context.Context, digest [32]byte, canonic
 }
 
 func (tc *TieredCache) setRedisByDigest(ctx context.Context, digest [32]byte, keyHash string, canonical []float32) {
-	if tc.redis == nil || tc.inL2Cooldown() {
+	if tc.redis == nil || tc.inL2WriteCooldown() {
 		return
 	}
 	if err := tc.redis.setByDigest(ctx, digest, canonical); err != nil {
-		tc.noteL2Error(ctx, err)
+		tc.noteL2WriteError(ctx, err)
 		tc.logger.Warn("cache l2 set failed", "event", "cache_l2_set_failed", "key_hash", keyHash, "dim", canonicalEmbeddingDim, "error", err)
 	}
 }
@@ -213,10 +239,10 @@ func (tc *TieredCache) loadCanonical(ctx context.Context, digest [32]byte, keyHa
 		return emb, nil
 	}
 
-	if tc.redis != nil && !tc.inL2Cooldown() {
+	if tc.redis != nil && !tc.inL2ReadCooldown() {
 		emb, ok, err := tc.redis.getByDigest(ctx, digest)
 		if err != nil {
-			tc.noteL2Error(ctx, err)
+			tc.noteL2ReadError(ctx, err)
 			tc.logger.Warn("cache l2 get failed", "event", "cache_l2_get_failed", "key_hash", keyHash, "dim", dim, "error", err)
 		} else if ok {
 			tc.logger.Debug("cache l2 hit", "event", "cache_l2_hit", "key_hash", keyHash, "dim", dim)
@@ -346,7 +372,7 @@ func (tc *TieredCache) GetManyIfPresent(ctx context.Context, keys []string, dim 
 	uniqueDigests, slotToUnique := deduplicateKeys(keys)
 	uniqueVecs := make([][]float32, len(uniqueDigests))
 	uniqueTiers := make([]uint8, len(uniqueDigests))
-	probeL2 := tc.redis != nil && !tc.inL2Cooldown()
+	probeL2 := tc.redis != nil && !tc.inL2ReadCooldown()
 	var (
 		missUniqueIdxs []int
 		missDigests    [][32]byte
@@ -399,10 +425,10 @@ func (tc *TieredCache) getSingleIfPresent(ctx context.Context, key string, dim i
 			return
 		}
 	}
-	if tc.redis != nil && !tc.inL2Cooldown() {
+	if tc.redis != nil && !tc.inL2ReadCooldown() {
 		redisHits, err := tc.redis.getManyByDigests(ctx, [][32]byte{digest})
 		if err != nil {
-			tc.noteL2Error(ctx, err)
+			tc.noteL2ReadError(ctx, err)
 			tc.logger.Warn("cache l2 mget failed", "event", "cache_l2_mget_failed", "dim", dim, "miss_count", 1, "error", err)
 		}
 		if emb, ok := redisHits[0]; ok {
@@ -443,7 +469,7 @@ func (tc *TieredCache) backfillFromL2(
 ) {
 	redisHits, err := tc.redis.getManyByDigests(ctx, missDigests)
 	if err != nil {
-		tc.noteL2Error(ctx, err)
+		tc.noteL2ReadError(ctx, err)
 		tc.logger.Warn("cache l2 mget failed", "event", "cache_l2_mget_failed", "dim", dim, "miss_count", len(missDigests), "error", err)
 	}
 	for missOffset, emb := range redisHits {
@@ -490,11 +516,11 @@ func (tc *TieredCache) SetMany(ctx context.Context, keys []string, _ int, embs [
 		digests = append(digests, digest)
 		canonicals = append(canonicals, canonical)
 	}
-	if len(digests) == 0 || tc.redis == nil || tc.inL2Cooldown() {
+	if len(digests) == 0 || tc.redis == nil || tc.inL2WriteCooldown() {
 		return
 	}
 	if err := tc.redis.setManyByDigests(ctx, digests, canonicals); err != nil {
-		tc.noteL2Error(ctx, err)
+		tc.noteL2WriteError(ctx, err)
 		tc.logger.Warn("cache l2 set many failed", "event", "cache_l2_set_many_failed", "count", len(digests), "error", err)
 	}
 }

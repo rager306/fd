@@ -454,6 +454,50 @@ func TestRedisCache_SetMany_PipelinesCanonical1024Entries(t *testing.T) {
 	}
 }
 
+func TestRedisCache_RejectsNonCanonicalAndTruncatedPayloads(t *testing.T) {
+	ctx := context.Background()
+	srv := newFakeRESPServer(t)
+	rc, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions(testRedisPrefix, 2))
+	if err != nil {
+		t.Fatalf("new cache: %v", err)
+	}
+	defer closeRedisCache(t, rc)
+
+	validKey := "valid-1024"
+	short512Key := "legacy-512-under-d1024"
+	truncatedKey := "truncated-payload"
+
+	validBlob, err := marshalEmbedding(makeTestVector(testCanonicalDim, 7), testCanonicalDim)
+	if err != nil {
+		t.Fatalf("marshal valid: %v", err)
+	}
+	legacy512Blob, err := marshalEmbedding(makeTestVector(512, 3), 512)
+	if err != nil {
+		t.Fatalf("marshal 512: %v", err)
+	}
+	srv.SetRaw(rc.key(validKey, 1024), validBlob)
+	srv.SetRaw(rc.key(short512Key, 1024), legacy512Blob)
+	srv.SetRaw(rc.key(truncatedKey, 1024), []byte{0x00, 0x04, 0x01})
+
+	if _, found, err := rc.Get(ctx, short512Key, 1024); err != nil || found {
+		t.Fatalf("Get(512-d blob under :d1024) = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+	if _, found, err := rc.Get(ctx, truncatedKey, 1024); err != nil || found {
+		t.Fatalf("Get(truncated blob) = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+
+	hits, err := rc.GetMany(ctx, []string{validKey, short512Key, truncatedKey}, 1024)
+	if err != nil {
+		t.Fatalf("GetMany error: %v", err)
+	}
+	if len(hits) != 1 {
+		t.Fatalf("GetMany hits = %d, want 1 (only valid canonical 1024-d entry)", len(hits))
+	}
+	if got := hits[0]; len(got) != testCanonicalDim || got[0] != 7 {
+		t.Fatalf("hits[0] len=%d first=%v, want len=1024 first=7", len(got), got[0])
+	}
+}
+
 func TestRedisCache_GetMany_StopsOnCanceledContext(t *testing.T) {
 	srv := newFakeRESPServer(t)
 	rc, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions(testRedisPrefix, 2))

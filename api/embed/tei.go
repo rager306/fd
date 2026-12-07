@@ -25,6 +25,10 @@ const (
 	teiErrReasonTransport     = "transport"
 )
 
+// ErrWrongEmbeddingCount is returned when TEI responds with a different number
+// of vectors than requested inputs.
+var ErrWrongEmbeddingCount = errors.New("TEI returned wrong count")
+
 // TEIClient calls a Text Embeddings Inference (TEI) OpenAI-compatible
 // endpoint and converts its nested response into fd's [][]float32 interface.
 type TEIClient struct {
@@ -221,7 +225,7 @@ func decodeTEIEmbeddings(body io.Reader, expectedCount int) ([][]float32, error)
 		return nil, fmt.Errorf("TEI returned empty data")
 	}
 	if len(result.Data) != expectedCount {
-		return nil, fmt.Errorf("TEI returned wrong count: expected %d, got %d", expectedCount, len(result.Data))
+		return nil, fmt.Errorf("%w: expected %d, got %d", ErrWrongEmbeddingCount, expectedCount, len(result.Data))
 	}
 
 	embeddings := make([][]float32, len(result.Data))
@@ -284,18 +288,10 @@ func classifyTEIError(err error) string {
 	return teiErrReasonTransport
 }
 
-// reportBatchFill records the fill ratio for one TEI call. Exposed for
-// callers that want to feed fill-ratio metrics from outside doEmbedRequest.
 func (c *TEIClient) reportBatchFill(inputs int) {
 	if c.metrics.observeBatchFill != nil && inputs > 0 {
 		c.metrics.observeBatchFill(inputs)
 	}
-}
-
-// ObserveBatchFill is a public helper used by handlers/embeddings to push
-// per-call batch fill ratio into the metrics hook installed via WithObservers.
-func (c *TEIClient) ObserveBatchFill(inputs int) {
-	c.reportBatchFill(inputs)
 }
 
 func (c *TEIClient) retryBackoff(attempt int) time.Duration {

@@ -888,6 +888,35 @@ func TestCreateEmbeddingMultiChunkMissAndPartialFailure(t *testing.T) {
 		assert.Equal(t, "embedding generation failed: model returned wrong count", errResp.Error.Message)
 		assert.Equal(t, 0, mockCache.setManyCalls)
 	})
+
+	t.Run("real_tei_client_count_mismatch_returns_distinct_message", func(t *testing.T) {
+		vec := make([]float32, 1024)
+		vec[0] = 0.25
+		teiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"object": "list",
+				"data": []map[string]any{
+					{"embedding": vec},
+				},
+			})
+		}))
+		defer teiServer.Close()
+
+		teiClient := embed.NewTEIClient(teiServer.URL, testModelName, teiServer.Client())
+		mockCache := &mockEmbeddingCache{}
+		handler := NewEmbeddingsHandler(teiClient, mockCache, testModelName, testLogger())
+		router := gin.New()
+		router.POST(testEmbeddingsPath, handler.CreateEmbedding)
+
+		w := postJSON(router, testEmbeddingsPath, `{"model":"test","input":["one","two"]}`)
+		require.Equal(t, http.StatusInternalServerError, w.Code)
+		var errResp ErrorResponse
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &errResp))
+		assert.Equal(t, CodeInternalError, errResp.Error.Code)
+		assert.Equal(t, "embedding generation failed: model returned wrong count", errResp.Error.Message)
+		assert.Equal(t, 0, mockCache.setManyCalls)
+	})
 }
 
 func TestCreateEmbeddingEmptyStringAndStableEqualLengthOrder(t *testing.T) {

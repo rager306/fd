@@ -60,7 +60,7 @@ func (h *V1BatchHandler) CreateBatch(c *gin.Context) {
 	defer cancel()
 
 	flatTexts := slices.Concat(req.Batches...)
-	vectors, _, err := loadBatchEmbeddings(ctx, h.cache, h.embedder, flatTexts, canonicalEmbeddingDim, maxV1BatchInputs)
+	vectors, _, err := loadBatchEmbeddings(ctx, h.cache, h.embedder, flatTexts, canonicalEmbeddingDim)
 	if err != nil {
 		h.logger.Error("v1 batch embedding error", "error", err, "batch_count", len(req.Batches), "input_count", len(flatTexts))
 		WriteError(c, CodeInternalError, "", "embedding generation failed")

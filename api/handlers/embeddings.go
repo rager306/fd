@@ -160,9 +160,9 @@ func embeddingDefaults(req *embed.EmbeddingsRequest) (dims int, encodingFormat s
 }
 
 func (h *EmbeddingsHandler) embeddingsFromCacheOrModel(ctx context.Context, texts []string, dims int, c *gin.Context) (embeddings [][]float32, promptTokens int, cacheStatus string, ok bool) {
-	vectors, cacheMissed, err := loadBatchEmbeddings(ctx, h.cache, h.teiClient, texts, dims, batchTEISubBatchSize)
+	vectors, cacheMissed, err := loadBatchEmbeddings(ctx, h.cache, h.teiClient, texts, dims)
 	if err != nil {
-		if errors.Is(err, errBatchEmbeddingCountMismatch) {
+		if errors.Is(err, errBatchEmbeddingCountMismatch) || errors.Is(err, embed.ErrWrongEmbeddingCount) {
 			h.logger.Error("embedding count mismatch", "input_count", len(texts), "error", err)
 			WriteError(c, CodeInternalError, "", "embedding generation failed: model returned wrong count")
 			return nil, 0, "", false

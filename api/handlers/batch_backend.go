@@ -22,11 +22,7 @@ type uniqueMiss struct {
 	extraSlots []int
 }
 
-func loadBatchEmbeddings(ctx context.Context, cache EmbeddingCache, embedder embed.Embedder, texts []string, dims, chunkSize int) (vectors [][]float32, cacheMissed bool, err error) {
-	if chunkSize <= 0 {
-		chunkSize = batchTEISubBatchSize
-	}
-
+func loadBatchEmbeddings(ctx context.Context, cache EmbeddingCache, embedder embed.Embedder, texts []string, dims int) (vectors [][]float32, cacheMissed bool, err error) {
 	vectors = make([][]float32, len(texts))
 	if len(texts) == 0 {
 		return vectors, false, nil
@@ -42,8 +38,8 @@ func loadBatchEmbeddings(ctx context.Context, cache EmbeddingCache, embedder emb
 		return cmp.Compare(len(a.text), len(b.text))
 	})
 
-	for chunkStart := 0; chunkStart < len(uniqueMisses); chunkStart += chunkSize {
-		chunkEnd := min(chunkStart+chunkSize, len(uniqueMisses))
+	for chunkStart := 0; chunkStart < len(uniqueMisses); chunkStart += batchTEISubBatchSize {
+		chunkEnd := min(chunkStart+batchTEISubBatchSize, len(uniqueMisses))
 		if err := embedAndBackfillChunk(ctx, cache, embedder, uniqueMisses[chunkStart:chunkEnd], vectors, dims); err != nil {
 			return nil, true, err
 		}
