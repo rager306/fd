@@ -57,6 +57,7 @@ type Metrics struct {
 	runtimeCapacity  int64
 	localCacheSizeFn func() int
 	redisCacheSizeFn func() int
+	queueDepthFn     func() int
 }
 
 // NewMetrics creates an isolated Prometheus registry with fd collectors.
@@ -147,12 +148,12 @@ func NewMetrics() *Metrics {
 		}, []string{"result"}),
 		queueBatchSize: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "fd_queue_batch_size",
-			Help:    "Items in each queue-worker TEI batch call.",
+			Help:    "Items processed in each async queue worker batch cycle.",
 			Buckets: []float64{1, 2, 4, 8, 16, 32, 64, 128},
 		}),
 		queueProcessDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "fd_queue_process_duration_seconds",
-			Help:    "Per-batch queue worker processing duration (TEI call + result split).",
+			Help:    "Per-batch async queue worker processing duration (cache lookup, TEI calls, and result publication).",
 			Buckets: []float64{0.01, 0.05, 0.1, 0.5, 1.0, 5.0},
 		}),
 	}
@@ -290,6 +291,15 @@ func (m *Metrics) SetRedisCacheSizeObserver(fn func() int) {
 	m.redisCacheSizeFn = fn
 }
 
+// SetQueueDepthObserver registers a callback returning the current buffered
+// item count in the async /v1/queue channel. Called from observeRuntimeGauges
+// at scrape cadence. Safe to leave nil.
+func (m *Metrics) SetQueueDepthObserver(fn func() int) {
+	m.runtimeMu.Lock()
+	defer m.runtimeMu.Unlock()
+	m.queueDepthFn = fn
+}
+
 // Approximate memory used per embedding cache entry: 4096 bytes for
 // 1024-dim float32 (1024 * 4) + a small overhead for hash key + LRU bookkeeping.
 const approxEmbeddingBytes = 4096
@@ -300,6 +310,7 @@ func (m *Metrics) observeRuntimeGauges() {
 	capacity := m.runtimeCapacity
 	localCacheSizeFn := m.localCacheSizeFn
 	redisCacheSizeFn := m.redisCacheSizeFn
+	queueDepthFn := m.queueDepthFn
 	m.runtimeMu.RUnlock()
 	if state != nil {
 		m.inFlightRequests.Set(float64(state.InFlightCount()))
@@ -319,6 +330,9 @@ func (m *Metrics) observeRuntimeGauges() {
 		n := redisCacheSizeFn()
 		m.cacheEntries.WithLabelValues("l2").Set(float64(n))
 		m.cacheMemoryBytes.WithLabelValues("l2").Set(float64(n) * approxEmbeddingBytes)
+	}
+	if queueDepthFn != nil {
+		m.SetQueueDepth(queueDepthFn())
 	}
 }
 

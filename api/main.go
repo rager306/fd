@@ -336,6 +336,112 @@ func elapsedMS(started time.Time) float64 {
 	return float64(time.Since(started).Microseconds()) / 1000
 }
 
+type queueLimits struct {
+	queueCap         int
+	resultMaxBytes   int
+	resultMaxEntries int
+	batchMaxSize     int
+	batchWindow      time.Duration
+}
+
+type queueRoutesConfig struct {
+	queueLimits
+	modelID         string
+	embeddingClient embed.Embedder
+	cache           queue.Cache
+	lifecycleState  *lifecycle.State
+	userRateLimit   gin.HandlerFunc
+	metrics         *observability.Metrics
+	logger          *slog.Logger
+}
+
+func queueConfigLimitsFromEnv() (queueLimits, error) {
+	resultMaxBytes, err := envutil.RequiredPositiveInt("FD_QUEUE_RESULT_MAX_BYTES", queue.DefaultResultMaxBytes)
+	if err != nil {
+		return queueLimits{}, err
+	}
+	resultMaxEntries, err := envutil.RequiredPositiveInt("FD_QUEUE_RESULT_MAX_ENTRIES", queue.DefaultResultMaxEntries)
+	if err != nil {
+		return queueLimits{}, err
+	}
+	return queueLimits{
+		queueCap:         envutil.PositiveInt("FD_QUEUE_MAX_SIZE", 1024),
+		resultMaxBytes:   resultMaxBytes,
+		resultMaxEntries: resultMaxEntries,
+		batchMaxSize:     envutil.PositiveInt("FD_QUEUE_BATCH_MAX_SIZE", 32),
+		batchWindow:      envutil.DurationOrDefault("FD_QUEUE_BATCH_WINDOW_MS", 10*time.Millisecond),
+	}, nil
+}
+
+func mountQueueRoutes(r *gin.Engine, cfg queueRoutesConfig) func() {
+	queueItems := make(chan queue.Item, cfg.queueCap)
+	resultStore := queue.NewResultStoreWithLimits(cfg.resultMaxBytes, cfg.resultMaxEntries)
+	queueHandler := handlers.NewQueueHandler(resultStore, queueItems, cfg.modelID, cfg.logger)
+	var workerObservers queue.WorkerObservers
+	if cfg.metrics != nil {
+		queueHandler.SetSubmitObserver(cfg.metrics.IncQueueSubmit)
+		cfg.metrics.SetQueueDepthObserver(func() int { return len(queueItems) })
+		workerObservers = queue.WorkerObservers{
+			OnDrain:           cfg.metrics.IncQueueDrain,
+			OnBatchSize:       cfg.metrics.ObserveQueueBatchSize,
+			OnProcessDuration: cfg.metrics.ObserveQueueProcessDuration,
+		}
+	}
+	// Same validation contract and shared per-user rate limit as /v1/embeddings,
+	// plus readiness-only lifecycle gating (never bounded by synchronous
+	// FD_MAX_IN_FLIGHT). GET /v1/queue/:id stays ungated so pollers can fetch
+	// results during shutdown.
+	r.POST(
+		"/v1/queue",
+		middleware.ValidateEmbeddingsRequest(),
+		cfg.userRateLimit,
+		middleware.LifecycleGate(cfg.lifecycleState),
+		queueHandler.Submit,
+	)
+	r.GET("/v1/queue/:id", queueHandler.Poll)
+	cfg.logger.Info("queue enabled", "capacity", cfg.queueCap, "result_max_bytes", cfg.resultMaxBytes, "result_max_entries", cfg.resultMaxEntries)
+
+	// The worker shares the process lifetime: cancelling this context on the
+	// way out lets it mark queued items failed and stop issuing TEI calls,
+	// instead of being killed mid-request.
+	queueCtx, queueCancel := context.WithCancel(context.Background())
+	queueDone := queue.StartQueueWorker(queueCtx, resultStore, queueItems, cfg.embeddingClient, cfg.logger, queue.WorkerConfig{
+		BatchMaxSize: cfg.batchMaxSize,
+		BatchWindow:  cfg.batchWindow,
+		Cache:        cfg.cache,
+		Observers:    workerObservers,
+	})
+	return func() {
+		queueCancel()
+		select {
+		case <-queueDone:
+		case <-time.After(2 * time.Second):
+			cfg.logger.Warn("queue worker did not stop within 2s")
+		}
+		closeResource("queue result store", resultStore, cfg.logger)
+	}
+}
+
+func mountEmbeddingRoutes(
+	r *gin.Engine,
+	userRateLimit gin.HandlerFunc,
+	lifecycleState *lifecycle.State,
+	maxInFlight int64,
+	embedHandler *handlers.EmbeddingsHandler,
+	v1BatchHandler *handlers.V1BatchHandler,
+	batchHandler *handlers.BatchHandler,
+) {
+	// /v1/embeddings: validation middleware runs BEFORE the handler so
+	// 4xx/5xx (400 input_required, 413 input_too_long, 413 batch_too_large,
+	// 413 payload_too_large) are returned without burning inference
+	// capacity. The handler reads the parsed request from gin context.
+	r.POST("/v1/embeddings", middleware.ValidateEmbeddingsRequest(), userRateLimit, middleware.LifecycleGateWithCapacity(lifecycleState, maxInFlight), embedHandler.CreateEmbedding)
+	// Batch endpoints carry no user field, so they remain governed by the global
+	// per-IP rate limiter plus body-size and lifecycle capacity guardrails.
+	r.POST("/v1/batch", middleware.LimitRequestBody(), middleware.LifecycleGateWithCapacity(lifecycleState, maxInFlight), v1BatchHandler.CreateBatch)
+	r.POST("/embeddings/batch", middleware.LimitRequestBody(), middleware.LifecycleGateWithCapacity(lifecycleState, maxInFlight), batchHandler.CreateBatchEmbeddings)
+}
+
 func run() error {
 	logHandler := slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
 		Level: getLogLevel(getEnv("LOG_LEVEL", "info")),
@@ -518,60 +624,34 @@ func run() error {
 	r.POST("/v1/cache/flush", cacheHandler.Flush)
 	r.POST("/v1/cache/delete", cacheHandler.Delete)
 
-	// M054-ybl4jr Phase 2: optional async bulk-ingestion queue. Backed by
-	// an in-memory bounded channel drained by a worker goroutine. Disabled
-	// by default for backward compatibility; enable via FD_QUEUE_ENABLED=true.
-	queueEnabled := envutil.BoolOrDefault("FD_QUEUE_ENABLED", false)
-	if queueEnabled {
-		queueCap := envutil.PositiveInt("FD_QUEUE_MAX_SIZE", 1024)
-		queueItems := make(chan queue.Item, queueCap)
-		resultMaxBytes, err := envutil.RequiredPositiveInt("FD_QUEUE_RESULT_MAX_BYTES", queue.DefaultResultMaxBytes)
+	// Single shared per-user rate limiter across /v1/embeddings and /v1/queue.
+	userRateLimit := middleware.UserRateLimitFromEnv()
+
+	// Optional async bulk-ingestion queue backed by an in-memory bounded channel
+	// drained by a cache-aware worker goroutine. Disabled by default; enable via
+	// FD_QUEUE_ENABLED=true.
+	if envutil.BoolOrDefault("FD_QUEUE_ENABLED", false) {
+		limits, err := queueConfigLimitsFromEnv()
 		if err != nil {
 			return err
 		}
-		resultMaxEntries, err := envutil.RequiredPositiveInt("FD_QUEUE_RESULT_MAX_ENTRIES", queue.DefaultResultMaxEntries)
-		if err != nil {
-			return err
-		}
-		resultStore := queue.NewResultStoreWithLimits(resultMaxBytes, resultMaxEntries)
-		queueHandler := handlers.NewQueueHandler(resultStore, queueItems, modelID, logger)
-		// Same validation contract as /v1/embeddings, as the README states:
-		// shape, batch size, dimensions and encoding_format are checked before
-		// the item is enqueued, so a client error cannot surface as a 500 later.
-		r.POST("/v1/queue", middleware.ValidateEmbeddingsRequest(), queueHandler.Submit)
-		r.GET("/v1/queue/:id", queueHandler.Poll)
-		logger.Info("queue enabled", "capacity", queueCap, "result_max_bytes", resultMaxBytes, "result_max_entries", resultMaxEntries)
-		// The worker shares the process lifetime: cancelling this context on the
-		// way out lets it mark queued items failed and stop issuing TEI calls,
-		// instead of being killed mid-request.
-		queueCtx, queueCancel := context.WithCancel(context.Background())
-		queueDone := queue.StartQueueWorker(queueCtx, resultStore, queueItems, embeddingClient, logger, queue.WorkerConfig{
-			BatchMaxSize: envutil.PositiveInt("FD_QUEUE_BATCH_MAX_SIZE", 32),
-			BatchWindow:  envutil.DurationOrDefault("FD_QUEUE_BATCH_WINDOW_MS", 10*time.Millisecond),
+		stopQueue := mountQueueRoutes(r, queueRoutesConfig{
+			queueLimits:     limits,
+			modelID:         modelID,
+			embeddingClient: embeddingClient,
+			cache:           tiered,
+			lifecycleState:  lifecycleState,
+			userRateLimit:   userRateLimit,
+			metrics:         metrics,
+			logger:          logger,
 		})
-		defer func() {
-			queueCancel()
-			select {
-			case <-queueDone:
-			case <-time.After(2 * time.Second):
-				logger.Warn("queue worker did not stop within 2s")
-			}
-			closeResource("queue result store", resultStore, logger)
-		}()
+		defer stopQueue()
 	} else {
 		logger.Info("queue disabled (set FD_QUEUE_ENABLED=true to enable)")
 	}
 	r.GET("/health", healthHandler)
 	r.GET("/v1/healthcheck", healthHandler)
-	// /v1/embeddings: validation middleware runs BEFORE the handler so
-	// 4xx/5xx (400 input_required, 413 input_too_long, 413 batch_too_large,
-	// 413 payload_too_large) are returned without burning inference
-	// capacity. The handler reads the parsed request from gin context.
-	r.POST("/v1/embeddings", middleware.ValidateEmbeddingsRequest(), middleware.UserRateLimitFromEnv(), middleware.LifecycleGateWithCapacity(lifecycleState, int64(maxInFlight)), embedHandler.CreateEmbedding)
-	// Batch endpoints use distinct JSON shapes, so they share the body/rate/lifecycle
-	// guardrails while handlers perform shape-specific input validation before backend work.
-	r.POST("/v1/batch", middleware.LimitRequestBody(), middleware.UserRateLimitFromEnv(), middleware.LifecycleGateWithCapacity(lifecycleState, int64(maxInFlight)), v1BatchHandler.CreateBatch)
-	r.POST("/embeddings/batch", middleware.LimitRequestBody(), middleware.UserRateLimitFromEnv(), middleware.LifecycleGateWithCapacity(lifecycleState, int64(maxInFlight)), batchHandler.CreateBatchEmbeddings)
+	mountEmbeddingRoutes(r, userRateLimit, lifecycleState, maxInFlightCapacity, embedHandler, v1BatchHandler, batchHandler)
 
 	addr := bindHost + ":" + port
 	srv := newHTTPServer(addr, r)

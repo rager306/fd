@@ -13,21 +13,39 @@ import (
 
 // queueRetryAfterSeconds is the Retry-After hint sent on queue_full
 // submissions. Picked conservative so clients back off predictably.
-const queueRetryAfterSeconds = "5"
+const (
+	queueRetryAfterSeconds = "5"
+	queueSubmitAccepted    = "accepted"
+	queueSubmitRejected    = "rejected"
+)
 
 // QueueHandler serves POST /v1/queue (submit) and GET /v1/queue/:id (poll).
 // The handler is constructed only when FD_QUEUE_ENABLED=true; otherwise
 // callers see 404 not_found from the standard NoRoute handler.
 type QueueHandler struct {
-	store   *queue.ResultStore
-	items   chan<- queue.Item
-	logger  *slog.Logger
-	modelID string
+	store    *queue.ResultStore
+	items    chan<- queue.Item
+	logger   *slog.Logger
+	modelID  string
+	onSubmit func(result string)
 }
 
 // NewQueueHandler wires the bounded channel, result store, and model identity.
 func NewQueueHandler(store *queue.ResultStore, items chan<- queue.Item, modelID string, logger *slog.Logger) *QueueHandler {
 	return &QueueHandler{store: store, items: items, modelID: modelID, logger: logger}
+}
+
+// SetSubmitObserver registers a callback invoked with "accepted" or "rejected"
+// for each validated POST /v1/queue submission attempt. Must be called at
+// startup before serving concurrent requests.
+func (h *QueueHandler) SetSubmitObserver(fn func(result string)) {
+	h.onSubmit = fn
+}
+
+func (h *QueueHandler) observeSubmit(result string) {
+	if h.onSubmit != nil {
+		h.onSubmit(result)
+	}
 }
 
 // Submit handles POST /v1/queue. Validates the OpenAI-compatible body and
@@ -54,12 +72,12 @@ func (h *QueueHandler) Submit(c *gin.Context) {
 		Texts:          req.Input,
 		Dims:           dims,
 		EncodingFormat: encodingFormat,
-		Response:       make(chan queue.Result, 1),
 		SubmitCtx:      c.Request.Context(),
 		CreatedAt:      time.Now().UnixNano(),
 	}
 
 	if !h.store.ReservePending(id, item.CreatedAt, len(item.Texts), dims) {
+		h.observeSubmit(queueSubmitRejected)
 		c.Header("Retry-After", queueRetryAfterSeconds)
 		WriteError(c, CodeModelOverloaded, "", "queue result capacity exhausted; retry shortly")
 		return
@@ -68,6 +86,7 @@ func (h *QueueHandler) Submit(c *gin.Context) {
 	// Publish pending before enqueue so a fast worker cannot be overwritten.
 	select {
 	case h.items <- item:
+		h.observeSubmit(queueSubmitAccepted)
 		c.Header("X-Request-Id", id)
 		c.JSON(http.StatusAccepted, gin.H{
 			"status":     queue.StatusPending,
@@ -76,6 +95,7 @@ func (h *QueueHandler) Submit(c *gin.Context) {
 		})
 	default:
 		h.store.DeletePending(id)
+		h.observeSubmit(queueSubmitRejected)
 		c.Header("Retry-After", queueRetryAfterSeconds)
 		WriteError(c, CodeModelOverloaded, "", "queue is saturated; retry shortly")
 	}

@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Changed
 
+- **Cache-aware async queue worker, readiness gating, shared rate limiting, and queue metrics.**
+  - When `FD_QUEUE_ENABLED=true`, the async queue worker now checks the shared
+    canonical 1024-d L1/L2 cache before calling TEI, completes 100%-cache-hit
+    items immediately before TEI chunk 0, caps each drain cycle at 128 texts
+    alongside `FD_QUEUE_BATCH_MAX_SIZE` using a single-slot carryover, sends
+    remaining unique misses in length-sorted `<=32`-text TEI chunks with
+    per-chunk pipelined cache backfill, and isolates non-context chunk errors
+    to only the items referencing that chunk (failing all remaining uncompleted
+    items and carry on shutdown/context cancellation).
+  - `POST /v1/queue` now enforces readiness and shutdown gating
+    (`middleware.LifecycleGate`, returning `503 model_not_loaded` / `503 shutting_down`
+    without applying synchronous `FD_MAX_IN_FLIGHT` limits) while keeping
+    `GET /v1/queue/:id` ungated for polling during shutdown.
+  - `POST /v1/embeddings` and `POST /v1/queue` now share a single `UserRateLimit`
+    bucket instance; removed dead `UserRateLimitFromEnv()` middleware from
+    `/v1/batch` and `/embeddings/batch` (which have no `user` field and remain
+    governed by per-IP rate limiting).
+  - Wired all five registered `fd_queue_*` Prometheus metrics (`fd_queue_depth`
+    sampled at scrape time, `fd_queue_drain_total`, `fd_queue_submit_total`,
+    `fd_queue_batch_size`, and `fd_queue_process_duration_seconds`) and removed
+    unused per-item `Item.Response` channel allocations on the production HTTP
+    submit path.
+
 - **Canonical 1024-d L1/L2 caching and whole-request batch orchestration.**
   - `LocalCache` now keys entries by fixed `[32]byte` SHA-256 digests mapped to
     immutable exact-capacity `1024`-d `[]float32` vectors (`4,128` payload bytes
