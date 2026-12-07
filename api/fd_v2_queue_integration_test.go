@@ -476,17 +476,34 @@ func TestQueueMetricsWiredEndToEndOnMetricsScrape(t *testing.T) {
 		t.Fatalf("embed calls = %d, want 2 (third submission should hit L1 cache)", calls.Load())
 	}
 
-	finalBody := scrape()
-	for _, want := range []string{
+	waitForMetricsContains(t, scrape, []string{
 		"fd_queue_depth 0",
 		"fd_queue_drain_total 3",
 		`fd_queue_submit_total{result="accepted"} 3`,
 		`fd_queue_submit_total{result="rejected"} 1`,
 		"fd_queue_batch_size_count 3",
 		"fd_queue_process_duration_seconds_count 3",
-	} {
-		if !strings.Contains(finalBody, want) {
-			t.Fatalf("final /metrics missing %q:\n%s", want, finalBody)
+	})
+}
+
+func waitForMetricsContains(t *testing.T, scrape func() string, expected []string) {
+	t.Helper()
+	var finalBody string
+	missing := ""
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		finalBody = scrape()
+		missing = ""
+		for _, want := range expected {
+			if !strings.Contains(finalBody, want) {
+				missing = want
+				break
+			}
 		}
+		if missing == "" {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
+	t.Fatalf("final /metrics missing %q within 2s:\n%s", missing, finalBody)
 }
