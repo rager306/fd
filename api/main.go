@@ -387,10 +387,6 @@ func mountQueueRoutes(r *gin.Engine, cfg queueRoutesConfig) func() {
 			OnProcessDuration: cfg.metrics.ObserveQueueProcessDuration,
 		}
 	}
-	// Same validation contract and shared per-user rate limit as /v1/embeddings,
-	// plus readiness-only lifecycle gating (never bounded by synchronous
-	// FD_MAX_IN_FLIGHT). GET /v1/queue/:id stays ungated so pollers can fetch
-	// results during shutdown.
 	r.POST(
 		"/v1/queue",
 		middleware.ValidateEmbeddingsRequest(),
@@ -401,9 +397,6 @@ func mountQueueRoutes(r *gin.Engine, cfg queueRoutesConfig) func() {
 	r.GET("/v1/queue/:id", queueHandler.Poll)
 	cfg.logger.Info("queue enabled", "capacity", cfg.queueCap, "result_max_bytes", cfg.resultMaxBytes, "result_max_entries", cfg.resultMaxEntries)
 
-	// The worker shares the process lifetime: cancelling this context on the
-	// way out lets it mark queued items failed and stop issuing TEI calls,
-	// instead of being killed mid-request.
 	queueCtx, queueCancel := context.WithCancel(context.Background())
 	queueDone := queue.StartQueueWorker(queueCtx, resultStore, queueItems, cfg.embeddingClient, cfg.logger, queue.WorkerConfig{
 		BatchMaxSize: cfg.batchMaxSize,
@@ -431,13 +424,7 @@ func mountEmbeddingRoutes(
 	v1BatchHandler *handlers.V1BatchHandler,
 	batchHandler *handlers.BatchHandler,
 ) {
-	// /v1/embeddings: validation middleware runs BEFORE the handler so
-	// 4xx/5xx (400 input_required, 413 input_too_long, 413 batch_too_large,
-	// 413 payload_too_large) are returned without burning inference
-	// capacity. The handler reads the parsed request from gin context.
 	r.POST("/v1/embeddings", middleware.ValidateEmbeddingsRequest(), userRateLimit, middleware.LifecycleGateWithCapacity(lifecycleState, maxInFlight), embedHandler.CreateEmbedding)
-	// Batch endpoints carry no user field, so they remain governed by the global
-	// per-IP rate limiter plus body-size and lifecycle capacity guardrails.
 	r.POST("/v1/batch", middleware.LimitRequestBody(), middleware.LifecycleGateWithCapacity(lifecycleState, maxInFlight), v1BatchHandler.CreateBatch)
 	r.POST("/embeddings/batch", middleware.LimitRequestBody(), middleware.LifecycleGateWithCapacity(lifecycleState, maxInFlight), batchHandler.CreateBatchEmbeddings)
 }
@@ -624,12 +611,8 @@ func run() error {
 	r.POST("/v1/cache/flush", cacheHandler.Flush)
 	r.POST("/v1/cache/delete", cacheHandler.Delete)
 
-	// Single shared per-user rate limiter across /v1/embeddings and /v1/queue.
 	userRateLimit := middleware.UserRateLimitFromEnv()
 
-	// Optional async bulk-ingestion queue backed by an in-memory bounded channel
-	// drained by a cache-aware worker goroutine. Disabled by default; enable via
-	// FD_QUEUE_ENABLED=true.
 	if envutil.BoolOrDefault("FD_QUEUE_ENABLED", false) {
 		limits, err := queueConfigLimitsFromEnv()
 		if err != nil {

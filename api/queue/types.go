@@ -55,7 +55,7 @@ type Item struct {
 	Texts          []string
 	Dims           int
 	EncodingFormat string
-	Response       chan Result // optional; nil in production, buffered 1 in tests
+	Response       chan Result
 	SubmitCtx      context.Context
 	CreatedAt      int64
 }

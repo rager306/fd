@@ -118,7 +118,6 @@ func runQueueWorker(
 	)
 	var processed int64
 	var carry *Item
-	itemsClosed := false
 	defer func() {
 		if err := ctx.Err(); err != nil {
 			drainMark := 0
@@ -143,13 +142,12 @@ func runQueueWorker(
 		default:
 		}
 
-		firstItem, ok := nextFirstItem(ctx, items, &carry, &itemsClosed)
+		firstItem, ok := nextFirstItem(ctx, items, &carry)
 		if !ok {
 			return
 		}
-		batch, nextCarry, closed := collectBatch(ctx, items, firstItem, itemsClosed, cfg)
+		batch, nextCarry := collectBatch(ctx, items, firstItem, cfg)
 		carry = nextCarry
-		itemsClosed = closed
 
 		if err := ctx.Err(); err != nil {
 			failBatch(store, batch, err, logger)
@@ -176,25 +174,15 @@ func runQueueWorker(
 	}
 }
 
-func nextFirstItem(ctx context.Context, items <-chan Item, carry **Item, itemsClosed *bool) (Item, bool) {
+func nextFirstItem(ctx context.Context, items <-chan Item, carry **Item) (Item, bool) {
 	if *carry != nil {
 		item := **carry
 		*carry = nil
 		return item, true
 	}
-	if *itemsClosed {
-		return Item{}, false
-	}
-	item, ok := awaitFirstItem(ctx, items)
-	if !ok && ctx.Err() == nil {
-		*itemsClosed = true
-	}
-	return item, ok
+	return awaitFirstItem(ctx, items)
 }
 
-// awaitFirstItem blocks until a new item arrives, ctx is cancelled, or
-// the channel is closed. Returns (item, true) on success, (_, false) when
-// the worker should exit.
 func awaitFirstItem(ctx context.Context, items <-chan Item) (Item, bool) {
 	select {
 	case <-ctx.Done():
@@ -207,45 +195,42 @@ func awaitFirstItem(ctx context.Context, items <-chan Item) (Item, bool) {
 	}
 }
 
-// collectBatch adds items to batch up to cfg.BatchMaxSize items and
-// cfg.BatchMaxTexts total texts, or until cfg.BatchWindow elapses. The first
-// item is always admitted even when len(firstItem.Texts) > cfg.BatchMaxTexts.
-// If a subsequent item would exceed cfg.BatchMaxTexts, it is returned in carry
-// for the next cycle.
 func collectBatch(
 	ctx context.Context,
 	items <-chan Item,
 	firstItem Item,
-	itemsClosed bool,
 	cfg WorkerConfig,
-) (batch []Item, carry *Item, closed bool) {
-	batch = []Item{firstItem}
+) (batch []Item, carry *Item) {
 	textsInBatch := len(firstItem.Texts)
-	if itemsClosed || len(batch) >= cfg.BatchMaxSize || textsInBatch >= cfg.BatchMaxTexts {
-		return batch, nil, itemsClosed
+	if cfg.BatchMaxSize <= 1 || textsInBatch >= cfg.BatchMaxTexts {
+		return []Item{firstItem}, nil
 	}
+
+	capHint := min(cfg.BatchMaxSize, max(1, cfg.BatchMaxTexts-textsInBatch+1))
+	batch = make([]Item, 1, capHint)
+	batch[0] = firstItem
 
 	timer := time.NewTimer(cfg.BatchWindow)
 	defer timer.Stop()
 	for len(batch) < cfg.BatchMaxSize && textsInBatch < cfg.BatchMaxTexts {
 		select {
 		case <-ctx.Done():
-			return batch, nil, false
+			return batch, nil
 		case <-timer.C:
-			return batch, nil, false
+			return batch, nil
 		case item, ok := <-items:
 			if !ok {
-				return batch, nil, true
+				return batch, nil
 			}
 			if textsInBatch+len(item.Texts) > cfg.BatchMaxTexts {
 				stashed := item
-				return batch, &stashed, false
+				return batch, &stashed
 			}
 			batch = append(batch, item)
 			textsInBatch += len(item.Texts)
 		}
 	}
-	return batch, nil, false
+	return batch, nil
 }
 
 type batchItemState struct {
@@ -261,8 +246,6 @@ type batchIndex struct {
 	states      []batchItemState
 }
 
-// processBatch processes batch without a cache and returns per-item results in
-// batch order.
 func processBatch(ctx context.Context, batch []Item, emb embed.Embedder) []Result {
 	results := make([]Result, len(batch))
 	indexByID := make(map[string]int, len(batch))
@@ -298,13 +281,14 @@ func processBatchWithCallback(
 	uniqueVecs := make([][]float32, len(idx.uniqueTexts))
 	resolved := make([]bool, len(idx.uniqueTexts))
 
+	hitCount := 0
 	if cache != nil && len(idx.uniqueTexts) > 0 {
 		hits := cache.GetManyIfPresent(ctx, idx.uniqueTexts, canonicalEmbeddingDim)
-		applyCacheHits(hits, idx, uniqueVecs, resolved)
+		hitCount = applyCacheHits(hits, idx, uniqueVecs, resolved)
 	}
 	completeReadyItems(idx.states, uniqueVecs, onResult)
 
-	missIDs := collectUnresolvedIDs(resolved)
+	missIDs := collectUnresolvedIDs(resolved, len(idx.uniqueTexts)-hitCount)
 	if len(missIDs) == 0 {
 		return
 	}
@@ -369,17 +353,20 @@ func indexBatchTexts(batch []Item) batchIndex {
 	}
 }
 
-func applyCacheHits(hits map[int][]float32, idx batchIndex, uniqueVecs [][]float32, resolved []bool) {
+func applyCacheHits(hits map[int][]float32, idx batchIndex, uniqueVecs [][]float32, resolved []bool) int {
+	applied := 0
 	for id, vec := range hits {
 		if id < 0 || id >= len(uniqueVecs) || len(vec) == 0 {
 			continue
 		}
 		uniqueVecs[id] = vec
 		resolved[id] = true
+		applied++
 		for _, itemIdx := range idx.waiters[id] {
 			idx.states[itemIdx].remaining--
 		}
 	}
+	return applied
 }
 
 func completeReadyItems(states []batchItemState, uniqueVecs [][]float32, onResult func(Item, Result)) {
@@ -392,8 +379,11 @@ func completeReadyItems(states []batchItemState, uniqueVecs [][]float32, onResul
 	}
 }
 
-func collectUnresolvedIDs(resolved []bool) []int {
-	var missIDs []int
+func collectUnresolvedIDs(resolved []bool, missCount int) []int {
+	if missCount <= 0 {
+		return nil
+	}
+	missIDs := make([]int, 0, missCount)
 	for id, ok := range resolved {
 		if !ok {
 			missIDs = append(missIDs, id)
@@ -447,7 +437,18 @@ func processTEIChunk(
 }
 
 func backfillCanonical(ctx context.Context, cache Cache, chunkTexts []string, embs [][]float32) {
-	if cache == nil {
+	if cache == nil || len(embs) == 0 {
+		return
+	}
+	allCanonical := true
+	for _, vec := range embs {
+		if len(vec) != canonicalEmbeddingDim {
+			allCanonical = false
+			break
+		}
+	}
+	if allCanonical {
+		cache.SetMany(ctx, chunkTexts, canonicalEmbeddingDim, embs)
 		return
 	}
 	keys := make([]string, 0, len(chunkTexts))
@@ -552,8 +553,6 @@ func validBackendDimensions(vectors [][]float32, dims int) bool {
 	return true
 }
 
-// truncateToDims mirrors the sync path: a 512-dimension request returns the
-// leading 512 components of the model output with clipped capacity.
 func truncateToDims(emb []float32, dims int) []float32 {
 	if dims == 512 && len(emb) >= 512 {
 		return emb[:512:512]
