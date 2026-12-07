@@ -2,8 +2,12 @@ package embed
 
 import (
 	"encoding/json"
+	"errors"
+	"slices"
 	"testing"
 )
+
+const testInputHello = "hello"
 
 func TestEmbeddingsRequest_Unmarshal(t *testing.T) {
 	// Single string input
@@ -12,7 +16,7 @@ func TestEmbeddingsRequest_Unmarshal(t *testing.T) {
 	if err := json.Unmarshal([]byte(json1), &req1); err != nil {
 		t.Fatalf("unmarshal error: %v", err)
 	}
-	if len(req1.Input) != 1 || req1.Input[0] != "hello" {
+	if len(req1.Input) != 1 || req1.Input[0] != testInputHello {
 		t.Errorf("unexpected: %v", req1.Input)
 	}
 
@@ -33,6 +37,144 @@ func TestEmbeddingsRequest_Unmarshal(t *testing.T) {
 	}
 	if req2.EncodingFormat == nil || *req2.EncodingFormat != EncodingFormatBase64 {
 		t.Errorf("unexpected encoding_format: %v", req2.EncodingFormat)
+	}
+}
+
+func TestEmbeddingsRequestUnmarshalMatrix(t *testing.T) {
+	validCases := []struct {
+		name    string
+		payload string
+		wantNil bool
+		want    []string
+	}{
+		{
+			name:    "single_string",
+			payload: `{"model":"test","input":"hello"}`,
+			want:    []string{testInputHello},
+		},
+		{
+			name:    "whitespace_padded_single_string",
+			payload: `{"model":"test","input":  "hello"  }`,
+			want:    []string{testInputHello},
+		},
+		{
+			name:    "string_array",
+			payload: `{"model":"test","input":["a","b"]}`,
+			want:    []string{"a", "b"},
+		},
+		{
+			name:    "empty_string",
+			payload: `{"model":"test","input":""}`,
+			want:    []string{""},
+		},
+		{
+			name:    "empty_array",
+			payload: `{"model":"test","input":[]}`,
+			want:    []string{},
+		},
+		{
+			name:    "json_null",
+			payload: `{"model":"test","input":null}`,
+			wantNil: true,
+		},
+		{
+			name:    "whitespace_padded_json_null",
+			payload: `{"model":"test","input":  null  }`,
+			wantNil: true,
+		},
+		{
+			name:    "literal_null_string",
+			payload: `{"model":"test","input":"  null  "}`,
+			want:    []string{"  null  "},
+		},
+		{
+			name:    "absent_input_field",
+			payload: `{"model":"test"}`,
+			wantNil: true,
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var req EmbeddingsRequest
+			if err := json.Unmarshal([]byte(tc.payload), &req); err != nil {
+				t.Fatalf("Unmarshal(%s) error = %v, want nil", tc.payload, err)
+			}
+			if tc.wantNil {
+				if req.Input != nil {
+					t.Fatalf("req.Input = %#v, want nil", req.Input)
+				}
+				return
+			}
+			if req.Input == nil {
+				t.Fatalf("req.Input = nil, want %#v", tc.want)
+			}
+			if !slices.Equal(req.Input, tc.want) {
+				t.Fatalf("req.Input = %#v, want %#v", req.Input, tc.want)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name      string
+		payload   string
+		wantValue string
+	}{
+		{
+			name:      "number_input",
+			payload:   `{"model":"test","input":123}`,
+			wantValue: "number",
+		},
+		{
+			name:      "array_with_number_element",
+			payload:   `{"model":"test","input":[123]}`,
+			wantValue: "number",
+		},
+		{
+			name:      "object_input",
+			payload:   `{"model":"test","input":{}}`,
+			wantValue: "object",
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var req EmbeddingsRequest
+			err := json.Unmarshal([]byte(tc.payload), &req)
+			if err == nil {
+				t.Fatalf("Unmarshal(%s) error = nil, want UnmarshalTypeError", tc.payload)
+			}
+			var typeErr *json.UnmarshalTypeError
+			if !errors.As(err, &typeErr) {
+				t.Fatalf("Unmarshal(%s) error = %T (%v), want *json.UnmarshalTypeError", tc.payload, err, err)
+			}
+			if typeErr.Value != tc.wantValue {
+				t.Fatalf("UnmarshalTypeError.Value = %q, want %q", typeErr.Value, tc.wantValue)
+			}
+		})
+	}
+}
+
+func TestEmbeddingsRequestUnmarshalResetsInputOnReuse(t *testing.T) {
+	payloads := []struct {
+		name    string
+		payload string
+	}{
+		{name: "absent_field", payload: `{"model":"test"}`},
+		{name: "json_null", payload: `{"model":"test","input":null}`},
+		{name: "whitespace_json_null", payload: `{"model":"test","input":  null  }`},
+	}
+
+	for _, tc := range payloads {
+		t.Run(tc.name, func(t *testing.T) {
+			req := EmbeddingsRequest{Input: []string{"stale"}}
+			if err := json.Unmarshal([]byte(tc.payload), &req); err != nil {
+				t.Fatalf("Unmarshal(%s) error = %v", tc.payload, err)
+			}
+			if req.Input != nil {
+				t.Fatalf("reused req.Input = %#v, want nil", req.Input)
+			}
+		})
 	}
 }
 
@@ -86,5 +228,50 @@ func TestEmbeddingObjSetters(t *testing.T) {
 	}
 	if gotString != "AAAA" {
 		t.Fatalf("Embedding base64 = %q, want AAAA", gotString)
+	}
+}
+
+func BenchmarkEmbeddingsRequestUnmarshalSingle(b *testing.B) {
+	payload := []byte(`{"model":"deepvk/USER-bge-m3","input":"What are the procurement requirements under Federal Law 44-FZ?"}`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var req EmbeddingsRequest
+		if err := json.Unmarshal(payload, &req); err != nil {
+			b.Fatal(err)
+		}
+		if len(req.Input) != 1 {
+			b.Fatalf("len(Input) = %d, want 1", len(req.Input))
+		}
+	}
+}
+
+func BenchmarkEmbeddingsRequestUnmarshalSingleWhitespace(b *testing.B) {
+	payload := []byte(`{"model":"deepvk/USER-bge-m3","input":  "What are the procurement requirements under Federal Law 44-FZ?"  }`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var req EmbeddingsRequest
+		if err := json.Unmarshal(payload, &req); err != nil {
+			b.Fatal(err)
+		}
+		if len(req.Input) != 1 {
+			b.Fatalf("len(Input) = %d, want 1", len(req.Input))
+		}
+	}
+}
+
+func BenchmarkEmbeddingsRequestUnmarshalArray(b *testing.B) {
+	payload := []byte(`{"model":"deepvk/USER-bge-m3","input":["first clause","second clause","third clause","fourth clause"]}`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var req EmbeddingsRequest
+		if err := json.Unmarshal(payload, &req); err != nil {
+			b.Fatal(err)
+		}
+		if len(req.Input) != 4 {
+			b.Fatalf("len(Input) = %d, want 4", len(req.Input))
+		}
 	}
 }

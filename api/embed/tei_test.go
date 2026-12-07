@@ -1,17 +1,84 @@
 package embed
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
+const (
+	testTEIModel         = "model-a"
+	testContentTypeHdr   = "Content-Type"
+	testContentTypeJSON  = "application/json"
+	testErrModelMismatch = "model_mismatch"
+	testErrHTTPError     = "http_error"
+	testErrCircuitOpen   = "circuit_open"
+	testInputFirst       = "first"
+	testInputSecond      = "second"
+	testExpectedDim      = 1024
+)
+
+func makeTestVector(dim int, base float32) []float32 {
+	vec := make([]float32, dim)
+	for i := range vec {
+		vec[i] = base + float32(i)*0.001
+	}
+	return vec
+}
+
+func marshalTEIEmbeddings(t *testing.T, vectors ...[]float32) []byte {
+	t.Helper()
+	data := make([]teiEmbeddingObj, len(vectors))
+	for i, v := range vectors {
+		data[i] = teiEmbeddingObj{Embedding: v}
+	}
+	payload, err := json.Marshal(teiResponse{
+		Object: ObjectList,
+		Data:   data,
+	})
+	if err != nil {
+		t.Fatalf("marshal TEI response: %v", err)
+	}
+	return payload
+}
+
+func assertCapturedTEIRequest(t *testing.T, captured teiRequest, wantModel string, wantInputs ...string) {
+	t.Helper()
+	if captured.Model != wantModel {
+		t.Fatalf("request model = %q, want %s", captured.Model, wantModel)
+	}
+	if !captured.Truncate {
+		t.Fatal("request truncate = false, want true")
+	}
+	inputs, ok := captured.Input.([]any)
+	if !ok {
+		t.Fatalf("request input type = %T, want []any", captured.Input)
+	}
+	if len(inputs) != len(wantInputs) {
+		t.Fatalf("request input length = %d, want %d", len(inputs), len(wantInputs))
+	}
+	for i, want := range wantInputs {
+		if inputs[i] != want {
+			t.Fatalf("request input[%d] = %#v, want %q", i, inputs[i], want)
+		}
+	}
+}
+
 func TestTEIClientEmbedSendsBatchAndReturnsEmbeddings(t *testing.T) {
+	vec0 := makeTestVector(testExpectedDim, 1)
+	vec0[2] = 3
+	vec1 := makeTestVector(testExpectedDim, 4)
+	respBody := marshalTEIEmbeddings(t, vec0, vec1)
+
 	var captured teiRequest
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/embeddings" {
@@ -23,38 +90,26 @@ func TestTEIClientEmbedSendsBatchAndReturnsEmbeddings(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&captured); err != nil {
 			t.Fatalf("decode request: %v", err)
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"object":"list","data":[{"embedding":[1,2,3]},{"embedding":[4,5,6]}]}`))
+		w.Header().Set(testContentTypeHdr, testContentTypeJSON)
+		_, _ = w.Write(respBody)
 	}))
 	defer server.Close()
 
-	client := NewTEIClient(server.URL, "model-a", server.Client())
-	got, err := client.Embed(context.Background(), []string{"first", "second"})
+	client := NewTEIClient(server.URL, testTEIModel, server.Client())
+	got, err := client.Embed(context.Background(), []string{testInputFirst, testInputSecond})
 	if err != nil {
 		t.Fatalf("Embed returned error: %v", err)
 	}
-	if captured.Model != "model-a" {
-		t.Fatalf("request model = %q, want model-a", captured.Model)
-	}
-	if !captured.Truncate {
-		t.Fatal("request truncate = false, want true")
-	}
-	inputs, ok := captured.Input.([]any)
-	if !ok {
-		t.Fatalf("request input type = %T, want []any", captured.Input)
-	}
-	if got, want := len(inputs), 2; got != want {
-		t.Fatalf("request input length = %d, want %d", got, want)
-	}
-	if inputs[0] != "first" || inputs[1] != "second" {
-		t.Fatalf("request input = %#v", inputs)
-	}
+	assertCapturedTEIRequest(t, captured, testTEIModel, testInputFirst, testInputSecond)
 
 	if gotLen, wantLen := len(got), 2; gotLen != wantLen {
 		t.Fatalf("embedding count = %d, want %d", gotLen, wantLen)
 	}
+	if len(got[0]) != testExpectedDim || len(got[1]) != testExpectedDim {
+		t.Fatalf("embedding dims = (%d, %d), want (%d, %d)", len(got[0]), len(got[1]), testExpectedDim, testExpectedDim)
+	}
 	if got[0][2] != 3 || got[1][0] != 4 {
-		t.Fatalf("unexpected embeddings: %#v", got)
+		t.Fatalf("unexpected embeddings: got[0][2]=%v, got[1][0]=%v", got[0][2], got[1][0])
 	}
 }
 
@@ -78,6 +133,7 @@ func TestTEIClientEmbedReturnsStatusError(t *testing.T) {
 }
 
 func TestTEIClientEmbedRetriesRetriableStatus(t *testing.T) {
+	okBody := marshalTEIEmbeddings(t, makeTestVector(testExpectedDim, 1))
 	var attempts atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		attempt := attempts.Add(1)
@@ -85,12 +141,12 @@ func TestTEIClientEmbedRetriesRetriableStatus(t *testing.T) {
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"object":"list","data":[{"embedding":[1,2,3]}]}`))
+		w.Header().Set(testContentTypeHdr, testContentTypeJSON)
+		_, _ = w.Write(okBody)
 	}))
 	defer server.Close()
 
-	client := NewTEIClient(server.URL, "model-a", server.Client())
+	client := NewTEIClient(server.URL, testTEIModel, server.Client())
 	got, err := client.Embed(context.Background(), []string{"x"})
 	if err != nil {
 		t.Fatalf("Embed returned error after retry: %v", err)
@@ -98,8 +154,8 @@ func TestTEIClientEmbedRetriesRetriableStatus(t *testing.T) {
 	if attempts.Load() != 2 {
 		t.Fatalf("attempts = %d, want 2", attempts.Load())
 	}
-	if len(got) != 1 || len(got[0]) != 3 {
-		t.Fatalf("embeddings = %#v, want one 3-dim vector", got)
+	if len(got) != 1 || len(got[0]) != testExpectedDim {
+		t.Fatalf("embeddings len = (%d, %d), want (1, %d)", len(got), len(got[0]), testExpectedDim)
 	}
 }
 
@@ -189,5 +245,427 @@ func TestRetryBackoffIsJitteredWithinHalfToFull(t *testing.T) {
 		if len(seen) == 1 {
 			t.Fatalf("retryBackoff(%d) returned the same value 20 times; expected jitter", attempt)
 		}
+	}
+}
+
+func TestTEIClientEmbedRejectsWrongVectorCount(t *testing.T) {
+	v0 := makeTestVector(testExpectedDim, 1)
+	v1 := makeTestVector(testExpectedDim, 2)
+	v2 := makeTestVector(testExpectedDim, 3)
+
+	cases := []struct {
+		name        string
+		body        []byte
+		wantErrPart string
+	}{
+		{
+			name:        "fewer_than_requested",
+			body:        marshalTEIEmbeddings(t, v0),
+			wantErrPart: "wrong count",
+		},
+		{
+			name:        "more_than_requested",
+			body:        marshalTEIEmbeddings(t, v0, v1, v2),
+			wantErrPart: "wrong count",
+		},
+		{
+			name:        "empty_data",
+			body:        []byte(`{"object":"list","data":[]}`),
+			wantErrPart: "empty data",
+		},
+		{
+			name:        "missing_data_field",
+			body:        []byte(`{"object":"list"}`),
+			wantErrPart: "empty data",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				attempts.Add(1)
+				w.Header().Set(testContentTypeHdr, testContentTypeJSON)
+				_, _ = w.Write(tc.body)
+			}))
+			defer server.Close()
+
+			var mu sync.Mutex
+			var errReasons []string
+			var batchFills []int
+			client := NewTEIClient(server.URL, testTEIModel, server.Client()).WithObservers(Observers{
+				ObserveError: func(reason string) {
+					mu.Lock()
+					errReasons = append(errReasons, reason)
+					mu.Unlock()
+				},
+				ObserveBatchFill: func(inputs int) {
+					mu.Lock()
+					batchFills = append(batchFills, inputs)
+					mu.Unlock()
+				},
+			})
+
+			// Call beyond circuitFailureThreshold (3) to verify non-retriable count mismatches do not trip the circuit.
+			for call := 1; call <= 4; call++ {
+				_, err := client.Embed(context.Background(), []string{testInputFirst, testInputSecond})
+				if err == nil {
+					t.Fatalf("call %d: Embed error = nil, want error containing %q", call, tc.wantErrPart)
+				}
+				if !strings.Contains(err.Error(), tc.wantErrPart) {
+					t.Fatalf("call %d: err = %q, want substring %q", call, err.Error(), tc.wantErrPart)
+				}
+				if got := attempts.Load(); got != int32(call) {
+					t.Fatalf("call %d: attempts = %d, want %d (non-retriable, circuit not tripped)", call, got, call)
+				}
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(errReasons) != 4 {
+				t.Fatalf("ObserveError calls = %v, want 4 %q entries", errReasons, testErrModelMismatch)
+			}
+			for i, r := range errReasons {
+				if r != testErrModelMismatch {
+					t.Fatalf("errReasons[%d] = %q, want %q", i, r, testErrModelMismatch)
+				}
+			}
+			if len(batchFills) != 4 {
+				t.Fatalf("ObserveBatchFill calls = %v, want 4 entries of 2", batchFills)
+			}
+			for i, n := range batchFills {
+				if n != 2 {
+					t.Fatalf("batchFills[%d] = %d, want 2", i, n)
+				}
+			}
+		})
+	}
+}
+
+func TestTEIClientEmbedRejectsWrongEmbeddingDimension(t *testing.T) {
+	goodVec := makeTestVector(testExpectedDim, 1)
+	cases := []struct {
+		name string
+		dim  int
+	}{
+		{name: "dim_0", dim: 0},
+		{name: "dim_512", dim: 512},
+		{name: "dim_1025", dim: 1025},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			badVec := makeTestVector(tc.dim, 2)
+			body := marshalTEIEmbeddings(t, goodVec, badVec)
+
+			var attempts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				attempts.Add(1)
+				w.Header().Set(testContentTypeHdr, testContentTypeJSON)
+				_, _ = w.Write(body)
+			}))
+			defer server.Close()
+
+			var mu sync.Mutex
+			var errReasons []string
+			var batchFills []int
+			client := NewTEIClient(server.URL, testTEIModel, server.Client()).WithObservers(Observers{
+				ObserveError: func(reason string) {
+					mu.Lock()
+					errReasons = append(errReasons, reason)
+					mu.Unlock()
+				},
+				ObserveBatchFill: func(inputs int) {
+					mu.Lock()
+					batchFills = append(batchFills, inputs)
+					mu.Unlock()
+				},
+			})
+
+			for call := 1; call <= 4; call++ {
+				_, err := client.Embed(context.Background(), []string{testInputFirst, testInputSecond})
+				if err == nil {
+					t.Fatalf("call %d: Embed error = nil, want dimension mismatch error", call)
+				}
+				if !strings.Contains(err.Error(), "wrong dimension") {
+					t.Fatalf("call %d: err = %q, want substring %q", call, err.Error(), "wrong dimension")
+				}
+				if got := attempts.Load(); got != int32(call) {
+					t.Fatalf("call %d: attempts = %d, want %d (non-retriable, circuit not tripped)", call, got, call)
+				}
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(errReasons) != 4 || errReasons[0] != testErrModelMismatch {
+				t.Fatalf("ObserveError calls = %v, want 4 %q entries", errReasons, testErrModelMismatch)
+			}
+			if len(batchFills) != 4 || batchFills[0] != 2 {
+				t.Fatalf("ObserveBatchFill calls = %v, want 4 entries of 2", batchFills)
+			}
+		})
+	}
+}
+
+func TestTEIClientEmbedObservesHTTPErrorAndSingleBatchFillAcrossRetries(t *testing.T) {
+	okBody := marshalTEIEmbeddings(t, makeTestVector(testExpectedDim, 1), makeTestVector(testExpectedDim, 2))
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if attempts.Add(1) == 1 {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set(testContentTypeHdr, testContentTypeJSON)
+		_, _ = w.Write(okBody)
+	}))
+	defer server.Close()
+
+	var mu sync.Mutex
+	var errReasons []string
+	var batchFills []int
+	var durationCalls int
+	client := NewTEIClient(server.URL, testTEIModel, server.Client()).WithObservers(Observers{
+		ObserveDuration: func(time.Duration) {
+			mu.Lock()
+			durationCalls++
+			mu.Unlock()
+		},
+		ObserveError: func(reason string) {
+			mu.Lock()
+			errReasons = append(errReasons, reason)
+			mu.Unlock()
+		},
+		ObserveBatchFill: func(inputs int) {
+			mu.Lock()
+			batchFills = append(batchFills, inputs)
+			mu.Unlock()
+		},
+	})
+	client.retryBaseBackoff = time.Millisecond
+
+	got, err := client.Embed(context.Background(), []string{testInputFirst, testInputSecond})
+	if err != nil {
+		t.Fatalf("Embed returned error: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("len(got) = %d, want 2", len(got))
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts.Load())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(errReasons) != 1 || errReasons[0] != testErrHTTPError {
+		t.Fatalf("ObserveError calls = %v, want [%q]", errReasons, testErrHTTPError)
+	}
+	if len(batchFills) != 1 || batchFills[0] != 2 {
+		t.Fatalf("ObserveBatchFill calls = %v, want [2] (once per logical call)", batchFills)
+	}
+	if durationCalls != 2 {
+		t.Fatalf("ObserveDuration calls = %d, want 2", durationCalls)
+	}
+}
+
+func TestTEIClientEmbedObservesCircuitOpenError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	var mu sync.Mutex
+	var errReasons []string
+	var batchFills []int
+	client := NewTEIClient(server.URL, testTEIModel, server.Client()).WithObservers(Observers{
+		ObserveError: func(reason string) {
+			mu.Lock()
+			errReasons = append(errReasons, reason)
+			mu.Unlock()
+		},
+		ObserveBatchFill: func(inputs int) {
+			mu.Lock()
+			batchFills = append(batchFills, inputs)
+			mu.Unlock()
+		},
+	})
+	client.retryMaxAttempts = 1
+	client.retryBaseBackoff = time.Millisecond
+
+	for i := 0; i < 3; i++ {
+		if _, err := client.Embed(context.Background(), []string{"x"}); err == nil {
+			t.Fatalf("call %d: Embed error = nil, want 503 error", i)
+		}
+	}
+
+	mu.Lock()
+	errReasons = nil
+	batchFills = nil
+	mu.Unlock()
+
+	_, err := client.Embed(context.Background(), []string{"x"})
+	if err == nil || !strings.Contains(err.Error(), "TEI circuit open") {
+		t.Fatalf("Embed err = %v, want TEI circuit open", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(errReasons) != 1 || errReasons[0] != testErrCircuitOpen {
+		t.Fatalf("ObserveError calls = %v, want [%q]", errReasons, testErrCircuitOpen)
+	}
+	if len(batchFills) != 0 {
+		t.Fatalf("ObserveBatchFill calls on circuit open = %v, want empty", batchFills)
+	}
+}
+
+func TestTEIClientEmbedPreallocatesExact1024Capacity(t *testing.T) {
+	okBody := marshalTEIEmbeddings(t, makeTestVector(testExpectedDim, 1), makeTestVector(testExpectedDim, 2))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(testContentTypeHdr, testContentTypeJSON)
+		_, _ = w.Write(okBody)
+	}))
+	defer server.Close()
+
+	client := NewTEIClient(server.URL, testTEIModel, server.Client())
+	got, err := client.Embed(context.Background(), []string{testInputFirst, testInputSecond})
+	if err != nil {
+		t.Fatalf("Embed returned error: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("len(got) = %d, want 2", len(got))
+	}
+	for i, vec := range got {
+		if len(vec) != testExpectedDim {
+			t.Fatalf("len(got[%d]) = %d, want %d", i, len(vec), testExpectedDim)
+		}
+		if cap(vec) != testExpectedDim {
+			t.Fatalf("cap(got[%d]) = %d, want exact %d", i, cap(vec), testExpectedDim)
+		}
+	}
+}
+
+func TestTEIClientEmbedDrainsBodyAndReusesKeepAliveConnection(t *testing.T) {
+	okBody := append(marshalTEIEmbeddings(t, makeTestVector(testExpectedDim, 1)), '\n', ' ')
+	errBody := strings.Repeat("service temporarily unavailable\n", 128) // 4 KiB unread error payload
+
+	var attempts atomic.Int32
+	var newConns atomic.Int32
+	var mu sync.Mutex
+	var remoteAddrs []string
+
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		remoteAddrs = append(remoteAddrs, r.RemoteAddr)
+		mu.Unlock()
+		if attempts.Add(1) == 1 {
+			w.Header().Set(testContentTypeHdr, "text/plain")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(errBody))
+			return
+		}
+		w.Header().Set(testContentTypeHdr, testContentTypeJSON)
+		_, _ = w.Write(okBody)
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	server.Start()
+	defer server.Close()
+
+	client := NewTEIClient(server.URL, testTEIModel, server.Client())
+	client.retryBaseBackoff = time.Millisecond
+
+	if _, err := client.Embed(context.Background(), []string{testInputFirst}); err != nil {
+		t.Fatalf("first Embed returned error: %v", err)
+	}
+	// Second logical call confirms trailing bytes after 200 JSON also drain cleanly.
+	if _, err := client.Embed(context.Background(), []string{testInputSecond}); err != nil {
+		t.Fatalf("second Embed returned error: %v", err)
+	}
+
+	if got := attempts.Load(); got != 3 {
+		t.Fatalf("attempts = %d, want 3 (503 + retry 200 + second 200)", got)
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("new TCP connections = %d, want 1 (keep-alive reused across 503 retry and trailing JSON bytes)", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(remoteAddrs) != 3 || remoteAddrs[0] != remoteAddrs[1] || remoteAddrs[1] != remoteAddrs[2] {
+		t.Fatalf("remoteAddrs = %v, want all requests on the same keep-alive connection", remoteAddrs)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+type trackingReadCloser struct {
+	r               io.Reader
+	bytesRead       int64
+	readBeforeClose int64
+	closed          bool
+}
+
+func (t *trackingReadCloser) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	t.bytesRead += int64(n)
+	return n, err
+}
+
+func (t *trackingReadCloser) Close() error {
+	if !t.closed {
+		t.readBeforeClose = t.bytesRead
+		t.closed = true
+	}
+	return nil
+}
+
+func TestTEIClientEmbedDrainsErrorBodyUpToCapBeforeClose(t *testing.T) {
+	cases := []struct {
+		name      string
+		bodyBytes int
+		wantRead  int64
+	}{
+		{
+			name:      "drains_small_error_body",
+			bodyBytes: 4 << 10,
+			wantRead:  4 << 10,
+		},
+		{
+			name:      "caps_drain_at_64KiB",
+			bodyBytes: 128 << 10,
+			wantRead:  64 << 10,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tracker := &trackingReadCloser{
+				r: bytes.NewReader(bytes.Repeat([]byte("e"), tc.bodyBytes)),
+			}
+			httpClient := &http.Client{
+				Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusBadRequest,
+						Body:       tracker,
+						Header:     make(http.Header),
+					}, nil
+				}),
+			}
+			client := NewTEIClient("http://tei.local", testTEIModel, httpClient)
+			if _, err := client.Embed(context.Background(), []string{"x"}); err == nil {
+				t.Fatal("Embed error = nil, want 400 status error")
+			}
+			if !tracker.closed {
+				t.Fatal("response body was not closed")
+			}
+			if tracker.readBeforeClose != tc.wantRead {
+				t.Fatalf("bytes drained before Close = %d, want %d", tracker.readBeforeClose, tc.wantRead)
+			}
+		})
 	}
 }

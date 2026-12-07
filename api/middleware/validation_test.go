@@ -211,27 +211,18 @@ func TestValidationInvalidJSONMalformed(t *testing.T) {
 }
 
 func TestValidationInvalidJSONNonString(t *testing.T) {
-	// input:[123] — array element must be string. Per spec T-E-4 this must
-	// return 400 invalid_request_error, NOT the leaky "json: cannot unmarshal"
-	// from the original embedding handler. Our middleware emits a clean
-	// invalid_json envelope because the JSON itself parses as a valid
-	// []interface{} but fails type-check inside the request struct.
-	//
-	// The EmbeddingsRequest.UnmarshalJSON accepts only string or []string
-	// for input. A []interface{} like [123] would be caught at the JSON
-	// decoder level before our type-specific check. So we get invalid_json
-	// here. That's the right behavior: callers should not see Go internals.
+	// input:[123] — array element must be string. Direct array dispatch returns
+	// a *json.UnmarshalTypeError with Value="number", mapped by handleBindError
+	// to a clean 400 input_required envelope without leaking Go internals.
 	body := `{"input":[123]}`
 	w := runMiddleware(t, body, int64(len(body)))
-	if w.Code != http.StatusBadRequest {
-		t.Errorf("status = %d, want 400", w.Code)
-	}
+	assertCode(t, w, handlers.CodeInputRequired, http.StatusBadRequest, paramInput)
 	var resp handlers.ErrorResponse
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal envelope: %v; body=%s", err, w.Body.String())
 	}
-	if resp.Error.Message != "input must be an array of strings, got array" {
-		t.Fatalf("message = %q, want clean array element message", resp.Error.Message)
+	if resp.Error.Message != "input must be an array of strings, got number" {
+		t.Fatalf("message = %q, want %q", resp.Error.Message, "input must be an array of strings, got number")
 	}
 	if strings.Contains(resp.Error.Message, "input[") {
 		t.Fatalf("message should not contain malformed input[ prefix: %q", resp.Error.Message)
@@ -240,6 +231,49 @@ func TestValidationInvalidJSONNonString(t *testing.T) {
 	// Body must NOT contain the leaky "json: cannot unmarshal" string.
 	if strings.Contains(w.Body.String(), "json: cannot unmarshal") {
 		t.Errorf("body leaks Go internals: %s", w.Body.String())
+	}
+}
+
+func TestValidationNullInput(t *testing.T) {
+	for _, body := range []string{`{"input":null}`, `{"input":  null  }`} {
+		w := runMiddleware(t, body, int64(len(body)))
+		assertCode(t, w, handlers.CodeInputRequired, http.StatusBadRequest, paramInput)
+	}
+}
+
+func TestValidationNonStringInputTypes(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		wantMsg string
+	}{
+		{
+			name:    "number_input",
+			body:    `{"input":123}`,
+			wantMsg: "input must be an array of strings, got number",
+		},
+		{
+			name:    "object_input",
+			body:    `{"input":{}}`,
+			wantMsg: "input must be an array of strings, got object",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := runMiddleware(t, tc.body, int64(len(tc.body)))
+			assertCode(t, w, handlers.CodeInputRequired, http.StatusBadRequest, paramInput)
+			var resp handlers.ErrorResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("unmarshal envelope: %v; body=%s", err, w.Body.String())
+			}
+			if resp.Error.Message != tc.wantMsg {
+				t.Fatalf("message = %q, want %q", resp.Error.Message, tc.wantMsg)
+			}
+			if strings.Contains(w.Body.String(), "json: cannot unmarshal") {
+				t.Errorf("body leaks Go internals: %s", w.Body.String())
+			}
+		})
 	}
 }
 

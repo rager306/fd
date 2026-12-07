@@ -6,11 +6,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	expectedTEIEmbeddingDim  = 1024
+	maxTEIResponseDrainBytes = 64 << 10
+
+	teiErrReasonTimeout       = "timeout"
+	teiErrReasonHTTPError     = "http_error"
+	teiErrReasonCircuitOpen   = "circuit_open"
+	teiErrReasonModelMismatch = "model_mismatch"
+	teiErrReasonTransport     = "transport"
 )
 
 // TEIClient calls a Text Embeddings Inference (TEI) OpenAI-compatible
@@ -106,6 +118,7 @@ func (c *TEIClient) Embed(ctx context.Context, texts []string) ([][]float32, err
 		return nil, fmt.Errorf("no texts provided")
 	}
 	if err := c.checkCircuitOpen(); err != nil {
+		c.observeError(teiErrReasonCircuitOpen)
 		return nil, err
 	}
 
@@ -127,13 +140,15 @@ func (c *TEIClient) Embed(ctx context.Context, texts []string) ([][]float32, err
 		return nil, fmt.Errorf("marshal error: %w", err)
 	}
 
+	c.reportBatchFill(len(texts))
+
 	maxAttempts := c.retryMaxAttempts
 	if maxAttempts < 1 {
 		maxAttempts = 1
 	}
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		embeddings, retriable, err := c.doEmbedRequest(ctx, jsonBody)
+		embeddings, retriable, err := c.doEmbedRequest(ctx, jsonBody, len(texts))
 		if err == nil {
 			c.recordTEISuccess()
 			return embeddings, nil
@@ -154,15 +169,15 @@ func (c *TEIClient) Embed(ctx context.Context, texts []string) ([][]float32, err
 	return nil, lastErr
 }
 
-func (c *TEIClient) doEmbedRequest(ctx context.Context, jsonBody []byte) (embeddings [][]float32, retriable bool, err error) {
+func (c *TEIClient) doEmbedRequest(ctx context.Context, jsonBody []byte, expectedCount int) (embeddings [][]float32, retriable bool, err error) {
 	started := time.Now()
 	if c.metrics.incInFlight != nil {
 		c.metrics.incInFlight()
 		defer c.metrics.decInFlight()
 	}
-	defer c.recordDuration(started, err)
+	defer func() { c.recordDuration(started, err) }()
 
-	req, err := http.NewRequestWithContext(ctx, "POST", c.baseURL+"/embeddings", bytes.NewReader(jsonBody))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/embeddings", bytes.NewReader(jsonBody))
 	if err != nil {
 		return nil, false, err
 	}
@@ -175,27 +190,49 @@ func (c *TEIClient) doEmbedRequest(ctx context.Context, jsonBody []byte) (embedd
 		}
 		return nil, true, err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxTEIResponseDrainBytes))
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode != http.StatusOK {
 		return nil, isRetriableTEIStatus(resp.StatusCode), fmt.Errorf("TEI returned status %d", resp.StatusCode)
 	}
 
-	var result teiResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, false, fmt.Errorf("decode error: %w", err)
-	}
-
-	if len(result.Data) == 0 {
-		return nil, false, fmt.Errorf("TEI returned empty data")
-	}
-
-	embeddings = make([][]float32, len(result.Data))
-	for i, d := range result.Data {
-		embeddings[i] = d.Embedding
+	embeddings, err = decodeTEIEmbeddings(resp.Body, expectedCount)
+	if err != nil {
+		return nil, false, err
 	}
 
 	return embeddings, false, nil
+}
+
+func decodeTEIEmbeddings(body io.Reader, expectedCount int) ([][]float32, error) {
+	data := make([]teiEmbeddingObj, expectedCount)
+	for i := range data {
+		data[i].Embedding = make([]float32, 0, expectedTEIEmbeddingDim)
+	}
+	result := teiResponse{Data: data[:0]}
+	if err := json.NewDecoder(body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("decode error: %w", err)
+	}
+
+	if len(result.Data) == 0 {
+		return nil, fmt.Errorf("TEI returned empty data")
+	}
+	if len(result.Data) != expectedCount {
+		return nil, fmt.Errorf("TEI returned wrong count: expected %d, got %d", expectedCount, len(result.Data))
+	}
+
+	embeddings := make([][]float32, len(result.Data))
+	for i, d := range result.Data {
+		if len(d.Embedding) != expectedTEIEmbeddingDim {
+			return nil, fmt.Errorf("TEI returned wrong dimension at index %d: expected %d, got %d", i, expectedTEIEmbeddingDim, len(d.Embedding))
+		}
+		embeddings[i] = d.Embedding
+	}
+
+	return embeddings, nil
 }
 
 func isRetriableTEIStatus(status int) bool {
@@ -213,8 +250,14 @@ func (c *TEIClient) recordDuration(started time.Time, err error) {
 	if c.metrics.observeDuration != nil {
 		c.metrics.observeDuration(time.Since(started))
 	}
-	if err != nil && c.metrics.observeError != nil {
-		c.metrics.observeError(classifyTEIError(err))
+	if err != nil {
+		c.observeError(classifyTEIError(err))
+	}
+}
+
+func (c *TEIClient) observeError(reason string) {
+	if c.metrics.observeError != nil {
+		c.metrics.observeError(reason)
 	}
 }
 
@@ -228,15 +271,17 @@ func classifyTEIError(err error) string {
 	msg := err.Error()
 	switch {
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
-		return "timeout"
+		return teiErrReasonTimeout
 	case strings.Contains(msg, "TEI returned status"):
-		return "http_error"
+		return teiErrReasonHTTPError
 	case strings.Contains(msg, "circuit open"):
-		return "circuit_open"
-	case strings.Contains(msg, "wrong count"):
-		return "model_mismatch"
+		return teiErrReasonCircuitOpen
+	case strings.Contains(msg, "wrong count"),
+		strings.Contains(msg, "dimension"),
+		strings.Contains(msg, "empty data"):
+		return teiErrReasonModelMismatch
 	}
-	return "transport"
+	return teiErrReasonTransport
 }
 
 // reportBatchFill records the fill ratio for one TEI call. Exposed for
