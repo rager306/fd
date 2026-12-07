@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"fd-api/lifecycle"
 
@@ -203,6 +204,56 @@ func TestDeepHealthReportsLastErrorCapacityAndDependencies(t *testing.T) {
 	}
 	if body.Dependencies.Redis == nil || body.Dependencies.Redis.Reachable || body.Dependencies.Redis.Namespace != testCacheNamespace || body.Dependencies.Redis.Error == "" {
 		t.Fatalf("redis dependency = %+v", body.Dependencies.Redis)
+	}
+}
+
+func TestDependencyChecksRunConcurrently(t *testing.T) {
+	checks := &DependencyChecks{
+		TEI: DependencyProbeFunc(func(_ context.Context) DependencyStatus {
+			time.Sleep(100 * time.Millisecond)
+			return DependencyStatus{Reachable: true, LatencyMS: 100}
+		}),
+		Redis: DependencyProbeFunc(func(_ context.Context) DependencyStatus {
+			time.Sleep(100 * time.Millisecond)
+			return DependencyStatus{Reachable: true, LatencyMS: 100}
+		}),
+	}
+
+	started := time.Now()
+	deps := checks.Check(context.Background(), 500*time.Millisecond)
+	elapsed := time.Since(started)
+
+	if deps == nil || deps.TEI == nil || deps.Redis == nil {
+		t.Fatalf("deps = %+v, want both TEI and Redis populated", deps)
+	}
+	if !deps.TEI.Reachable || !deps.Redis.Reachable {
+		t.Fatalf("expected both dependencies reachable, got tei=%+v redis=%+v", deps.TEI, deps.Redis)
+	}
+	if elapsed >= 180*time.Millisecond {
+		t.Fatalf("dependency probes ran in %s, want <180ms concurrent execution", elapsed)
+	}
+}
+
+func TestDependencyChecksTimedOutTEIDoesNotBlockFastRedis(t *testing.T) {
+	checks := &DependencyChecks{
+		TEI: DependencyProbeFunc(func(ctx context.Context) DependencyStatus {
+			<-ctx.Done()
+			return DependencyStatus{Reachable: false, Error: ctx.Err().Error()}
+		}),
+		Redis: DependencyProbeFunc(func(_ context.Context) DependencyStatus {
+			return DependencyStatus{Reachable: true, LatencyMS: 1.0}
+		}),
+	}
+
+	deps := checks.Check(context.Background(), 80*time.Millisecond)
+	if deps == nil || deps.TEI == nil || deps.Redis == nil {
+		t.Fatalf("deps = %+v, want both TEI and Redis populated", deps)
+	}
+	if deps.TEI.Reachable {
+		t.Fatalf("expected TEI unreachable after timeout, got %+v", deps.TEI)
+	}
+	if !deps.Redis.Reachable {
+		t.Fatalf("expected fast Redis probe to report reachable=true, got %+v", deps.Redis)
 	}
 }
 

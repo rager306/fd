@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -134,22 +135,25 @@ func reportHTTPServerError(logger *slog.Logger, addr string, listen func() error
 	}
 }
 
-// HTTP server deadlines. A handler gets a 30s budget (validation, lifecycle gate,
-// and the TEI call behind http.Client.Timeout = 30s). Go starts the read deadline
-// when the connection is accepted and the write deadline after the request
-// headers are read, so the write deadline must also cover a slow body read:
+// HTTP server deadlines. Single-request /v1/embeddings calls use a 30s handler
+// budget (behind http.Client.Timeout = 30s), while /embeddings/batch and
+// /v1/batch use a 120s handler budget. Go starts the read deadline when the
+// connection is accepted and the write deadline after the request headers are
+// read, so the write deadline must cover a slow body read plus the longest
+// documented handler budget:
 //
-//	read  = handler 30s + 5s body margin  = 35s
-//	write = read 35s (headers+body) + handler 30s + 10s response margin = 75s
+//	read  = 30s + 5s body margin = 35s
+//	write = read 35s (headers+body) + batch handler 120s + 10s response margin = 165s
 //	idle  = 75s keep-alive reuse
 //
 // ReadHeaderTimeout stays at 10s: request bodies are small (S01 caps at 10MB),
 // and slow header writers must not hold a connection open (gosec G112).
 const (
 	defaultHTTPReadTimeout       = 35 * time.Second
-	defaultHTTPWriteTimeout      = 75 * time.Second
+	defaultHTTPWriteTimeout      = 165 * time.Second
 	defaultHTTPIdleTimeout       = 75 * time.Second
 	defaultHTTPReadHeaderTimeout = 10 * time.Second
+	maxTEIHealthDrainBytes       = 64 << 10
 )
 
 // positiveDurationFromEnv returns a positive Go duration from the environment,
@@ -304,6 +308,7 @@ func newHealthHandler(p healthParams) (*handlers.RuntimeHealth, gin.HandlerFunc)
 					return handlers.DependencyStatus{Reachable: false, LatencyMS: latencyMS, Error: err.Error()}
 				}
 				defer func() {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxTEIHealthDrainBytes))
 					if closeErr := resp.Body.Close(); closeErr != nil {
 						p.logger.Debug("tei health response close failed", "error", closeErr)
 					}

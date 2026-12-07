@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fd-api/cache"
@@ -16,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -194,16 +196,19 @@ func TestNewHTTPServerTimeoutsExceedHandlerBudget(t *testing.T) {
 	t.Setenv("FD_HTTP_READ_TIMEOUT", "")
 	t.Setenv("FD_HTTP_WRITE_TIMEOUT", "")
 
-	const handlerBudget = 30 * time.Second
+	const (
+		embeddingsHandlerBudget = 30 * time.Second
+		batchHandlerBudget      = 120 * time.Second
+	)
 	srv := newHTTPServer("127.0.0.1:8000", http.NewServeMux())
-	if srv.ReadTimeout <= handlerBudget {
-		t.Fatalf("ReadTimeout = %s, want > handler budget %s", srv.ReadTimeout, handlerBudget)
+	if srv.ReadTimeout <= embeddingsHandlerBudget {
+		t.Fatalf("ReadTimeout = %s, want > embeddings handler budget %s", srv.ReadTimeout, embeddingsHandlerBudget)
 	}
 	// Go starts the write deadline after the headers are read, so it must cover a
-	// full body read on top of the handler budget; otherwise a slow body eats the
-	// handler's time.
-	if srv.WriteTimeout < srv.ReadTimeout+handlerBudget {
-		t.Fatalf("WriteTimeout = %s, want >= ReadTimeout %s + handler budget %s", srv.WriteTimeout, srv.ReadTimeout, handlerBudget)
+	// full body read on top of the 120s batch handler budget; otherwise a slow
+	// batch or body read eats the handler's time.
+	if srv.WriteTimeout < srv.ReadTimeout+batchHandlerBudget {
+		t.Fatalf("WriteTimeout = %s, want >= ReadTimeout %s + batch handler budget %s", srv.WriteTimeout, srv.ReadTimeout, batchHandlerBudget)
 	}
 }
 
@@ -340,16 +345,22 @@ func TestLoadEmbeddingRuntimeConfigRejectsONNXBackend(t *testing.T) {
 	}
 }
 
+const (
+	testMainModelID   = "deepvk/USER-bge-m3"
+	testMainNamespace = "v2"
+	testHealthPath    = "/health"
+)
+
 func TestEmbeddingRuntimeConfigHealthReturnsSafeTEIMetadata(t *testing.T) {
 	config := &embeddingRuntimeConfig{Backend: embeddingBackendTEI}
-	health := config.Health("deepvk/USER-bge-m3", "v2")
+	health := config.Health(testMainModelID, testMainNamespace)
 	if health == nil {
 		t.Fatal("TEI health metadata should not be nil")
 	}
 	if health.Backend != "tei" {
 		t.Fatalf("backend = %q, want tei", health.Backend)
 	}
-	if health.Model != "deepvk/USER-bge-m3" {
+	if health.Model != testMainModelID {
 		t.Fatalf("model = %q", health.Model)
 	}
 	if health.Dimensions != 1024 {
@@ -358,7 +369,7 @@ func TestEmbeddingRuntimeConfigHealthReturnsSafeTEIMetadata(t *testing.T) {
 	if !health.ProductionDefault {
 		t.Fatal("production_default should be true for TEI")
 	}
-	if health.CacheNamespace != "v2" {
+	if health.CacheNamespace != testMainNamespace {
 		t.Fatalf("cache_namespace = %q", health.CacheNamespace)
 	}
 }
@@ -500,5 +511,182 @@ func TestMetricsL2CacheGaugesUseAsyncRefresherWithoutScrapeScan(t *testing.T) {
 	r.ServeHTTP(w2, httptest.NewRequest(http.MethodGet, "/metrics", http.NoBody))
 	if !strings.Contains(w2.Body.String(), `fd_cache_entries{tier="l2"} 0`) {
 		t.Fatalf("after flush expected fd_cache_entries{tier=\"l2\"} 0:\n%s", w2.Body.String())
+	}
+}
+
+type trackingHealthBody struct {
+	reader     io.Reader
+	bytesRead  int64
+	readClosed bool
+}
+
+func (b *trackingHealthBody) Read(p []byte) (int, error) {
+	n, err := b.reader.Read(p)
+	b.bytesRead += int64(n)
+	return n, err
+}
+
+func (b *trackingHealthBody) Close() error {
+	b.readClosed = true
+	return nil
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestNewHealthHandlerDrainsTEIBodyAndReusesKeepAliveConn(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	tiered := cache.NewTieredCache(nil, nil, time.Second)
+	state := lifecycle.NewState()
+	state.MarkWarmupDone()
+
+	var (
+		newConns atomic.Int32
+		addrMu   sync.Mutex
+		addrs    []string
+	)
+	teiSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		addrMu.Lock()
+		addrs = append(addrs, r.RemoteAddr)
+		addrMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(bytes.Repeat([]byte("ok"), 4096))
+	}))
+	teiSrv.Config.ConnState = func(_ net.Conn, cs http.ConnState) {
+		if cs == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	teiSrv.Start()
+	defer teiSrv.Close()
+
+	httpClient := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			MaxIdleConns:        10,
+			MaxIdleConnsPerHost: 10,
+			IdleConnTimeout:     30 * time.Second,
+		},
+	}
+	defer httpClient.CloseIdleConnections()
+
+	_, healthHandler := newHealthHandler(healthParams{
+		runtimeConfig:  &embeddingRuntimeConfig{Backend: embeddingBackendTEI},
+		lifecycleState: state,
+		modelID:        testMainModelID,
+		teiURL:         teiSrv.URL,
+		redisNamespace: testMainNamespace,
+		httpClient:     httpClient,
+		tiered:         tiered,
+		logger:         logger,
+	})
+	r := gin.New()
+	r.GET(testHealthPath, healthHandler)
+
+	for i := 0; i < 2; i++ {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, testHealthPath, http.NoBody))
+		if w.Code != http.StatusOK {
+			t.Fatalf("health call %d status = %d, want 200", i, w.Code)
+		}
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("TEI health opened %d TCP connections across 2 probes, want 1 reused keep-alive connection", got)
+	}
+	addrMu.Lock()
+	if len(addrs) != 2 || addrs[0] != addrs[1] {
+		t.Fatalf("TEI health RemoteAddrs = %v, want identical reused connection", addrs)
+	}
+	addrMu.Unlock()
+
+	// Verify explicit 64 KiB capped drain before Close independent of net/http Transport.
+	body := &trackingHealthBody{reader: bytes.NewReader(bytes.Repeat([]byte("z"), maxTEIHealthDrainBytes+512))}
+	cappedClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+		}),
+	}
+	_, cappedHandler := newHealthHandler(healthParams{
+		runtimeConfig:  &embeddingRuntimeConfig{Backend: embeddingBackendTEI},
+		lifecycleState: state,
+		modelID:        testMainModelID,
+		teiURL:         "http://tei.local",
+		redisNamespace: testMainNamespace,
+		httpClient:     cappedClient,
+		tiered:         tiered,
+		logger:         logger,
+	})
+	r2 := gin.New()
+	r2.GET(testHealthPath, cappedHandler)
+	w := httptest.NewRecorder()
+	r2.ServeHTTP(w, httptest.NewRequest(http.MethodGet, testHealthPath, http.NoBody))
+	if w.Code != http.StatusOK {
+		t.Fatalf("capped drain health status = %d, want 200", w.Code)
+	}
+	if !body.readClosed {
+		t.Fatal("TEI health response body was not closed")
+	}
+	if body.bytesRead != maxTEIHealthDrainBytes {
+		t.Fatalf("TEI health drained %d bytes, want exact cap %d", body.bytesRead, maxTEIHealthDrainBytes)
+	}
+}
+
+func TestEmbeddingsHandlerKeeps30sDeadlineIndependentOfWriteTimeout(t *testing.T) {
+	t.Setenv("FD_HTTP_READ_TIMEOUT", "")
+	t.Setenv("FD_HTTP_WRITE_TIMEOUT", "")
+
+	gin.SetMode(gin.TestMode)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var (
+		hasDeadline bool
+		remaining   time.Duration
+	)
+	model := warmupModelFunc(func(ctx context.Context, _ []string) ([][]float32, error) {
+		var deadline time.Time
+		deadline, hasDeadline = ctx.Deadline()
+		if hasDeadline {
+			remaining = time.Until(deadline)
+		}
+		return [][]float32{make([]float32, 1024)}, nil
+	})
+	r := gin.New()
+	embedHandler := handlers.NewEmbeddingsHandler(model, cache.NewTieredCache(nil, nil, time.Second), testMainModelID, logger)
+	r.POST("/v1/embeddings", embedHandler.CreateEmbedding)
+
+	srv := newHTTPServer("127.0.0.1:0", r)
+	if srv.WriteTimeout != 165*time.Second {
+		t.Fatalf("WriteTimeout = %s, want 165s", srv.WriteTimeout)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(ln)
+	}()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-done
+	})
+
+	resp, err := http.Post("http://"+ln.Addr().String()+"/v1/embeddings", "application/json", strings.NewReader(`{"input":"hello"}`))
+	if err != nil {
+		t.Fatalf("POST /v1/embeddings: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if !hasDeadline {
+		t.Fatal("/v1/embeddings embedder context missing deadline")
+	}
+	if remaining > 30*time.Second+500*time.Millisecond || remaining < 25*time.Second {
+		t.Fatalf("/v1/embeddings remaining deadline = %s, want ~30s independent of 165s WriteTimeout", remaining)
 	}
 }
