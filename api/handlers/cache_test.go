@@ -119,3 +119,23 @@ func TestCacheHandlerMapsInvalidatorErrors(t *testing.T) {
 		t.Fatalf("status = %d, want 500; body=%s", w.Code, w.Body.String())
 	}
 }
+
+func TestCacheHandlerFlushNotifiesObserver(t *testing.T) {
+	var outcomes []bool
+	h := NewCacheHandler(&fakeCacheInvalidator{flushN: 4})
+	h.SetOnFlush(func(succeeded bool) { outcomes = append(outcomes, succeeded) })
+
+	if w := serveCacheRequest(h, "/v1/cache/flush", ""); w.Code != http.StatusOK {
+		t.Fatalf("success flush status = %d, want 200", w.Code)
+	}
+
+	errH := NewCacheHandler(&fakeCacheInvalidator{err: errors.New("redis down")})
+	errH.SetOnFlush(func(succeeded bool) { outcomes = append(outcomes, succeeded) })
+	if w := serveCacheRequest(errH, "/v1/cache/flush", ""); w.Code != http.StatusInternalServerError {
+		t.Fatalf("error flush status = %d, want 500", w.Code)
+	}
+
+	if len(outcomes) != 2 || !outcomes[0] || outcomes[1] {
+		t.Fatalf("flush observer outcomes = %v, want [true false]", outcomes)
+	}
+}

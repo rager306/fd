@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fd-api/cache"
+	"fd-api/handlers"
 	"fd-api/internal/envutil"
 	"fd-api/lifecycle"
+	"fd-api/observability"
 	"fmt"
 	"io"
 	"log/slog"
@@ -432,5 +434,71 @@ func TestLocalCacheWithZeroSize(t *testing.T) {
 	}
 	if s := c.Size(); s != 20 {
 		t.Fatalf("LocalCache size=%d with maxSize=0, want 20 (unlimited)", s)
+	}
+}
+
+type fakeMainFlushCache struct {
+	count atomic.Int32
+}
+
+func (f *fakeMainFlushCache) Delete(_ context.Context, _ string, _ int) error { return nil }
+
+func (f *fakeMainFlushCache) Flush(_ context.Context) (int64, error) {
+	n := f.count.Swap(0)
+	return int64(n), nil
+}
+
+func TestMetricsL2CacheGaugesUseAsyncRefresherWithoutScrapeScan(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	fakeStore := &fakeMainFlushCache{}
+	fakeStore.count.Store(12)
+
+	var scanCalls atomic.Int32
+	refresher := cache.NewRedisSizeRefresherWithIntervals(func(_ context.Context) (int, error) {
+		scanCalls.Add(1)
+		return int(fakeStore.count.Load()), nil
+	}, time.Hour, time.Second, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer refresher.Stop()
+
+	waitForCondition(t, func() bool { return refresher.CachedSize() == 12 })
+
+	metrics := observability.NewMetrics()
+	metrics.SetRedisCacheSizeObserver(refresher.CachedSize)
+	cacheHandler := handlers.NewCacheHandler(fakeStore)
+	cacheHandler.SetOnFlush(refresher.OnFlush)
+
+	r := gin.New()
+	r.GET("/metrics", metrics.Handler())
+	r.POST("/v1/cache/flush", cacheHandler.Flush)
+
+	beforeScrape := scanCalls.Load()
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", http.NoBody))
+	if w.Code != http.StatusOK {
+		t.Fatalf("/metrics status = %d, want 200", w.Code)
+	}
+	if afterScrape := scanCalls.Load(); afterScrape != beforeScrape {
+		t.Fatalf("/metrics scrape triggered Redis SCAN: before=%d after=%d", beforeScrape, afterScrape)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		`fd_cache_entries{tier="l2"} 12`,
+		`fd_cache_memory_bytes{tier="l2"} 49152`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/metrics missing %q:\n%s", want, body)
+		}
+	}
+
+	flushW := httptest.NewRecorder()
+	r.ServeHTTP(flushW, httptest.NewRequest(http.MethodPost, "/v1/cache/flush", http.NoBody))
+	if flushW.Code != http.StatusOK {
+		t.Fatalf("/v1/cache/flush status = %d, want 200", flushW.Code)
+	}
+
+	w2 := httptest.NewRecorder()
+	r.ServeHTTP(w2, httptest.NewRequest(http.MethodGet, "/metrics", http.NoBody))
+	if !strings.Contains(w2.Body.String(), `fd_cache_entries{tier="l2"} 0`) {
+		t.Fatalf("after flush expected fd_cache_entries{tier=\"l2\"} 0:\n%s", w2.Body.String())
 	}
 }

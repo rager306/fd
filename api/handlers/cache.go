@@ -22,12 +22,26 @@ type CacheInvalidator interface {
 
 // CacheHandler serves authenticated cache invalidation routes.
 type CacheHandler struct {
-	cache CacheInvalidator
+	cache   CacheInvalidator
+	onFlush func(succeeded bool)
 }
 
 // NewCacheHandler returns an authenticated cache invalidation handler.
 func NewCacheHandler(cache CacheInvalidator) *CacheHandler {
 	return &CacheHandler{cache: cache}
+}
+
+// SetOnFlush registers an optional callback invoked after each Flush attempt
+// with whether the flush succeeded. Must be called at startup before serving
+// traffic; the callback must be non-blocking.
+func (h *CacheHandler) SetOnFlush(fn func(succeeded bool)) {
+	h.onFlush = fn
+}
+
+func (h *CacheHandler) observeFlush(succeeded bool) {
+	if h.onFlush != nil {
+		h.onFlush(succeeded)
+	}
 }
 
 type cacheDeleteRequest struct {
@@ -50,9 +64,11 @@ func (h *CacheHandler) Flush(c *gin.Context) {
 	defer cancel()
 	deleted, err := h.cache.Flush(ctx)
 	if err != nil {
+		h.observeFlush(false)
 		WriteError(c, CodeInternalError, "cache", "cache flush failed")
 		return
 	}
+	h.observeFlush(true)
 	c.JSON(http.StatusOK, cacheFlushResponse{Flushed: true, Deleted: deleted})
 }
 

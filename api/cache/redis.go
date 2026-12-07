@@ -466,8 +466,9 @@ func (c *RedisCache) deleteByDigest(ctx context.Context, digest [32]byte) error 
 	).Err()
 }
 
-// FlushNamespace removes only keys in this RedisCache namespace. It never calls
-// FLUSHDB, so unrelated Redis data and other embedding namespaces are preserved.
+// FlushNamespace removes only keys in this RedisCache namespace using
+// non-blocking UNLINK batches. It never calls FLUSHDB, so unrelated Redis data
+// and other embedding namespaces are preserved.
 func (c *RedisCache) FlushNamespace(ctx context.Context) (int64, error) {
 	iter := c.client.Scan(ctx, 0, c.namespacePattern(), 500).Iterator()
 	var keys []string
@@ -500,7 +501,7 @@ func (c *RedisCache) deleteKeys(ctx context.Context, keys []string) (int64, erro
 	if len(keys) == 0 {
 		return 0, nil
 	}
-	return c.client.Del(ctx, keys...).Result()
+	return c.client.Unlink(ctx, keys...).Result()
 }
 
 // Ping checks Redis liveness. Used by fd's startup preflight (after the

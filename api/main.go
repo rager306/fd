@@ -522,6 +522,8 @@ func run() error {
 		embeddingClient = co
 		logger.Info("embedding coalescing enabled", "window_ms", coWindow.Milliseconds())
 	}
+	l2SizeRefresher := cache.NewRedisSizeRefresher(redisCache.Size, logger.With("component", "redis_size_refresher"))
+	defer l2SizeRefresher.Stop()
 	logger.Info("tei client configured", "url", teiURL, "model", modelID)
 
 	if os.Getenv("GIN_MODE") == "release" {
@@ -567,6 +569,7 @@ func run() error {
 	batchHandler := handlers.NewBatchHandler(embeddingClient, tiered, modelID, logger)
 	v1BatchHandler := handlers.NewV1BatchHandler(embeddingClient, tiered, logger)
 	cacheHandler := handlers.NewCacheHandler(tiered)
+	cacheHandler.SetOnFlush(l2SizeRefresher.OnFlush)
 	metrics.SetRuntimeObservers(lifecycleState, maxInFlightCapacity, tiered.LocalSize)
 	// M052-mmf99p Phase 0: wire cache tier observer and L2 size gauge.
 	// Captures per-tier hit-rate and rough L2 namespace occupancy for
@@ -578,9 +581,7 @@ func run() error {
 		}
 		metrics.ObserveCacheResultWithTier(result, tier)
 	})
-	metrics.SetRedisCacheSizeObserver(func() int {
-		return tiered.RedisSize(context.Background())
-	})
+	metrics.SetRedisCacheSizeObserver(l2SizeRefresher.CachedSize)
 	tiered.SetLookupDurationObserver(metrics.ObserveCacheLookupDuration)
 	// L1 capacity evictions (FD_CACHE_MAX_SIZE or FD_CACHE_MAX_BYTES overflow)
 	// feed fd_cache_evictions_total; expired-entry cleanup is a separate event.
