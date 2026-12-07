@@ -67,13 +67,13 @@ Earlier milestones evaluated ONNX as a local performance candidate, but ONNX did
 
 | Runtime | What `/health` confirms |
 |---------|------------------------|
-| TEI (current/default) | API process started, env parsed, Redis responded to ping. TEI reachability is **not** actively probed before the server starts. |
+| TEI (current/default) | API lifecycle readiness state (`ok`, `degraded`, `down`), runtime metadata, in-flight capacity, and concurrent lightweight TEI (`GET /health` with bounded body drain) and Redis (`PING`) reachability probes under a shared 750 ms timeout budget. |
 
 ### What `/health` does NOT prove
 
-- **Live inference health.** The health endpoint does not probe the TEI inference path as part of `/health`. For TEI, this means `status: ok` can appear even if the upstream TEI service is unreachable, as long as the Go API itself started.
+- **Live inference health.** `/health` probes TEI's lightweight `/health` endpoint concurrently with Redis `PING`, but it does not run embedding inference.
 - **Vector correctness.** `/health` does not return or validate embedding values.
-- **Cache health.** Redis connectivity is confirmed at startup via a ping, but the cache layer is not probed per request.
+- **Full cache integrity.** Redis reachability is checked via `PING`, not by scanning keys or validating stored vectors.
 
 ### Recommended client pattern
 
@@ -90,8 +90,8 @@ Earlier milestones evaluated ONNX as a local performance candidate, but ONNX did
 | Endpoint | Timeout | Reason |
 |----------|---------|--------|
 | `/v1/embeddings` | 30 s | Per-request context deadline; catches hung TEI calls |
-| `/embeddings/batch` | 120 s | Larger payloads and multiple TEI calls accumulate |
-| `/health` | No dedicated timeout | Gin default; health is a metadata read, not inference |
+| `/embeddings/batch`, `/v1/batch` | 120 s | Larger payloads and multiple TEI calls accumulate; covered by default `FD_HTTP_WRITE_TIMEOUT=165s` (35 s read + 120 s handler + 10 s margin) |
+| `/health`, `/v1/healthcheck` | 750 ms dependency probe budget | Runs concurrent TEI `/health` and Redis `PING` probes; does not run inference |
 
 ### Retry rules
 
@@ -131,7 +131,7 @@ raise "embedding request failed after 3 attempts"
 
 Both `dimensions: 1024` and `dimensions: 512` requests are served from the same canonical 1024-dimensional entry in L1 and L2 (512-dimensional reads return the leading 512 elements without re-calling TEI). Multi-input requests across `/v1/embeddings`, `/embeddings/batch`, and flattened `/v1/batch` groups perform one whole-request L1/L2 cache peek (using bounded Redis `MGET` chunks of at most 128 keys), deduplicate remaining misses, sort unique misses stably by byte length into TEI chunks of at most 32 texts, and backfill each completed chunk with one pipelined Redis `SET` batch.
 
-`POST /v1/cache/delete` invalidates the canonical L1 entry and deletes both `:d1024` and legacy `:d512` Redis keys regardless of the `dimensions` value passed in the request, so deleting a text invalidates both 512- and 1024-dimensional views. Existing `REDIS_CACHE_NO_EXPIRE=true` deployments upgrading from pre-canonical caches should run `POST /v1/cache/flush` once to reclaim any unreferenced legacy `:d512` keys.
+`POST /v1/cache/delete` invalidates the canonical L1 entry and deletes both `:d1024` and legacy `:d512` Redis keys regardless of the `dimensions` value passed in the request, so deleting a text invalidates both 512- and 1024-dimensional views. `POST /v1/cache/flush` clears L1 and removes namespace keys from Redis using non-blocking `UNLINK` batches (never `FLUSHDB`). L2 occupancy metrics (`fd_cache_entries{tier="l2"}`, `fd_cache_memory_bytes{tier="l2"}`) are refreshed asynchronously in the background (30 s interval, 5 s per-scan timeout, flush-epoch guarded) so `/metrics` scrapes never execute synchronous `SCAN`. Existing `REDIS_CACHE_NO_EXPIRE=true` deployments upgrading from pre-canonical caches should run `POST /v1/cache/flush` once to reclaim any unreferenced legacy `:d512` keys.
 
 Cache lookups are transparent to the consumer API contract: a `POST /v1/embeddings` response after a cache hit is byte-for-byte identical to a response after a cache miss. The embedding values do not change based on cache state.
 
@@ -260,7 +260,7 @@ The following are explicitly **out of scope** for the `fd` same-host embedding s
 | Endpoint base | `http://localhost:8000` (or the host's fd service address) |
 | Backend detection | `GET /health` → `runtime.backend` (`"tei"` for current product builds) |
 | Full readiness | Smoke `POST /v1/embeddings` → verify `data[0].dimensions` in response |
-| Request timeout | 30 s for single/batch embeddings; 10 s minimum for health |
+| Request timeout | 30 s for `/v1/embeddings`; 120 s for `/embeddings/batch` and `/v1/batch`; 10 s minimum for health |
 | Retry on | Transport errors, HTTP 503 |
 | Do not retry on | HTTP 400, HTTP 500 |
 | Cache compatibility | Verify `runtime.cache_namespace` matches your expected namespace |

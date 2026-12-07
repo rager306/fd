@@ -297,6 +297,102 @@ func TestValidationPayloadTooLarge(t *testing.T) {
 	}
 }
 
+type repeatingByteReader struct {
+	prefix    []byte
+	suffix    []byte
+	fillByte  byte
+	fillRem   int
+	prefixOff int
+	suffixOff int
+}
+
+func (r *repeatingByteReader) Read(p []byte) (int, error) {
+	if r.prefixOff < len(r.prefix) {
+		n := copy(p, r.prefix[r.prefixOff:])
+		r.prefixOff += n
+		return n, nil
+	}
+	if r.fillRem > 0 {
+		n := min(len(p), r.fillRem)
+		for i := 0; i < n; i++ {
+			p[i] = r.fillByte
+		}
+		r.fillRem -= n
+		return n, nil
+	}
+	if r.suffixOff < len(r.suffix) {
+		n := copy(p, r.suffix[r.suffixOff:])
+		r.suffixOff += n
+		return n, nil
+	}
+	return 0, io.EOF
+}
+
+func TestValidationChunkedOversizePayloadReturns413(t *testing.T) {
+	// Stream >10 MiB with ContentLength = -1 (chunked transfer) so the
+	// Content-Length fast-path is bypassed and http.MaxBytesReader must
+	// trigger *http.MaxBytesError inside ShouldBindJSON under both stdlib
+	// and -tags=go_json builds.
+	body := &repeatingByteReader{
+		prefix:   []byte(`{"input":"`),
+		fillByte: 'a',
+		fillRem:  maxRequestBodyBytes + 1024,
+		suffix:   []byte(`"}`),
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", body)
+	req.ContentLength = -1
+	req.Header.Set("Content-Type", "application/json")
+
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = req
+	ValidateEmbeddingsRequest()(c)
+
+	assertCode(t, w, handlers.CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "")
+}
+
+func TestValidationMalformedAndWrongTypedJSONEnvelopes(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "non_object_array",
+			body: `[1,2,3]`,
+		},
+		{
+			name: "wrong_typed_dimensions",
+			body: `{"input":"ok","dimensions":"bad"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := runMiddleware(t, tc.body, int64(len(tc.body)))
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body=%s", w.Code, w.Body.String())
+			}
+			var resp handlers.ErrorResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("unmarshal error envelope: %v; body=%s", err, w.Body.String())
+			}
+			if resp.Error.Type != handlers.TypeInvalidRequest {
+				t.Errorf("error.type = %q, want %q", resp.Error.Type, handlers.TypeInvalidRequest)
+			}
+			if resp.Error.Code == "" || resp.Error.Message == "" {
+				t.Errorf("error envelope missing code/message: %+v", resp.Error)
+			}
+			raw := w.Body.String()
+			for _, leak := range []string{"cannot unmarshal", "Go struct", "EmbeddingsRequest"} {
+				if strings.Contains(raw, leak) {
+					t.Errorf("response leaks Go internals (%q): %s", leak, raw)
+				}
+			}
+		})
+	}
+}
+
 // assertCode verifies the response carries the expected OpenAI error envelope.
 func assertCode(t *testing.T, w *httptest.ResponseRecorder, wantCode string, wantStatus int, wantParam string) {
 	t.Helper()

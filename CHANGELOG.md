@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Changed
 
+- **Async L2 cache size metrics, `UNLINK` flush, concurrent `/health` probes, `165s` `WriteTimeout`, `-tags=go_json`, and Compose hardening.**
+  - Replaced synchronous scrape-time Redis `SCAN` in `/metrics` with a single-goroutine background `cache.RedisSizeRefresher` (immediate async startup scan, 30s interval, 5s per-scan timeout, flush-epoch guard discarding stale pre-flush scans, and warning/retention on errors), and switched `RedisCache.FlushNamespace` from blocking `DEL` to non-blocking `UNLINK`.
+  - `/health` and `/v1/healthcheck` now run TEI and Redis reachability probes concurrently under the shared 750ms budget and drain up to 64 KiB of the TEI `/health` response body before closing for HTTP keep-alive reuse.
+  - Raised default `FD_HTTP_WRITE_TIMEOUT` from `75s` to `165s` (35s read + 120s batch handler budget + 10s response margin) so `/embeddings/batch` and `/v1/batch` calls are not cut off at 75s while `/v1/embeddings` keeps its 30s deadline. **Upgrade note:** existing `.env` files pinning `FD_HTTP_WRITE_TIMEOUT=75s` should be updated to `165s` (or unset) to avoid premature 75s batch cutoffs.
+  - Derived `fd_model_loaded` from lifecycle readiness state at `/metrics` scrape time (reporting `1` immediately after warmup without waiting for an embedding request) and extended `fd_batch_size` histogram buckets through `128` (`1, 10, 32, 64, 128`).
+  - Enabled `-tags=go_json` across `api/Dockerfile` and `.github/workflows/go-quality.yml` (`go test`, `go vet`, `golangci-lint --build-tags=go_json`, `govulncheck`) using Gin's already-locked `github.com/goccy/go-json` dependency with zero `go.mod`/`go.sum` changes.
+  - Bound Compose `tei` to loopback (`127.0.0.1:30080:80`) and removed the unused `./api:/app` bind mount from the `api` service in `docker-compose.yaml`.
+
 - **Cache-aware async queue worker, readiness gating, shared rate limiting, and queue metrics.**
   - When `FD_QUEUE_ENABLED=true`, the async queue worker now checks the shared
     canonical 1024-d L1/L2 cache before calling TEI, completes 100%-cache-hit
