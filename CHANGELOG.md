@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Fixed
 
+- Fixed `CoalescingEmbedder` head-of-line blocking, `Close()` send-on-closed-channel panic, and per-batch timer leaks by switching to an idempotent `closeOnce`/`stopCh`/`runDone` shutdown protocol, bounded asynchronous batch dispatch, in-batch text deduplication, backend count validation, and `fd_coalesce_{batches_total,batch_size,dedup_saved_total}` Prometheus metrics.
+- Replaced hand-built OpenAPI 3.1 map assembly with an embedded `api/openapi/openapi.json` document covering all 19 server routes (adding `/embeddings/batch`, `/v1/cache/flush`, `/v1/cache/delete`, `/v1/queue`, and `/v1/queue/{id}`), `200`/`202` on `POST /warmup`, `text/html` on `GET /docs`, `If-None-Match`/`304`, and explicit `"security": []` overrides on the 6 public endpoints, guarded by an automated Gin/auth parity test.
 - Bound the `api` service port in `docker-compose.yaml` to loopback (`127.0.0.1:8000:8000`) so all three Compose-published endpoints (`api:8000`, `tei:30080`, `valkey:6379`) stay reachable only from the local host.
 - Enforced `middleware.LimitRequestBody()` on `POST /v1/cache/delete` and mapped `*http.MaxBytesError` to `413 payload_too_large` in `CacheHandler.Delete`, closing the body-limit gap on cache invalidation routes.
 - Upgraded `github.com/redis/go-redis/v9` from `v9.23.0` to `v9.24.1` and migrated L2 `FlushNamespace` and `Size` scan loops from deprecated `ScanIterator.Next`/`Val` to Go 1.23 native `ScanIterator.Vals(ctx)`.
@@ -16,6 +18,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - Fixed `api/Dockerfile.tests` (with `api/Dockerfile.tests.dockerignore` so root `*_test.go` files stay in the test context) to run `go test -v -tags=go_json -short -count=1 ./...` directly on `golang:1.27.4-alpine` instead of invoking `go` inside a bare `alpine` runtime stage without the Go toolchain.
 
 ### Changed
+
+- **Deterministic `/v1/embeddings` ETag streaming and TEI `base64` wire protocol.**
+  - `POST /v1/embeddings` now computes a deterministic request-derived SHA-256 ETag from normalized inputs, dimensions, `encoding_format`, model ID, and active cache namespace, short-circuiting matching `If-None-Match` requests with `304 Not Modified` before cache/TEI work and streaming `200 OK` responses directly through `middleware.CacheHeaders` without buffering multi-MB payloads (`CacheHeaders` fallback buffering for `/info` is bounded at 64 KiB).
+  - `TEIClient.Embed` now requests `encoding_format: "base64"` from TEI and decodes IEEE-754 little-endian float32 vectors directly from raw JSON tokens into exact-capacity 1024-d slices (~5× faster decode, ~52% fewer allocations on 32×1024 batches) with 16 MiB response / 64 KiB element caps, `NaN`/`±Inf` rejection, and JSON float-array fallback compatibility.
 
 - **Migrated L2 cache stack and symbols from Redis Stack to Valkey 8.1.**
   - Replaced `redis/redis-stack:latest` (`redis` service, `fd_redis` container, `redis_data` volume) with `valkey/valkey:8.1-alpine` (`valkey` service, `fd_valkey` container, `valkey_data` volume, `valkey-server`, `valkey-cli ping`) across `docker-compose.yaml` and `docker-compose.override.yaml` (keeping `127.0.0.1:6379:6379` loopback binding).

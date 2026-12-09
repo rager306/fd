@@ -163,13 +163,13 @@ func TestCoalescingEmbedderConcurrentCloseNoPanic(t *testing.T) {
 	start := make(chan struct{})
 	for i := 0; i < callers; i++ {
 		wg.Add(1)
-		go func(id int) {
+		go func() {
 			defer wg.Done()
 			<-start
 			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 			defer cancel()
 			_, _ = co.Embed(ctx, []string{"close-race"})
-		}(i)
+		}()
 	}
 	// Call Close concurrently from multiple goroutines to verify idempotency and
 	// absence of send-on-closed-channel panics.
@@ -196,14 +196,15 @@ type blockingInner struct {
 
 func (b *blockingInner) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 	call := b.calls.Add(1)
-	if call == 1 {
+	switch call {
+	case 1:
 		close(b.firstStarted)
 		select {
 		case <-b.releaseFirst:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-	} else if call == 2 {
+	case 2:
 		close(b.secondStarted)
 	}
 	out := make([][]float32, len(texts))
