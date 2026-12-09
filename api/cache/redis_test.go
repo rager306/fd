@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -573,4 +574,82 @@ func TestRedisCache_FlushNamespace_UsesUnlink(t *testing.T) {
 	if _, ok := srv.GetRaw(unrelatedKey); !ok {
 		t.Fatalf("unrelated key %q must not be deleted", unrelatedKey)
 	}
+}
+
+func TestRedisCache_Size_CountsNamespaceAndSurfacesScanError(t *testing.T) {
+	ctx := context.Background()
+	srv := newFakeRESPServer(t)
+	rc, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions(testRedisPrefix, 2))
+	if err != nil {
+		t.Fatalf("new cache: %v", err)
+	}
+	defer closeRedisCache(t, rc)
+
+	srv.SetRaw(rc.key("alpha", 1024), []byte("v1"))
+	srv.SetRaw(rc.key("beta", 1024), []byte("v2"))
+	srv.SetRaw("other:ns:ignored", []byte("keep"))
+
+	// Multi-page SCAN happy path: page 1 returns cursor "1" with one key,
+	// page 2 returns cursor "0" with the second key.
+	alphaKey := rc.key("alpha", 1024)
+	betaKey := rc.key("beta", 1024)
+	scanPage := 0
+	srv.SetHandler(func(cmd []string) ([]byte, bool) {
+		if len(cmd) == 0 || cmd[0] != respCmdScan {
+			return nil, false
+		}
+		scanPage++
+		if scanPage == 1 {
+			return encodeRespScanPage("1", []string{alphaKey}), true
+		}
+		return encodeRespScanPage("0", []string{betaKey}), true
+	})
+
+	got, err := rc.Size(ctx)
+	if err != nil {
+		t.Fatalf("Size multi-page error: %v", err)
+	}
+	if got != 2 {
+		t.Fatalf("Size multi-page = %d, want 2", got)
+	}
+
+	// Mid-scan error path: page 1 yields cursor "1" with one key, page 2 fails;
+	// Size must return (0, err) instead of leaking the partial count 1.
+	errPage := 0
+	srv.SetHandler(func(cmd []string) ([]byte, bool) {
+		if len(cmd) == 0 || cmd[0] != respCmdScan {
+			return nil, false
+		}
+		errPage++
+		if errPage == 1 {
+			return encodeRespScanPage("1", []string{alphaKey}), true
+		}
+		return []byte("-ERR scan failed\r\n"), true
+	})
+	if count, err := rc.Size(ctx); err == nil || count != 0 {
+		t.Fatalf("Size on mid-scan error = (%d, %v), want (0, non-nil error)", count, err)
+	}
+	if errPage != 2 {
+		t.Fatalf("mid-scan error SCAN calls = %d, want 2", errPage)
+	}
+}
+
+func encodeRespScanPage(cursor string, keys []string) []byte {
+	var b strings.Builder
+	b.WriteString("*2\r\n")
+	b.WriteString("$")
+	b.WriteString(strconv.Itoa(len(cursor)))
+	b.WriteString("\r\n")
+	b.WriteString(cursor)
+	b.WriteString("\r\n*")
+	b.WriteString(strconv.Itoa(len(keys)))
+	b.WriteString("\r\n")
+	for _, k := range keys {
+		b.WriteString("$")
+		b.WriteString(strconv.Itoa(len(k)))
+		b.WriteString("\r\n")
+		b.WriteString(k)
+		b.WriteString("\r\n")
+	}
+	return []byte(b.String())
 }

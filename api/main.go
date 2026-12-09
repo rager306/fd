@@ -420,6 +420,11 @@ func mountQueueRoutes(r *gin.Engine, cfg queueRoutesConfig) func() {
 	}
 }
 
+func mountCacheRoutes(r *gin.Engine, cacheHandler *handlers.CacheHandler) {
+	r.POST("/v1/cache/flush", cacheHandler.Flush)
+	r.POST("/v1/cache/delete", middleware.LimitRequestBody(), cacheHandler.Delete)
+}
+
 func mountEmbeddingRoutes(
 	r *gin.Engine,
 	userRateLimit gin.HandlerFunc,
@@ -614,8 +619,7 @@ func run() error {
 	r.GET("/v1/traces", traces.Handler())
 	r.GET("/warmup", warmupHandler.Status)
 	r.POST("/warmup", warmupHandler.Trigger)
-	r.POST("/v1/cache/flush", cacheHandler.Flush)
-	r.POST("/v1/cache/delete", cacheHandler.Delete)
+	mountCacheRoutes(r, cacheHandler)
 
 	userRateLimit := middleware.UserRateLimitFromEnv()
 
