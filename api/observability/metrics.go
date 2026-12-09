@@ -41,11 +41,11 @@ type Metrics struct {
 	cacheEntries        *prometheus.GaugeVec
 	cacheMemoryBytes    *prometheus.GaugeVec
 
-	teiRequestDuration   prometheus.Histogram
-	teiRequestsInFlight  prometheus.Gauge
-	teiErrorsTotal       *prometheus.CounterVec
-	cacheLookupDuration  prometheus.Histogram
-	teiBatchFillRatio    prometheus.Histogram
+	teiRequestDuration      prometheus.Histogram
+	teiRequestsInFlight     prometheus.Gauge
+	teiErrorsTotal          *prometheus.CounterVec
+	cacheLookupDuration     prometheus.Histogram
+	teiBatchFillRatio       prometheus.Histogram
 	queueDepth              prometheus.Gauge
 	queueDrainTotal         prometheus.Counter
 	queueSubmitTotal        *prometheus.CounterVec

@@ -2,6 +2,8 @@ package embed
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -126,12 +128,12 @@ func TestCoalescingEmbedderKeepsBatchWithinTEICap(t *testing.T) {
 	wg.Add(jobs)
 	start := make(chan struct{})
 	for i := 0; i < jobs; i++ {
-		go func() {
+		go func(jobIdx int) {
 			defer wg.Done()
 			<-start
 			texts := make([]string, perJob)
 			for j := range texts {
-				texts[j] = "text"
+				texts[j] = fmt.Sprintf("job-%d-text-%d", jobIdx, j)
 			}
 			got, err := co.Embed(context.Background(), texts)
 			if err != nil {
@@ -141,7 +143,7 @@ func TestCoalescingEmbedderKeepsBatchWithinTEICap(t *testing.T) {
 			if len(got) != perJob {
 				t.Errorf("got %d embeddings, want %d", len(got), perJob)
 			}
-		}()
+		}(i)
 	}
 	close(start)
 	wg.Wait()
@@ -151,6 +153,9 @@ func TestCoalescingEmbedderKeepsBatchWithinTEICap(t *testing.T) {
 	}
 	if got := inner.maxBatch.Load(); got == 0 {
 		t.Fatal("no downstream call was observed")
+	}
+	if calls := inner.calls.Load(); calls < 2 {
+		t.Fatalf("downstream calls = %d, want >= 2 for 60 unique inputs capped at %d", calls, coalesceBatchMaxTexts)
 	}
 }
 
@@ -278,7 +283,7 @@ func TestCoalescingEmbedderDeduplicatesBatchAndReportsObservers(t *testing.T) {
 	inner := &recordingCoalesceInner{}
 	var obsMu sync.Mutex
 	var totalJobs, totalRaw, totalUnique int
-	co := NewCoalescingEmbedderWithObservers(inner, 15*time.Millisecond, CoalesceObservers{
+	co := NewCoalescingEmbedderWithObservers(inner, 40*time.Millisecond, CoalesceObservers{
 		OnBatchFlush: func(jobs, rawInputs, uniqueInputs int) {
 			obsMu.Lock()
 			totalJobs += jobs
@@ -359,5 +364,51 @@ func TestCoalescingEmbedderEmptyInputAndWrongCountSafety(t *testing.T) {
 	_, err := co.Embed(context.Background(), []string{"a", "b"})
 	if err == nil {
 		t.Fatal("expected error on short embedding count from inner")
+	}
+}
+
+func TestCoalescingEmbedderMidBatchCancelIsolatesSibling(t *testing.T) {
+	inner := &blockingInner{
+		firstStarted:  make(chan struct{}),
+		releaseFirst:  make(chan struct{}),
+		secondStarted: make(chan struct{}),
+	}
+	co := NewCoalescingEmbedder(inner, 25*time.Millisecond)
+	defer co.Close()
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	defer cancelA()
+	sliceA := []string{"shared-a"}
+	errACh := make(chan error, 1)
+	resBCh := make(chan error, 1)
+
+	go func() {
+		_, err := co.Embed(ctxA, sliceA)
+		errACh <- err
+	}()
+	go func() {
+		got, err := co.Embed(context.Background(), []string{"shared-b"})
+		if err == nil && len(got) != 1 {
+			err = fmt.Errorf("len(got) = %d, want 1", len(got))
+		}
+		resBCh <- err
+	}()
+
+	select {
+	case <-inner.firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("batch did not start")
+	}
+
+	cancelA()
+	sliceA[0] = "mutated-after-cancel"
+	if err := <-errACh; !errors.Is(err, context.Canceled) {
+		close(inner.releaseFirst)
+		t.Fatalf("caller A err = %v, want context.Canceled", err)
+	}
+
+	close(inner.releaseFirst)
+	if err := <-resBCh; err != nil {
+		t.Fatalf("sibling caller B failed after caller A cancelled: %v", err)
 	}
 }

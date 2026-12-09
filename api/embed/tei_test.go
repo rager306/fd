@@ -806,6 +806,18 @@ func TestTEIClientEmbedRejectsBadBase64PayloadsAndNonFiniteFloats(t *testing.T) 
 			wantErrPart: "non-finite",
 			wantReason:  teiErrReasonTransport,
 		},
+		{
+			name:        "unexpected_numeric_token",
+			body:        []byte(`{"object":"list","data":[{"embedding":123}]}`),
+			wantErrPart: "decode error",
+			wantReason:  teiErrReasonTransport,
+		},
+		{
+			name:        "base64_exceeds_element_cap",
+			body:        []byte(`{"object":"list","data":[{"embedding":"` + strings.Repeat("A", maxTEIBase64Len+4) + `"}]}`),
+			wantErrPart: "exceeds limit",
+			wantReason:  teiErrReasonTransport,
+		},
 	}
 
 	for _, tc := range cases {
@@ -831,6 +843,34 @@ func TestTEIClientEmbedRejectsBadBase64PayloadsAndNonFiniteFloats(t *testing.T) 
 				t.Fatalf("error reason = %q, want %q", gotReason, tc.wantReason)
 			}
 		})
+	}
+}
+
+func TestTEIClientEmbedDecodesJSONEscapedBase64(t *testing.T) {
+	vec := makeTestVector(testExpectedDim, -0.25)
+	b64 := base64.StdEncoding.EncodeToString(Float32SliceToBytes(vec))
+	escaped := strings.ReplaceAll(b64, "/", `\/`)
+	if !strings.Contains(escaped, `\/`) {
+		escaped = `\/` + b64[1:]
+		raw, err := base64.StdEncoding.DecodeString("/" + b64[1:])
+		if err != nil {
+			t.Fatalf("decode modified b64: %v", err)
+		}
+		vec = BytesToFloat32Slice(raw)
+	}
+	payload := []byte(`{"object":"list","data":[{"embedding":"` + escaped + `"}]}`)
+
+	got, err := decodeTEIEmbeddings(bytes.NewReader(payload), 1)
+	if err != nil {
+		t.Fatalf("decodeTEIEmbeddings escaped base64 error: %v", err)
+	}
+	if len(got) != 1 || len(got[0]) != testExpectedDim {
+		t.Fatalf("unexpected decoded shape: %d", len(got))
+	}
+	for j := range vec {
+		if math.Float32bits(got[0][j]) != math.Float32bits(vec[j]) {
+			t.Fatalf("vec[0][%d] bits mismatch", j)
+		}
 	}
 }
 

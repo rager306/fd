@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -77,4 +78,30 @@ func TestCreateEmbeddingDeterministicETagAnd304SkipsBackend(t *testing.T) {
 	require.Equal(t, http.StatusOK, singleStr.Code)
 	require.Equal(t, http.StatusOK, singleArr.Code)
 	assert.Equal(t, singleStr.Header().Get(HeaderETag), singleArr.Header().Get(HeaderETag))
+
+	explicitDefaults := postJSON(router, testEmbeddingsPath, `{"model":"deepvk/USER-bge-m3","input":"same","dimensions":1024,"encoding_format":"float"}`)
+	require.Equal(t, http.StatusOK, explicitDefaults.Code)
+	assert.Equal(t, singleStr.Header().Get(HeaderETag), explicitDefaults.Header().Get(HeaderETag))
+}
+
+func TestEmbeddingsETagLongStringsConcurrentPoolSafety(t *testing.T) {
+	longA := strings.Repeat("договор-поставки-44-фз-", 400) // > 4096 bytes
+	longB := longA + "!"
+	wantA := EmbeddingsETag("model-a", "ns:v2", 1024, "float", []string{longA})
+	wantB := EmbeddingsETag("model-a", "ns:v2", 1024, "float", []string{longB})
+	require.NotEqual(t, wantA, wantB)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if idx%2 == 0 {
+				assert.Equal(t, wantA, EmbeddingsETag("model-a", "ns:v2", 1024, "float", []string{longA}))
+			} else {
+				assert.Equal(t, wantB, EmbeddingsETag("model-a", "ns:v2", 1024, "float", []string{longB}))
+			}
+		}(i)
+	}
+	wg.Wait()
 }

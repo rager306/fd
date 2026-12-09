@@ -39,6 +39,7 @@ func CacheHeaders() gin.HandlerFunc {
 			status:         http.StatusOK,
 		}
 		c.Writer = buffered
+		defer func() { c.Writer = original }()
 		c.Next()
 		c.Writer = original
 
@@ -129,12 +130,8 @@ func (w *cacheHeaderWriter) prepareDirectWrite(incoming int) bool {
 		w.ensureHeaderWritten()
 		return true
 	}
-	if w.shouldBypass() {
-		w.startStreaming(false)
-		return true
-	}
-	if w.body.Len()+incoming > maxBufferedETagBytes {
-		w.startStreaming(true)
+	if w.shouldBypass() || w.body.Len()+incoming > maxBufferedETagBytes {
+		w.startStreaming()
 		return true
 	}
 	return false
@@ -144,9 +141,9 @@ func (w *cacheHeaderWriter) shouldBypass() bool {
 	return w.Status() != http.StatusOK || w.Header().Get(headerETag) != ""
 }
 
-func (w *cacheHeaderWriter) startStreaming(overflow bool) {
+func (w *cacheHeaderWriter) startStreaming() {
 	w.streaming = true
-	if overflow && w.Status() == http.StatusOK && w.Header().Get(headerCacheControl) == "" {
+	if w.Status() == http.StatusOK && w.Header().Get(headerCacheControl) == "" {
 		w.Header().Set(headerCacheControl, cacheControlValue)
 	}
 	w.ensureHeaderWritten()
