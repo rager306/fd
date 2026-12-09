@@ -16,6 +16,7 @@ const (
 	defaultTraceCapacity   = 100
 	maxTraceRequestIDBytes = 128
 	maxTracePathBytes      = 256
+	tracePathHealth        = "/health"
 )
 
 // TraceEntry is one request trace exposed by GET /v1/traces.
@@ -124,7 +125,7 @@ func (s *TraceStore) Snapshot() []TraceEntry {
 
 func isSkippedTracePath(path string) bool {
 	switch path {
-	case "/v1/traces", "/live", "/ready", "/health", "/v1/healthcheck", "/metrics":
+	case "/v1/traces", "/live", "/ready", tracePathHealth, "/v1/healthcheck", "/metrics":
 		return true
 	default:
 		return false
@@ -138,7 +139,7 @@ func truncateUTF8Clone(s string, maxBytes int) string {
 	clean := strings.ToValidUTF8(s, "?")
 	if len(clean) > maxBytes {
 		clean = clean[:maxBytes]
-		for len(clean) > 0 && !utf8.ValidString(clean) {
+		for clean != "" && !utf8.ValidString(clean) {
 			clean = clean[:len(clean)-1]
 		}
 	}

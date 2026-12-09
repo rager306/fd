@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -258,15 +259,19 @@ func TestLocalCacheSetJittersExpiry(t *testing.T) {
 	after := time.Now()
 
 	low, high := before.Add(ttl*9/10), after.Add(ttl*11/10)
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	expiries := make(map[time.Time]struct{}, entries)
-	for key, elem := range c.data {
-		e := elem.Value.(*l1Entry)
-		if e.expiresAt.Before(low) || e.expiresAt.After(high) {
-			t.Fatalf("%x expiresAt = %s, want within [%s, %s]", key, e.expiresAt, low, high)
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.Lock()
+		for key, elem := range s.data {
+			e := elem.Value.(*l1Entry)
+			if e.expiresAt.Before(low) || e.expiresAt.After(high) {
+				s.mu.Unlock()
+				t.Fatalf("%x expiresAt = %s, want within [%s, %s]", key, e.expiresAt, low, high)
+			}
+			expiries[e.expiresAt] = struct{}{}
 		}
-		expiries[e.expiresAt] = struct{}{}
+		s.mu.Unlock()
 	}
 	if len(expiries) < 2 {
 		t.Fatalf("Set produced %d distinct expiresAt values, want at least 2", len(expiries))
@@ -362,8 +367,8 @@ func TestLocalCache_MaxBytesEvictsLeastRecentlyUsed(t *testing.T) {
 	c.Set(ctx, ka, []float32{1, 1, 1, 1}, time.Minute)
 	c.Set(ctx, kb, []float32{1, 1, 1, 1}, time.Minute)
 	c.Set(ctx, kc, []float32{1, 1, 1, 1}, time.Minute)
-	if c.bytes != 144 {
-		t.Fatalf("bytes = %d, want 144", c.bytes)
+	if got := c.totalBytes(); got != 144 {
+		t.Fatalf("bytes = %d, want 144", got)
 	}
 
 	c.Set(ctx, kd, []float32{2, 2, 2, 2}, time.Minute)
@@ -385,8 +390,8 @@ func TestLocalCache_MaxBytesEvictsLeastRecentlyUsed(t *testing.T) {
 	if _, ok := c.Get(ctx, ke); !ok {
 		t.Fatal("the entry just written was evicted")
 	}
-	if c.bytes > 144 {
-		t.Fatalf("bytes = %d, want <= 144", c.bytes)
+	if got := c.totalBytes(); got > 144 {
+		t.Fatalf("bytes = %d, want <= 144", got)
 	}
 	assertLocalCacheAccounting(t, c)
 }
@@ -425,29 +430,29 @@ func TestLocalCache_TracksPayloadBytesAcrossMutations(t *testing.T) {
 	ka, kb := TextDigest("a"), TextDigest("b")
 	c.Set(ctx, ka, []float32{1, 2, 3}, time.Minute) // 32 + 12 = 44 payload bytes
 	c.Set(ctx, kb, []float32{1, 2}, time.Minute)    // 32 + 8  = 40 payload bytes
-	if c.bytes != 84 {
-		t.Fatalf("bytes after inserts = %d, want 84", c.bytes)
+	if got := c.totalBytes(); got != 84 {
+		t.Fatalf("bytes after inserts = %d, want 84", got)
 	}
 
 	c.Set(ctx, ka, []float32{1, 2, 3, 4, 5}, time.Minute) // a grows to 32 + 20 = 52
-	if c.bytes != 92 {
-		t.Fatalf("bytes after grow = %d, want 92", c.bytes)
+	if got := c.totalBytes(); got != 92 {
+		t.Fatalf("bytes after grow = %d, want 92", got)
 	}
 
 	c.Set(ctx, ka, []float32{1}, time.Minute) // a shrinks to 32 + 4 = 36
-	if c.bytes != 76 {
-		t.Fatalf("bytes after shrink = %d, want 76", c.bytes)
+	if got := c.totalBytes(); got != 76 {
+		t.Fatalf("bytes after shrink = %d, want 76", got)
 	}
 
 	c.Delete(ctx, ka)
 	c.Delete(ctx, TextDigest("missing"))
-	if c.bytes != 40 {
-		t.Fatalf("bytes after delete = %d, want 40", c.bytes)
+	if got := c.totalBytes(); got != 40 {
+		t.Fatalf("bytes after delete = %d, want 40", got)
 	}
 
 	c.Flush(ctx)
-	if c.bytes != 0 {
-		t.Fatalf("bytes after flush = %d, want 0", c.bytes)
+	if got := c.totalBytes(); got != 0 {
+		t.Fatalf("bytes after flush = %d, want 0", got)
 	}
 	assertLocalCacheAccounting(t, c)
 }
@@ -471,8 +476,8 @@ func TestLocalCache_TTLExpiryUpdatesByteAccounting(t *testing.T) {
 		t.Fatal("expected short entry to be expired")
 	}
 	const wantBytes = int64(32 + float32ByteSize)
-	if c.bytes != wantBytes {
-		t.Fatalf("bytes after lazy expiry = %d, want %d", c.bytes, wantBytes)
+	if got := c.totalBytes(); got != wantBytes {
+		t.Fatalf("bytes after lazy expiry = %d, want %d", got, wantBytes)
 	}
 	assertLocalCacheAccounting(t, c)
 }
@@ -494,8 +499,8 @@ func TestLocalCache_BackgroundEvictionRemovesExpiredEntries(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if c.bytes != 0 {
-		t.Fatalf("bytes = %d, want 0", c.bytes)
+	if got := c.totalBytes(); got != 0 {
+		t.Fatalf("bytes = %d, want 0", got)
 	}
 	assertLocalCacheAccounting(t, c)
 }
@@ -558,32 +563,85 @@ func TestLocalCache_ConcurrentSetGetDelete(t *testing.T) {
 	if c.Size() > 64 {
 		t.Fatalf("Size() = %d, want <= 64", c.Size())
 	}
-	if c.bytes > 4096 {
-		t.Fatalf("bytes = %d, want <= 4096", c.bytes)
+	if got := c.totalBytes(); got > 4096 {
+		t.Fatalf("bytes = %d, want <= 4096", got)
+	}
+	assertLocalCacheAccounting(t, c)
+}
+
+func TestLocalCache_ShardedGetManySetManyAndEvictionObserver(t *testing.T) {
+	c := NewLocalCacheWithBudget(1024, 0, 0)
+	t.Cleanup(func() {
+		if err := c.Close(); err != nil {
+			t.Errorf("Close() returned error: %v", err)
+		}
+	})
+	if len(c.shards) != defaultLocalCacheShards {
+		t.Fatalf("shards = %d, want %d", len(c.shards), defaultLocalCacheShards)
+	}
+
+	var observedEvictions atomic.Int64
+	c.SetEvictionObserver(func(n int) {
+		observedEvictions.Add(int64(n))
+	})
+
+	ctx := context.Background()
+	keys := make([][32]byte, 128)
+	vals := make([][]float32, 128)
+	for i := range keys {
+		keys[i] = TextDigest(fmt.Sprintf("sharded-batch-%d", i))
+		vals[i] = []float32{float32(i), float32(i + 1)}
+	}
+	c.SetMany(ctx, keys, vals, time.Minute)
+
+	got := c.GetMany(ctx, keys)
+	if len(got) != len(keys) {
+		t.Fatalf("GetMany len = %d, want %d", len(got), len(keys))
+	}
+	for i, v := range got {
+		if len(v) != 2 || v[0] != float32(i) {
+			t.Fatalf("GetMany[%d] = %v, want [%d, %d]", i, v, i, i+1)
+		}
+	}
+
+	// Overflow sharded capacity and verify observer fires outside shard locks.
+	for i := 0; i < 2048; i++ {
+		c.Set(ctx, TextDigest(fmt.Sprintf("overflow-%d", i)), []float32{1}, time.Minute)
+	}
+	if c.Size() > 1024 {
+		t.Fatalf("Size() = %d, want <= 1024", c.Size())
+	}
+	if observedEvictions.Load() == 0 {
+		t.Fatal("expected sharded eviction observer to receive >0 evictions")
 	}
 	assertLocalCacheAccounting(t, c)
 }
 
 // assertLocalCacheAccounting verifies that the byte counter matches the live
-// entries and that the map and LRU list hold the same entries.
+// entries and that the map and LRU list hold the same entries across all shards.
 func assertLocalCacheAccounting(t *testing.T, c *LocalCache) {
 	t.Helper()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	var sum int64
-	for _, elem := range c.data {
-		e := elem.Value.(*l1Entry)
-		sum += e.bytes
-		want := int64(len(e.key)) + int64(len(e.value))*float32ByteSize
-		if e.bytes != want {
-			t.Fatalf("entry %x accounts %d bytes, want %d", e.key, e.bytes, want)
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.Lock()
+		var sum int64
+		for _, elem := range s.data {
+			e := elem.Value.(*l1Entry)
+			sum += e.bytes
+			want := int64(len(e.key)) + int64(len(e.value))*float32ByteSize
+			if e.bytes != want {
+				s.mu.Unlock()
+				t.Fatalf("shard %d entry %x accounts %d bytes, want %d", i, e.key, e.bytes, want)
+			}
 		}
-	}
-	if sum != c.bytes {
-		t.Fatalf("byte counter = %d, want %d", c.bytes, sum)
-	}
-	if len(c.data) != c.lru.Len() {
-		t.Fatalf("map holds %d entries, LRU list holds %d", len(c.data), c.lru.Len())
+		if sum != s.bytes {
+			s.mu.Unlock()
+			t.Fatalf("shard %d byte counter = %d, want %d", i, s.bytes, sum)
+		}
+		if len(s.data) != s.lru.Len() {
+			s.mu.Unlock()
+			t.Fatalf("shard %d map holds %d entries, LRU list holds %d", i, len(s.data), s.lru.Len())
+		}
+		s.mu.Unlock()
 	}
 }

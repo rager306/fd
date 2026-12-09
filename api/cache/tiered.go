@@ -373,29 +373,7 @@ func (tc *TieredCache) GetManyIfPresent(ctx context.Context, keys []string, dim 
 	uniqueVecs := make([][]float32, len(uniqueDigests))
 	uniqueTiers := make([]uint8, len(uniqueDigests))
 	probeL2 := tc.valkey != nil && !tc.inL2ReadCooldown()
-	var (
-		missUniqueIdxs []int
-		missDigests    [][32]byte
-	)
-
-	for u, digest := range uniqueDigests {
-		if emb, ok := tc.getLocalCanonical(ctx, digest); ok {
-			if view, ok := clipEmbedding(emb, dim); ok {
-				uniqueVecs[u] = view
-				uniqueTiers[u] = lookupTierL1
-				continue
-			}
-		}
-		if probeL2 {
-			if missUniqueIdxs == nil {
-				rem := len(uniqueDigests) - u
-				missUniqueIdxs = make([]int, 0, rem)
-				missDigests = make([][32]byte, 0, rem)
-			}
-			missUniqueIdxs = append(missUniqueIdxs, u)
-			missDigests = append(missDigests, digest)
-		}
-	}
+	missUniqueIdxs, missDigests := tc.probeLocalMany(uniqueDigests, dim, probeL2, uniqueVecs, uniqueTiers)
 
 	if len(missDigests) > 0 {
 		tc.backfillFromL2(ctx, missUniqueIdxs, missDigests, dim, uniqueVecs, uniqueTiers)
@@ -441,6 +419,38 @@ func (tc *TieredCache) getSingleIfPresent(ctx context.Context, key string, dim i
 		}
 	}
 	tc.observe("miss", false)
+}
+
+func (tc *TieredCache) probeLocalMany(
+	uniqueDigests [][32]byte,
+	dim int,
+	probeL2 bool,
+	uniqueVecs [][]float32,
+	uniqueTiers []uint8,
+) (missUniqueIdxs []int, missDigests [][32]byte) {
+	if tc.local != nil {
+		tc.local.getManyInto(uniqueDigests, uniqueVecs)
+	}
+	for u, digest := range uniqueDigests {
+		if len(uniqueVecs[u]) == canonicalEmbeddingDim {
+			if view, ok := clipEmbedding(uniqueVecs[u], dim); ok {
+				uniqueVecs[u] = view
+				uniqueTiers[u] = lookupTierL1
+				continue
+			}
+		}
+		uniqueVecs[u] = nil
+		if probeL2 {
+			if missUniqueIdxs == nil {
+				rem := len(uniqueDigests) - u
+				missUniqueIdxs = make([]int, 0, rem)
+				missDigests = make([][32]byte, 0, rem)
+			}
+			missUniqueIdxs = append(missUniqueIdxs, u)
+			missDigests = append(missDigests, digest)
+		}
+	}
+	return missUniqueIdxs, missDigests
 }
 
 func deduplicateKeys(keys []string) (uniqueDigests [][32]byte, slotToUnique []int) {
@@ -511,12 +521,16 @@ func (tc *TieredCache) SetMany(ctx context.Context, keys []string, _ int, embs [
 		if !ok {
 			continue
 		}
-		digest := TextDigest(keys[i])
-		tc.setLocalRaw(ctx, digest, canonical)
-		digests = append(digests, digest)
+		digests = append(digests, TextDigest(keys[i]))
 		canonicals = append(canonicals, canonical)
 	}
-	if len(digests) == 0 || tc.valkey == nil || tc.inL2WriteCooldown() {
+	if len(digests) == 0 {
+		return
+	}
+	if tc.local != nil {
+		tc.local.SetMany(ctx, digests, canonicals, tc.localTTL)
+	}
+	if tc.valkey == nil || tc.inL2WriteCooldown() {
 		return
 	}
 	if err := tc.valkey.setManyByDigests(ctx, digests, canonicals); err != nil {

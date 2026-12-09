@@ -85,9 +85,7 @@ func benchmarkTieredCacheGetManyIfPresentL1Hit(b *testing.B, inputs []string) {
 	}
 	b.StopTimer()
 
-	local.mu.Lock()
-	residentBytes := local.bytes
-	local.mu.Unlock()
+	residentBytes := local.totalBytes()
 	b.ReportMetric(float64(residentBytes)/float64(len(inputs)), "resident-B/entry")
 }
 
@@ -106,4 +104,77 @@ func BenchmarkTieredCacheGetManyIfPresent_L1HitLegalArticle8KB(b *testing.B) {
 		inputs[i] = prefix + strings.Repeat("a", 8192-len(prefix))
 	}
 	benchmarkTieredCacheGetManyIfPresentL1Hit(b, inputs)
+}
+
+func BenchmarkLocalCacheGetSetParallel(b *testing.B) {
+	const keyCount = 2048
+	c := NewLocalCache(keyCount*2, 0)
+	b.Cleanup(func() { _ = c.Close() })
+	ctx := context.Background()
+	keys := make([][32]byte, keyCount)
+	vec := make([]float32, 1024)
+	for i := range keys {
+		keys[i] = TextDigest(fmt.Sprintf("parallel-key-%04d", i))
+		c.Set(ctx, keys[i], vec, time.Hour)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			k := keys[i%keyCount]
+			if i%8 == 0 {
+				c.Set(ctx, k, vec, time.Hour)
+			} else if _, ok := c.Get(ctx, k); !ok {
+				b.Errorf("unexpected miss")
+				return
+			}
+			i++
+		}
+	})
+}
+
+func BenchmarkTieredCacheGetManyIfPresentParallel(b *testing.B) {
+	const totalKeys = 2048
+	local := NewLocalCache(totalKeys*2, 0)
+	b.Cleanup(func() { _ = local.Close() })
+	valkeyStub := &ValkeyCache{
+		client:      redis.NewClient(&redis.Options{Addr: "127.0.0.1:0", MinIdleConns: 0, MaxRetries: -1}),
+		prefix:      "tiered-par-bench:",
+		namespace:   "v2",
+		ttl:         time.Hour,
+		keyFastPath: true,
+	}
+	_ = valkeyStub.Close()
+	b.Cleanup(func() { _ = valkeyStub.Close() })
+	tc := NewTieredCacheWithLogger(local, valkeyStub, time.Hour, newDiscardLogger())
+
+	ctx := context.Background()
+	setupCtx, cancelSetup := context.WithCancel(ctx)
+	cancelSetup()
+	vec := make([]float32, 1024)
+	batches := make([][]string, 16)
+	for bi := range batches {
+		batches[bi] = make([]string, 64)
+		for j := range batches[bi] {
+			text := fmt.Sprintf("parallel-batch-%02d-item-%03d", bi, j)
+			batches[bi][j] = text
+			tc.Set(setupCtx, text, 1024, vec)
+		}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			hits := tc.GetManyIfPresent(ctx, batches[i%len(batches)], 1024)
+			if len(hits) != 64 {
+				b.Errorf("hits = %d, want 64", len(hits))
+				return
+			}
+			i++
+		}
+	})
 }

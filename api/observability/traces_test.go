@@ -106,7 +106,8 @@ func TestTraceStoreSkipsProbesAndCapsFieldLengths(t *testing.T) {
 	store := NewTraceStore(10, true)
 	r := gin.New()
 	r.Use(store.Middleware("test-model"))
-	for _, probe := range []string{"/live", "/ready", "/health", "/v1/healthcheck", "/metrics"} {
+	probes := []string{"/live", "/ready", tracePathHealth, "/v1/healthcheck", "/metrics"}
+	for _, probe := range probes {
 		r.GET(probe, func(c *gin.Context) { c.Status(http.StatusOK) })
 	}
 	r.GET("/work/*any", func(c *gin.Context) {
@@ -114,7 +115,7 @@ func TestTraceStoreSkipsProbesAndCapsFieldLengths(t *testing.T) {
 		c.Status(http.StatusOK)
 	})
 
-	for _, probe := range []string{"/live", "/ready", "/health", "/v1/healthcheck", "/metrics"} {
+	for _, probe := range probes {
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, probe, http.NoBody))
 	}
