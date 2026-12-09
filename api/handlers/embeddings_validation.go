@@ -87,18 +87,7 @@ func ValidatedEmbeddingsRequest(c *gin.Context) (*embed.EmbeddingsRequest, bool)
 }
 
 func handleEmbeddingsBindError(c *gin.Context, err error) {
-	var maxBytesErr *http.MaxBytesError
-	if errors.As(err, &maxBytesErr) {
-		WriteError(c, CodePayloadTooLarge, "",
-			fmt.Sprintf("request body exceeds max %d bytes", MaxRequestBodyBytes))
-		return
-	}
-	var typeErr *json.UnmarshalTypeError
-	if errors.As(err, &typeErr) {
-		writeEmbeddingsTypeError(c, typeErr)
-		return
-	}
-	WriteError(c, CodeInvalidJSON, "", "invalid JSON: "+err.Error())
+	handleBindError(c, err, writeEmbeddingsTypeError)
 }
 
 func decodeJSONBody(c *gin.Context, dst any) error {
@@ -110,7 +99,7 @@ func decodeJSONBody(c *gin.Context, dst any) error {
 
 func writeEmbeddingsTypeError(c *gin.Context, typeErr *json.UnmarshalTypeError) {
 	isRootStructErr := typeErr.Struct == "" && typeErr.Field == "" && typeErr.Type != nil && typeErr.Type.Kind() == reflect.Struct
-	if typeErr.Struct == "rawRequest" || isRootStructErr {
+	if typeErr.Struct != "" || isRootStructErr {
 		switch typeErr.Field {
 		case "":
 			WriteError(c, CodeInvalidJSON, "", fmt.Sprintf("invalid JSON: expected object, got %s", typeErr.Value))
@@ -135,6 +124,16 @@ func writeEmbeddingsTypeError(c *gin.Context, typeErr *json.UnmarshalTypeError) 
 }
 
 func handleJSONBindError(c *gin.Context, err error) {
+	handleBindError(c, err, func(c *gin.Context, typeErr *json.UnmarshalTypeError) {
+		if typeErr.Field != "" {
+			WriteError(c, CodeInvalidJSON, "", fmt.Sprintf("field %q has invalid type: got %s", typeErr.Field, typeErr.Value))
+			return
+		}
+		WriteError(c, CodeInvalidJSON, "", fmt.Sprintf("invalid JSON: expected object, got %s", typeErr.Value))
+	})
+}
+
+func handleBindError(c *gin.Context, err error, onTypeErr func(*gin.Context, *json.UnmarshalTypeError)) {
 	var maxBytesErr *http.MaxBytesError
 	if errors.As(err, &maxBytesErr) {
 		WriteError(c, CodePayloadTooLarge, "", "request body exceeds max "+strconv.FormatInt(maxBytesErr.Limit, 10)+" bytes")
@@ -142,11 +141,7 @@ func handleJSONBindError(c *gin.Context, err error) {
 	}
 	var typeErr *json.UnmarshalTypeError
 	if errors.As(err, &typeErr) {
-		if typeErr.Field != "" {
-			WriteError(c, CodeInvalidJSON, "", fmt.Sprintf("field %q has invalid type: got %s", typeErr.Field, typeErr.Value))
-			return
-		}
-		WriteError(c, CodeInvalidJSON, "", fmt.Sprintf("invalid JSON: expected object, got %s", typeErr.Value))
+		onTypeErr(c, typeErr)
 		return
 	}
 	WriteError(c, CodeInvalidJSON, "", "invalid JSON: "+err.Error())

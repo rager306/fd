@@ -43,9 +43,8 @@ jobs:
           cache-dependency-path: api/go.sum
 
       - name: Check Go formatting
-        working-directory: api
         run: |
-          unformatted=$(gofmt -l .)
+          unformatted=$(gofmt -l api tests/integration)
           if [ -n "$unformatted" ]; then
             echo "Unformatted Go files:"
             echo "$unformatted"

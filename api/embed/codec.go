@@ -9,8 +9,6 @@ import (
 )
 
 const (
-	// maxStackBase64Bytes covers canonical 1024-d float32 vectors (4096 bytes)
-	// and smaller truncations (512-d = 2048 bytes) without heap scratch slices.
 	maxStackBase64Bytes   = 1024 * 4
 	maxStackBase64Encoded = ((maxStackBase64Bytes + 2) / 3) * 4
 )

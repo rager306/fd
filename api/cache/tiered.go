@@ -408,14 +408,11 @@ func (tc *TieredCache) getSingleIfPresent(ctx context.Context, key string, dim i
 		if err != nil {
 			tc.noteL2ReadError(ctx, err)
 			tc.logger.Warn("cache l2 get failed", "event", "cache_l2_get_failed", "dim", dim, "miss_count", 1, "error", err)
-		}
-		if found {
-			if view, ok := clipEmbedding(emb, dim); ok {
-				tc.setLocalRaw(ctx, digest, emb)
-				hits[0] = view
-				tc.observe("l2", true)
-				return
-			}
+		} else if view, ok := clipEmbedding(emb, dim); found && ok {
+			tc.setLocalRaw(ctx, digest, emb)
+			hits[0] = view
+			tc.observe("l2", true)
+			return
 		}
 	}
 	tc.observe("miss", false)
@@ -492,11 +489,18 @@ func (tc *TieredCache) backfillFromL2(
 	if len(l2Hits) == 0 {
 		return
 	}
+	var stackDigests [stackBatchGroupingCap][32]byte
+	var stackVecs [stackBatchGroupingCap][]float32
 	var backfillDigests [][32]byte
 	var backfillVecs [][]float32
 	if tc.local != nil {
-		backfillDigests = make([][32]byte, 0, len(l2Hits))
-		backfillVecs = make([][]float32, 0, len(l2Hits))
+		if len(l2Hits) <= len(stackDigests) {
+			backfillDigests = stackDigests[:0]
+			backfillVecs = stackVecs[:0]
+		} else {
+			backfillDigests = make([][32]byte, 0, len(l2Hits))
+			backfillVecs = make([][]float32, 0, len(l2Hits))
+		}
 	}
 	for missOffset, emb := range l2Hits {
 		view, ok := clipEmbedding(emb, dim)

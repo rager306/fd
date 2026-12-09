@@ -57,6 +57,9 @@ func TestMillisDurationOrDefault(t *testing.T) {
 		{"1s", time.Second},
 		{"-5", 5 * time.Millisecond},
 		{"-5ms", 5 * time.Millisecond},
+		{"9223372036855", 5 * time.Millisecond},
+		{"18446744073710", 5 * time.Millisecond},
+		{"9223372036854775808", 5 * time.Millisecond},
 		{"abc", 5 * time.Millisecond},
 	}
 	for _, c := range cases {

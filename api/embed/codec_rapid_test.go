@@ -89,3 +89,17 @@ func TestEncodeEmbeddingDefaultJSONRoundTrip_Rapid(t *testing.T) {
 		}
 	})
 }
+
+func TestEncodeEmbeddingBase64StackBoundaryAndFallback(t *testing.T) {
+	for _, n := range []int{0, 1, 512, 1024, 1025} {
+		vec := make([]float32, n)
+		for i := range vec {
+			vec[i] = float32(i)*0.25 - 10
+		}
+		got := EncodeEmbedding(vec, EncodingFormatBase64)
+		want := base64.StdEncoding.EncodeToString(Float32SliceToBytes(vec))
+		if got != want {
+			t.Fatalf("len=%d: EncodeEmbedding mismatch (len got=%d want=%d)", n, len(got), len(want))
+		}
+	}
+}

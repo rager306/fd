@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
     - `BenchmarkEncodeEmbeddingBase64_1024`: `31.0 µs/op` → `12.8 / 12.4 µs/op` (~2.4–2.5× faster; `16,384 → 6,144 B/op` [-62.5%], `3 → 1 alloc/op`).
     - `BenchmarkEncodeEmbeddingBase64_512`: `15.7 µs/op` → `6.4 / 10.7 µs/op` (~1.5–2.4× faster; `8,192 → 3,072 B/op` [-62.5%], `3 → 1 alloc/op`).
     - `BenchmarkTieredCacheGetSingleL2Hit`: `20,513 → 15,154 B/op` (-26.1%), `36 → 29 allocs/op` (-19.4%).
-    - `BenchmarkTieredCacheBackfillFromL2_64`: `4.10 ms/op` → `2.92 / 2.90 ms/op` (~1.40× faster).
+    - `BenchmarkTieredCacheBackfillFromL2_64`: `4.10 ms/op` (`3.11–5.42 ms`) → `2.92 / 2.90 ms/op` (loopback TCP variance overlaps at tails; batched `LocalCache.SetMany` uses stack-backed slices for `<=128` hits with zero extra heap allocations).
   - Tightened `api/openapi/openapi.json` with enforced request bounds (`user` `maxLength: 256`, batch/cache-delete item limits) and typed `HealthResponse`/`RuntimeHealth`/`HealthDependencies`/`DependencyStatus` schemas; cleaned dead `CACHE_PREFIX` and synced runtime knobs in `.env.example` and `README.md`; added `gofmt` check, pinned `govulncheck@v1.10.0`, and `tests/integration` vet+compile checks to `Makefile` and `.github/workflows/go-quality.yml`.
   - Expanded `tests/integration/api_test.go` and `tools/verify_fd_v2_contract.py` (`--out` opt-in so committed M041 report stays clean; 47 checks) to verify `dependencies.tei`/`valkey`, `OPTIONS` standard headers, ETag `304`, `user > 256` `413`, and `/v1/traces` probe filtering.
 - **32-shard `LocalCache` with batched `GetMany`/`SetMany` and O(1) `RateLimiter` LRU.**

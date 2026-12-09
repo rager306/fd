@@ -22,7 +22,7 @@ help:
 	@echo "  make docker-build Build the production fd-api Docker image"
 
 fmt:
-	@unformatted=$$(cd api && gofmt -l .); \
+	@unformatted=$$(gofmt -l api tests/integration); \
 	if [ -n "$$unformatted" ]; then \
 		echo "Unformatted Go files (run 'make fmt-fix'):"; \
 		echo "$$unformatted"; \
@@ -30,7 +30,7 @@ fmt:
 	fi
 
 fmt-fix:
-	cd api && gofmt -w .
+	gofmt -w api tests/integration
 
 vet:
 	cd api && $(GO) vet -tags=$(GO_TAGS) ./...
