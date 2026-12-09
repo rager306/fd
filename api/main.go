@@ -336,7 +336,7 @@ func queueConfigLimitsFromEnv() (queueLimits, error) {
 		resultMaxBytes:   resultMaxBytes,
 		resultMaxEntries: resultMaxEntries,
 		batchMaxSize:     envutil.PositiveInt("FD_QUEUE_BATCH_MAX_SIZE", 32),
-		batchWindow:      envutil.DurationOrDefault("FD_QUEUE_BATCH_WINDOW_MS", 10*time.Millisecond),
+		batchWindow:      envutil.MillisDurationOrDefault("FD_QUEUE_BATCH_WINDOW_MS", 10*time.Millisecond),
 	}, nil
 }
 
@@ -530,7 +530,7 @@ func run() error {
 	// call within FD_COALESCE_WINDOW_MS. Default 0 = disabled (pass-through).
 	embeddingClient := embed.Embedder(teiClient)
 	if envutil.BoolOrDefault("FD_COALESCE_ENABLED", false) {
-		coWindow := envutil.DurationOrDefault("FD_COALESCE_WINDOW_MS", 5*time.Millisecond)
+		coWindow := envutil.MillisDurationOrDefault("FD_COALESCE_WINDOW_MS", 5*time.Millisecond)
 		co := embed.NewCoalescingEmbedderWithObservers(embeddingClient, coWindow, embed.CoalesceObservers{
 			OnBatchFlush: func(_, rawInputs, uniqueInputs int) {
 				metrics.ObserveCoalesceBatch(rawInputs, uniqueInputs)
@@ -564,8 +564,8 @@ func run() error {
 	})
 	traces := observability.NewTraceStoreFromEnv()
 	r.Use(handlers.RecoveryMiddleware(logger))
-	r.Use(middleware.CORSFromEnv())
 	r.Use(middleware.HeadersMiddleware(buildInfo, modelID))
+	r.Use(middleware.CORSFromEnv())
 	r.Use(traces.Middleware(modelID))
 	r.Use(metrics.Middleware())
 	r.Use(middleware.APIKeyAuthFromEnv())

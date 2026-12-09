@@ -9,10 +9,7 @@
 // sync /v1/embeddings path is unchanged.
 package queue
 
-import (
-	"context"
-	"errors"
-)
+import "errors"
 
 // Status is the lifecycle of a submitted queue item.
 type Status string
@@ -49,14 +46,13 @@ type Result struct {
 // Item is the in-flight value workers consume from the bounded channel.
 // Response is optional (nil on the production HTTP submit path; tests may
 // provide a buffered channel of size 1 to await completion directly without
-// polling ResultStore). SubmitCtx carries the submit request's context.
+// polling ResultStore).
 type Item struct {
 	ID             string
 	Texts          []string
 	Dims           int
 	EncodingFormat string
 	Response       chan Result
-	SubmitCtx      context.Context
 	CreatedAt      int64
 }
 

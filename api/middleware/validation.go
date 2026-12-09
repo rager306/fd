@@ -2,7 +2,7 @@
 // auth, rate limiting, lifecycle gating, and observability.
 //
 // Global middleware run outermost-first:
-//  1. recovery + CORS + headers — X-Request-Id, Server, etc.
+//  1. recovery + headers + CORS — X-Request-Id, Server, nosniff, CORS preflight
 //  2. traces + metrics          — request tracing and counters/histograms
 //  3. auth                      — FD_API_KEY bearer (skips /live, /ready, /health, /v1/healthcheck, /openapi.json, /docs; protects /metrics)
 //  4. IP rate-limit + cache headers

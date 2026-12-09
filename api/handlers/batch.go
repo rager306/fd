@@ -3,7 +3,6 @@ package handlers
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -40,14 +39,9 @@ func NewBatchHandler(teiClient embed.Embedder, c EmbeddingCache, modelID string,
 // from /v1/embeddings (input/dimensions).
 func (h *BatchHandler) CreateBatchEmbeddings(c *gin.Context) {
 	var req embed.BatchEmbeddingsRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := decodeJSONBody(c, &req); err != nil {
 		h.logger.Warn("invalid batch request", "error", err)
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
-			WriteError(c, CodePayloadTooLarge, "", "request body exceeds max "+strconv.FormatInt(maxBytesErr.Limit, 10)+" bytes")
-			return
-		}
-		WriteError(c, CodeInvalidJSON, "", "invalid JSON: "+err.Error())
+		handleJSONBindError(c, err)
 		return
 	}
 

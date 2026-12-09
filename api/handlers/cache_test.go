@@ -139,3 +139,51 @@ func TestCacheHandlerFlushNotifiesObserver(t *testing.T) {
 		t.Fatalf("flush observer outcomes = %v, want [true false]", outcomes)
 	}
 }
+
+func TestCacheHandlerDeletePreservesExactSingleWhitespaceAndEnforcesLimits(t *testing.T) {
+	invalidator := &fakeCacheInvalidator{}
+	w := serveCacheRequest(NewCacheHandler(invalidator), "/v1/cache/delete", `{"input":" hello\n"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+	if len(invalidator.deleted) != 1 || invalidator.deleted[0].input != " hello\n" {
+		t.Fatalf("deleted = %+v, want exact untrimmed single input", invalidator.deleted)
+	}
+
+	for _, body := range []string{`{"input":"   "}`, `{"input":["   "]}`} {
+		if w := serveCacheRequest(NewCacheHandler(&fakeCacheInvalidator{}), "/v1/cache/delete", body); w.Code != http.StatusBadRequest {
+			t.Fatalf("body=%s status = %d, want 400", body, w.Code)
+		}
+	}
+
+	if w := serveCacheRequest(NewCacheHandler(&fakeCacheInvalidator{}), "/v1/cache/delete", `{"input":"ok","dimensions":256}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid dims status = %d, want 400", w.Code)
+	}
+
+	tooMany := make([]string, MaxEmbeddingsBatchSize+1)
+	for i := range tooMany {
+		tooMany[i] = "x"
+	}
+	rawTooMany, _ := json.Marshal(map[string]any{"input": tooMany})
+	if w := serveCacheRequest(NewCacheHandler(&fakeCacheInvalidator{}), "/v1/cache/delete", string(rawTooMany)); w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized delete batch status = %d, want 413; body=%s", w.Code, w.Body.String())
+	}
+
+	if w := serveCacheRequest(NewCacheHandler(&fakeCacheInvalidator{err: errors.New("valkey down")}), "/v1/cache/delete", `{"input":"ok"}`); w.Code != http.StatusInternalServerError {
+		t.Fatalf("delete backend error status = %d, want 500", w.Code)
+	}
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.POST("/v1/cache/delete", func(c *gin.Context) {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 8)
+		NewCacheHandler(&fakeCacheInvalidator{}).Delete(c)
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/cache/delete", strings.NewReader(`{"input":"this-exceeds-eight-bytes"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("max bytes status = %d, want 413; body=%s", rec.Code, rec.Body.String())
+	}
+}

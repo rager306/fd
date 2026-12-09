@@ -90,7 +90,7 @@ func NewTEIClient(baseURL, modelID string, client *http.Client) *TEIClient {
 		client = http.DefaultClient
 	}
 	return &TEIClient{
-		baseURL:                 baseURL,
+		baseURL:                 strings.TrimRight(baseURL, "/"),
 		modelID:                 modelID,
 		httpClient:              client,
 		retryMaxAttempts:        3,

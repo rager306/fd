@@ -89,7 +89,6 @@ func makeReservedItem(t *testing.T, store *ResultStore, id string, texts []strin
 		ID:        id,
 		Texts:     texts,
 		Dims:      canonicalEmbeddingDim,
-		SubmitCtx: context.Background(),
 		CreatedAt: now,
 	}
 }

@@ -3,10 +3,8 @@ package handlers
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -77,18 +75,18 @@ func (h *CacheHandler) Flush(c *gin.Context) {
 // Delete removes cache entries for one or more input texts and a dimension.
 func (h *CacheHandler) Delete(c *gin.Context) {
 	var req cacheDeleteRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
-			WriteError(c, CodePayloadTooLarge, "", "request body exceeds max "+strconv.FormatInt(maxBytesErr.Limit, 10)+" bytes")
-			return
-		}
-		WriteError(c, CodeInvalidJSON, "", "invalid JSON: "+err.Error())
+	if err := decodeJSONBody(c, &req); err != nil {
+		handleJSONBindError(c, err)
 		return
 	}
 	inputs, ok := parseCacheDeleteInput(req.Input)
 	if !ok || len(inputs) == 0 {
 		WriteError(c, CodeInputRequired, "input", "input must be a string or array of strings")
+		return
+	}
+	if len(inputs) > MaxEmbeddingsBatchSize {
+		WriteError(c, CodeBatchTooLarge, "input",
+			fmt.Sprintf("batch size %d exceeds max %d; split into smaller batches", len(inputs), MaxEmbeddingsBatchSize))
 		return
 	}
 	dim := req.Dimensions
@@ -117,8 +115,7 @@ func parseCacheDeleteInput(raw json.RawMessage) ([]string, bool) {
 	}
 	var single string
 	if err := json.Unmarshal(raw, &single); err == nil {
-		single = strings.TrimSpace(single)
-		if single == "" {
+		if strings.TrimSpace(single) == "" {
 			return nil, false
 		}
 		return []string{single}, true

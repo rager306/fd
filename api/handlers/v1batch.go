@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"slices"
 	"strconv"
@@ -42,14 +41,9 @@ type v1BatchResponse struct {
 // CreateBatch serves POST /v1/batch.
 func (h *V1BatchHandler) CreateBatch(c *gin.Context) {
 	var req v1BatchRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := decodeJSONBody(c, &req); err != nil {
 		h.logger.Warn("invalid v1 batch request", "error", err)
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
-			WriteError(c, CodePayloadTooLarge, "", "request body exceeds max "+strconv.FormatInt(maxBytesErr.Limit, 10)+" bytes")
-			return
-		}
-		WriteError(c, CodeInvalidJSON, "", "invalid JSON: "+err.Error())
+		handleJSONBindError(c, err)
 		return
 	}
 	if !validateV1BatchRequest(c, req.Batches) {

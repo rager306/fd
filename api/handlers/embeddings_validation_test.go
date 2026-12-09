@@ -121,3 +121,48 @@ func assertValidationErrorEnvelope(t *testing.T, w *httptest.ResponseRecorder, w
 		t.Fatalf("error.type = %q, want %q", resp.Error.Type, TypeInvalidRequest)
 	}
 }
+
+func TestHandleEmbeddingsBindErrorClassifiesFieldAndRootTypes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.POST("/v1/embeddings", func(c *gin.Context) {
+		if _, ok := BindAndValidateEmbeddingsRequest(c); !ok {
+			return
+		}
+		c.Status(http.StatusOK)
+	})
+	batchHandler := NewBatchHandler(nil, nil, "test-model", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	v1BatchHandler := NewV1BatchHandler(nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	r.POST("/embeddings/batch", batchHandler.CreateBatchEmbeddings)
+	r.POST("/v1/batch", v1BatchHandler.CreateBatch)
+
+	cases := []struct {
+		name      string
+		path      string
+		body      string
+		wantCode  string
+		wantParam string
+	}{
+		{name: "non_object_root", path: "/v1/embeddings", body: `[]`, wantCode: CodeInvalidJSON, wantParam: ""},
+		{name: "dimensions_string", path: "/v1/embeddings", body: `{"input":"hi","dimensions":"1024"}`, wantCode: CodeDimensionsInvalid, wantParam: "dimensions"},
+		{name: "encoding_format_number", path: "/v1/embeddings", body: `{"input":"hi","encoding_format":123}`, wantCode: CodeEncodingInvalid, wantParam: "encoding_format"},
+		{name: "priority_number", path: "/v1/embeddings", body: `{"input":"hi","priority":1}`, wantCode: CodePriorityInvalid, wantParam: "priority"},
+		{name: "user_number", path: "/v1/embeddings", body: `{"input":"hi","user":123}`, wantCode: CodeInvalidJSON, wantParam: "user"},
+		{name: "model_number", path: "/v1/embeddings", body: `{"input":"hi","model":42}`, wantCode: CodeInvalidJSON, wantParam: "model"},
+		{name: "legacy_batch_type_mismatch", path: "/embeddings/batch", body: `{"inputs":"not-array"}`, wantCode: CodeInvalidJSON, wantParam: ""},
+		{name: "v1_batch_type_mismatch", path: "/v1/batch", body: `{"batches":"not-array"}`, wantCode: CodeInvalidJSON, wantParam: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+
+			assertValidationErrorEnvelope(t, w, http.StatusBadRequest, tc.wantCode, tc.wantParam)
+			if strings.Contains(w.Body.String(), "cannot unmarshal") || strings.Contains(w.Body.String(), "rawRequest") || strings.Contains(w.Body.String(), "BatchEmbeddingsRequest") || strings.Contains(w.Body.String(), "v1BatchRequest") {
+				t.Fatalf("response leaked Go struct details: %s", w.Body.String())
+			}
+		})
+	}
+}

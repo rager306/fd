@@ -64,7 +64,6 @@ func (h *QueueHandler) Submit(c *gin.Context) {
 		Texts:          req.Input,
 		Dims:           dims,
 		EncodingFormat: encodingFormat,
-		SubmitCtx:      c.Request.Context(),
 		CreatedAt:      time.Now().UnixNano(),
 	}
 

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
+	"strconv"
 
 	"fd-api/embed"
 
@@ -57,7 +59,7 @@ func BindAndValidateEmbeddingsRequest(c *gin.Context) (*embed.EmbeddingsRequest,
 	}
 
 	var req embed.EmbeddingsRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := decodeJSONBody(c, &req); err != nil {
 		handleEmbeddingsBindError(c, err)
 		return nil, false
 	}
@@ -91,15 +93,60 @@ func handleEmbeddingsBindError(c *gin.Context, err error) {
 			fmt.Sprintf("request body exceeds max %d bytes", MaxRequestBodyBytes))
 		return
 	}
-	// Map type mismatches (e.g., input:[123]) to a clean envelope without
-	// leaking Go struct names or reflection details.
 	var typeErr *json.UnmarshalTypeError
 	if errors.As(err, &typeErr) {
-		message := fmt.Sprintf("input[%s] must be string, got %s", typeErr.Field, typeErr.Value)
-		if typeErr.Field == "" {
-			message = fmt.Sprintf("input must be an array of strings, got %s", typeErr.Value)
+		writeEmbeddingsTypeError(c, typeErr)
+		return
+	}
+	WriteError(c, CodeInvalidJSON, "", "invalid JSON: "+err.Error())
+}
+
+func decodeJSONBody(c *gin.Context, dst any) error {
+	if c.Request == nil || c.Request.Body == nil {
+		return errors.New("empty request body")
+	}
+	return json.NewDecoder(c.Request.Body).Decode(dst)
+}
+
+func writeEmbeddingsTypeError(c *gin.Context, typeErr *json.UnmarshalTypeError) {
+	isRootStructErr := typeErr.Struct == "" && typeErr.Field == "" && typeErr.Type != nil && typeErr.Type.Kind() == reflect.Struct
+	if typeErr.Struct == "rawRequest" || isRootStructErr {
+		switch typeErr.Field {
+		case "":
+			WriteError(c, CodeInvalidJSON, "", fmt.Sprintf("invalid JSON: expected object, got %s", typeErr.Value))
+		case "dimensions":
+			WriteError(c, CodeDimensionsInvalid, "dimensions", fmt.Sprintf("dimensions must be integer, got %s", typeErr.Value))
+		case "encoding_format":
+			WriteError(c, CodeEncodingInvalid, "encoding_format", fmt.Sprintf("encoding_format must be string, got %s", typeErr.Value))
+		case "priority":
+			WriteError(c, CodePriorityInvalid, "priority", fmt.Sprintf("priority must be string, got %s", typeErr.Value))
+		case "user", "model":
+			WriteError(c, CodeInvalidJSON, typeErr.Field, fmt.Sprintf("%s must be string, got %s", typeErr.Field, typeErr.Value))
+		default:
+			WriteError(c, CodeInvalidJSON, typeErr.Field, fmt.Sprintf("field %q has invalid type: got %s", typeErr.Field, typeErr.Value))
 		}
-		WriteError(c, CodeInputRequired, "input", message)
+		return
+	}
+	message := fmt.Sprintf("input[%s] must be string, got %s", typeErr.Field, typeErr.Value)
+	if typeErr.Field == "" {
+		message = fmt.Sprintf("input must be an array of strings, got %s", typeErr.Value)
+	}
+	WriteError(c, CodeInputRequired, "input", message)
+}
+
+func handleJSONBindError(c *gin.Context, err error) {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		WriteError(c, CodePayloadTooLarge, "", "request body exceeds max "+strconv.FormatInt(maxBytesErr.Limit, 10)+" bytes")
+		return
+	}
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &typeErr) {
+		if typeErr.Field != "" {
+			WriteError(c, CodeInvalidJSON, "", fmt.Sprintf("field %q has invalid type: got %s", typeErr.Field, typeErr.Value))
+			return
+		}
+		WriteError(c, CodeInvalidJSON, "", fmt.Sprintf("invalid JSON: expected object, got %s", typeErr.Value))
 		return
 	}
 	WriteError(c, CodeInvalidJSON, "", "invalid JSON: "+err.Error())

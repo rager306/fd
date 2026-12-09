@@ -241,6 +241,24 @@ func TestTEIClientEmbedReturnsDecodeError(t *testing.T) {
 	}
 }
 
+func TestNewTEIClientTrimsTrailingSlash(t *testing.T) {
+	var gotPath string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(marshalTEIEmbeddings(t, makeTestVector(testExpectedDim, 1)))
+	}))
+	defer server.Close()
+
+	client := NewTEIClient(server.URL+"///", testTEIModel, server.Client())
+	if _, err := client.Embed(context.Background(), []string{"hello"}); err != nil {
+		t.Fatalf("Embed with trailing slash URL failed: %v", err)
+	}
+	if gotPath != "/embeddings" {
+		t.Fatalf("request path = %q, want /embeddings", gotPath)
+	}
+}
+
 func TestTEIClientEmbedReturnsEmptyDataError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

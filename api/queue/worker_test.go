@@ -60,7 +60,6 @@ func makeItem(id string, texts []string) Item {
 		Texts:     texts,
 		Dims:      1024,
 		Response:  make(chan Result, 1),
-		SubmitCtx: context.Background(),
 		CreatedAt: time.Now().UnixNano(),
 	}
 }
