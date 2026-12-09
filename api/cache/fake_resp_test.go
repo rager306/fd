@@ -33,6 +33,7 @@ type fakeRESPServer struct {
 	mu                sync.Mutex
 	store             map[string][]byte
 	commands          [][]string
+	skipRecord        bool
 	handler           func(cmd []string) ([]byte, bool)
 	pipelineSetExpect int
 	conns             map[net.Conn]struct{}
@@ -286,10 +287,13 @@ func (s *fakeRESPServer) dispatchCommand(cmd []string) []byte {
 	}
 
 	s.mu.Lock()
-	recorded := make([]string, len(cmd))
-	copy(recorded, cmd)
-	recorded[0] = name
-	s.commands = append(s.commands, recorded)
+	recorded := cmd
+	if !s.skipRecord {
+		recorded = make([]string, len(cmd))
+		copy(recorded, cmd)
+		recorded[0] = name
+		s.commands = append(s.commands, recorded)
+	}
 	handler := s.handler
 	s.mu.Unlock()
 
