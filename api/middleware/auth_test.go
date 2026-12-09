@@ -49,7 +49,7 @@ func TestAPIKeyAuthSkipsPublicEndpoints(t *testing.T) {
 
 func TestAPIKeyAuthProtectsMetrics(t *testing.T) {
 	r := authTestRouter("test")
-	w := performAuthRequest(r, publicMetrics, "")
+	w := performAuthRequest(r, metricsPath, "")
 	assertAuthCode(t, w)
 }
 
@@ -65,7 +65,7 @@ func authTestRouter(apiKey string) *gin.Engine {
 func performAuthRequest(r http.Handler, path, authorization string) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, path, http.NoBody)
-	if path == publicLivePath || path == publicReadyPath || path == publicHealthPath || path == publicV1Healthcheck || path == publicMetrics || path == publicDocs || path == publicDocs+"/index.html" || path == publicOpenAPI {
+	if path == publicLivePath || path == publicReadyPath || path == publicHealthPath || path == publicV1Healthcheck || path == metricsPath || path == publicDocs || path == publicDocs+"/index.html" || path == publicOpenAPI {
 		req.Method = http.MethodGet
 	}
 	if authorization != "" {

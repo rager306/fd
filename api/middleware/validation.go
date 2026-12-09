@@ -1,16 +1,19 @@
-// Package middleware contains gin middleware for fd v2 request validation
-// and observability. Middleware run in this order (outermost first):
+// Package middleware contains gin middleware for fd v2 request validation,
+// auth, rate limiting, lifecycle gating, and observability.
 //
-//  1. headers (S03)        — X-Request-Id, Server, etc
-//  2. metrics (S03)         — request counters/histograms
-//  3. validation (T03 here) — body size, JSON shape, input/dimensions rules
-//  4. auth (S05)            — FD_API_KEY bearer (skips /live, /metrics, /docs)
-//  5. rate-limit (S05)      — per-IP/per-user
-//  6. lifecycle (S02)       — warmup/shutdown gates
-//  7. cache (S04)           — X-Cache HIT/MISS
+// Global middleware run outermost-first:
+//  1. recovery + CORS + headers — X-Request-Id, Server, etc.
+//  2. traces + metrics          — request tracing and counters/histograms
+//  3. auth                      — FD_API_KEY bearer (skips /live, /ready, /health, /v1/healthcheck, /openapi.json, /docs; protects /metrics)
+//  4. IP rate-limit + cache headers
 //
-// validation must run BEFORE model/cache lookups so 4xx/5xx are emitted
-// without burning inference capacity (root cause of B9: 100 inputs → 500).
+// Route-level middleware on inference/queue endpoints run next:
+//  5. validation                — body size, JSON shape, input/dimensions rules
+//  6. user rate-limit           — per-user token bucket (shared by /v1/embeddings and /v1/queue)
+//  7. lifecycle gate            — warmup/shutdown/capacity gates
+//
+// Validation runs BEFORE model/cache lookups so malformed requests fail fast
+// without burning inference capacity.
 package middleware
 
 import (
