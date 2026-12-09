@@ -615,9 +615,6 @@ func run() error {
 	// (500 internal_error) instead of gin.Recovery's default plain-text
 	// 500. Without this, T-E-15 fails — panic-induced 500s would leak
 	// server internals and lack the code/type envelope.
-	// M052-mmf99p Phase 0: per-stage TEI observability hooks. Observers are
-	// nil-tolerant inside TEIClient (nil fields = no-op), so we install
-	// unconditionally here.
 	teiClient.WithObservers(embed.Observers{
 		ObserveDuration:  metrics.ObserveTEIRequestDuration,
 		ObserveError:     metrics.IncTEIError,

@@ -148,8 +148,9 @@ func (c *CoalescingEmbedder) run() {
 	}()
 
 	timer := time.NewTimer(c.window)
-	stopTimer(timer)
+	timer.Stop()
 	seen := make(map[string]struct{}, coalesceBatchMaxTexts)
+	localSeen := make(map[string]struct{}, coalesceBatchMaxTexts)
 
 	for {
 		var first coalescedJob
@@ -162,7 +163,7 @@ func (c *CoalescingEmbedder) run() {
 		batch := []coalescedJob{first}
 		clear(seen)
 		addTexts(seen, first.texts)
-		if !c.collectAndDispatch(batch, seen, timer, &flushWg) {
+		if !c.collectAndDispatch(batch, seen, localSeen, timer, &flushWg) {
 			return
 		}
 	}
@@ -171,6 +172,7 @@ func (c *CoalescingEmbedder) run() {
 func (c *CoalescingEmbedder) collectAndDispatch(
 	batch []coalescedJob,
 	seen map[string]struct{},
+	localSeen map[string]struct{},
 	timer *time.Timer,
 	flushWg *sync.WaitGroup,
 ) bool {
@@ -178,7 +180,7 @@ func (c *CoalescingEmbedder) collectAndDispatch(
 		return c.dispatch(batch, flushWg)
 	}
 	timer.Reset(c.window)
-	defer stopTimer(timer)
+	defer timer.Stop()
 
 	for len(seen) < coalesceBatchMaxTexts {
 		select {
@@ -186,7 +188,7 @@ func (c *CoalescingEmbedder) collectAndDispatch(
 			failBatch(batch, context.Canceled)
 			return false
 		case next := <-c.jobs:
-			added := countNewTexts(seen, next.texts)
+			added := countNewTexts(seen, localSeen, next.texts)
 			if len(batch) > 0 && len(seen)+added > coalesceBatchMaxTexts {
 				if !c.dispatch(batch, flushWg) {
 					failBatch([]coalescedJob{next}, context.Canceled)
@@ -195,7 +197,7 @@ func (c *CoalescingEmbedder) collectAndDispatch(
 				batch = []coalescedJob{next}
 				clear(seen)
 				addTexts(seen, next.texts)
-				stopTimer(timer)
+				timer.Stop()
 				if len(seen) >= coalesceBatchMaxTexts {
 					return c.dispatch(batch, flushWg)
 				}
@@ -289,11 +291,17 @@ func failBatch(batch []coalescedJob, err error) {
 	}
 }
 
-func countNewTexts(seen map[string]struct{}, texts []string) int {
-	if len(texts) == 0 {
+func countNewTexts(seen, local map[string]struct{}, texts []string) int {
+	switch len(texts) {
+	case 0:
 		return 0
+	case 1:
+		if _, ok := seen[texts[0]]; ok {
+			return 0
+		}
+		return 1
 	}
-	local := make(map[string]struct{}, len(texts))
+	clear(local)
 	added := 0
 	for _, t := range texts {
 		if _, ok := seen[t]; ok {
@@ -311,14 +319,5 @@ func countNewTexts(seen map[string]struct{}, texts []string) int {
 func addTexts(seen map[string]struct{}, texts []string) {
 	for _, t := range texts {
 		seen[t] = struct{}{}
-	}
-}
-
-func stopTimer(t *time.Timer) {
-	if !t.Stop() {
-		select {
-		case <-t.C:
-		default:
-		}
 	}
 }

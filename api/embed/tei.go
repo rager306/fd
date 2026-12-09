@@ -266,9 +266,6 @@ func decodeTEIBase64Vector(idx int, trimmed []byte, scratch *[]byte) ([]float32,
 	if len(trimmed) < 2 || trimmed[len(trimmed)-1] != '"' {
 		return nil, fmt.Errorf("decode error: unterminated base64 string at index %d", idx)
 	}
-	// Fast path: standard base64 uses [A-Za-z0-9+/=] and contains no JSON
-	// escapes, so we can decode directly from the raw JSON token slice without
-	// allocating an intermediate string and byte copy.
 	src := trimmed[1 : len(trimmed)-1]
 	if bytes.IndexByte(src, '\\') >= 0 {
 		var unescaped string

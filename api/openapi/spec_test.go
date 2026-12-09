@@ -19,7 +19,6 @@ func TestSpecIsOpenAPI31JSONWithAllRoutesAndSchemas(t *testing.T) {
 		t.Fatalf("spec is not JSON-marshalable: %v", err)
 	}
 
-	// Mutating a returned Spec() map must not affect subsequent calls.
 	spec["openapi"] = "mutated"
 	fresh := Spec()
 	if got := fresh["openapi"]; got != "3.1.0" {

@@ -171,8 +171,6 @@ func TestCoalescingEmbedderConcurrentCloseNoPanic(t *testing.T) {
 			_, _ = co.Embed(ctx, []string{"close-race"})
 		}()
 	}
-	// Call Close concurrently from multiple goroutines to verify idempotency and
-	// absence of send-on-closed-channel panics.
 	for i := 0; i < 3; i++ {
 		wg.Add(1)
 		go func() {
@@ -239,7 +237,6 @@ func TestCoalescingEmbedderNoHeadOfLineBlocking(t *testing.T) {
 		t.Fatal("batch 1 did not reach inner embedder")
 	}
 
-	// While batch 1 is blocked inside TEI, batch 2 must still be collected and dispatched.
 	batch2Done := make(chan error, 1)
 	go func() {
 		_, err := co.Embed(context.Background(), []string{"fast-batch-2"})

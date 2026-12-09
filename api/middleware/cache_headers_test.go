@@ -181,7 +181,7 @@ func TestCacheHeadersBypassesBufferingWhenHandlerSetsETag(t *testing.T) {
 	r := gin.New()
 	r.Use(CacheHeaders())
 	const precomputed = `"precomputed-etag"`
-	payload := strings.Repeat("a", 128<<10) // 128 KiB > 64 KiB cap
+	payload := strings.Repeat("a", 128<<10)
 	r.POST("/v1/embeddings", func(c *gin.Context) {
 		c.Header(headerETag, precomputed)
 		c.Header(headerCacheControl, cacheControlValue)
@@ -266,7 +266,6 @@ func TestCacheHeadersStreamsFallbackResponsesAboveCap(t *testing.T) {
 
 func BenchmarkCacheHeadersEmbeddings128x1024(b *testing.B) {
 	gin.SetMode(gin.ReleaseMode)
-	// Approximate 128 x 1024-dim float JSON payload (~1.5 MiB).
 	payload := []byte(strings.Repeat("0.0123456789,", 128*1024))
 
 	b.Run("BufferedResponseSHA256", func(b *testing.B) {

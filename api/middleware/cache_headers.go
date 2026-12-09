@@ -3,7 +3,6 @@ package middleware
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/hex"
 	"net/http"
 
 	"fd-api/handlers"
@@ -21,9 +20,6 @@ const (
 	// The ETag still enables client-side revalidation.
 	cacheControlValue = handlers.CacheControlPrivate
 
-	// maxBufferedETagBytes bounds fallback response buffering (e.g. /info or
-	// handlers that did not set a deterministic ETag before writing). Responses
-	// exceeding this cap stream directly to the underlying ResponseWriter.
 	maxBufferedETagBytes = 64 << 10
 )
 
@@ -95,8 +91,7 @@ func (w *cacheHeaderWriter) WriteHeader(code int) {
 	}
 	w.status = code
 	if w.streaming {
-		w.wroteHeader = true
-		w.ResponseWriter.WriteHeader(code)
+		w.ensureHeaderWritten()
 	}
 }
 
@@ -105,39 +100,19 @@ func (w *cacheHeaderWriter) WriteHeaderNow() {
 		return
 	}
 	w.streaming = true
-	if !w.wroteHeader {
-		w.wroteHeader = true
-		w.ResponseWriter.WriteHeader(w.Status())
-	}
+	w.ensureHeaderWritten()
 	w.ResponseWriter.WriteHeaderNow()
 }
 
 func (w *cacheHeaderWriter) Write(data []byte) (int, error) {
-	if w.streaming {
-		return w.writeDirect(data)
-	}
-	if w.shouldBypass() {
-		w.startStreaming(false)
-		return w.writeDirect(data)
-	}
-	if w.body.Len()+len(data) > maxBufferedETagBytes {
-		w.startStreaming(true)
-		return w.writeDirect(data)
+	if w.prepareDirectWrite(len(data)) {
+		return w.ResponseWriter.Write(data)
 	}
 	return w.body.Write(data)
 }
 
 func (w *cacheHeaderWriter) WriteString(data string) (int, error) {
-	if w.streaming {
-		w.ensureHeaderWritten()
-		return w.ResponseWriter.WriteString(data)
-	}
-	if w.shouldBypass() {
-		w.startStreaming(false)
-		return w.ResponseWriter.WriteString(data)
-	}
-	if w.body.Len()+len(data) > maxBufferedETagBytes {
-		w.startStreaming(true)
+	if w.prepareDirectWrite(len(data)) {
 		return w.ResponseWriter.WriteString(data)
 	}
 	return w.body.WriteString(data)
@@ -147,6 +122,22 @@ func (w *cacheHeaderWriter) Flush() {
 	if w.streaming {
 		w.ResponseWriter.Flush()
 	}
+}
+
+func (w *cacheHeaderWriter) prepareDirectWrite(incoming int) bool {
+	if w.streaming {
+		w.ensureHeaderWritten()
+		return true
+	}
+	if w.shouldBypass() {
+		w.startStreaming(false)
+		return true
+	}
+	if w.body.Len()+incoming > maxBufferedETagBytes {
+		w.startStreaming(true)
+		return true
+	}
+	return false
 }
 
 func (w *cacheHeaderWriter) shouldBypass() bool {
@@ -172,22 +163,12 @@ func (w *cacheHeaderWriter) ensureHeaderWritten() {
 	}
 }
 
-func (w *cacheHeaderWriter) writeDirect(data []byte) (int, error) {
-	w.ensureHeaderWritten()
-	return w.ResponseWriter.Write(data)
-}
-
 func isCacheHeaderPath(path string) bool {
 	return path == "/v1/embeddings" || path == "/info"
 }
 
 func responseETag(body []byte) string {
-	sum := sha256.Sum256(body)
-	var dst [66]byte
-	dst[0] = '"'
-	hex.Encode(dst[1:], sum[:])
-	dst[65] = '"'
-	return string(dst[:])
+	return handlers.FormatStrongETag(sha256.Sum256(body))
 }
 
 func etagMatches(ifNoneMatch, etag string) bool {

@@ -59,7 +59,6 @@ func TestCreateEmbeddingDeterministicETagAnd304SkipsBackend(t *testing.T) {
 	assert.Equal(t, 1, embedder.calls)
 	assert.Equal(t, 1, mockCache.getManyCalls)
 
-	// Identical request with If-None-Match returns 304 without touching cache or embedder.
 	req := httptest.NewRequest(http.MethodPost, testEmbeddingsPath, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(HeaderIfNoneMatch, etag)
@@ -73,7 +72,6 @@ func TestCreateEmbeddingDeterministicETagAnd304SkipsBackend(t *testing.T) {
 	assert.Equal(t, 1, embedder.calls, "304 must skip embedder call")
 	assert.Equal(t, 1, mockCache.getManyCalls, "304 must skip cache lookup")
 
-	// Equivalent single-string vs single-element array request shares the same ETag.
 	singleStr := postJSON(router, testEmbeddingsPath, `{"model":"deepvk/USER-bge-m3","input":"same"}`)
 	singleArr := postJSON(router, testEmbeddingsPath, `{"model":"deepvk/USER-bge-m3","input":["same"]}`)
 	require.Equal(t, http.StatusOK, singleStr.Code)
