@@ -1,25 +1,26 @@
 # FD Embedding Service
 
 [![Go Quality](https://github.com/rager306/fd/actions/workflows/go-quality.yml/badge.svg?branch=master)](https://github.com/rager306/fd/actions/workflows/go-quality.yml)
-[![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.26.11-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 [![Version](https://img.shields.io/badge/version-1.0.3-blue)](./CHANGELOG.md)
 [![Contributor Covenant](https://img.shields.io/badge/Contributor%20Covenant-3.0-4baaaa.svg)](./CODE_OF_CONDUCT.md)
 
-FD is a same-host text embedding service for Russian and legal-domain workloads. It exposes an OpenAI-compatible `POST /v1/embeddings` API, calls Hugging Face Text Embeddings Inference (TEI) for inference, and caches results in two tiers: an in-process L1 and a Valkey L2.
+FD is a same-host text embedding service for Russian and legal-domain workloads. It exposes an OpenAI-compatible `POST /v1/embeddings` API, calls Hugging Face Text Embeddings Inference (TEI) for inference, and caches canonical 1024-dimensional vectors in two tiers: a 32-shard in-process L1 LRU and a Valkey L2 binary cache.
 
 The runtime is **TEI-only** with `deepvk/USER-bge-m3`. Vectors are 1024-dimensional; callers can request `dimensions: 512` to get the first 512 components. ONNX is not part of the current deployment path; the remaining ONNX files are historical research artifacts.
 
 | Area | Current value |
 |------|---------------|
-| Inference backend | TEI (`ghcr.io/huggingface/text-embeddings-inference:cpu-1.9.4`) |
+| Inference backend | TEI (`ghcr.io/huggingface/text-embeddings-inference:cpu-1.9.4`, base64 wire protocol) |
 | Model | `deepvk/USER-bge-m3` |
 | Dimensions | `1024` default, `512` on request |
-| Cache | L1 exact LRU in process + L2 Valkey binary cache (`valkey/valkey:8.1-alpine`) |
+| Cache | 32-shard in-process L1 LRU + Valkey L2 binary cache (`valkey/valkey:8.1-alpine`) |
+| Runtime image | Non-root shell-less `scratch` container (`USER 65532:65532`), loopback-only Compose ports (`127.0.0.1`) |
 | Cross-request coalescing | Opt-in, `FD_COALESCE_ENABLED` (default `false`) |
 | Async bulk queue | Opt-in, `FD_QUEUE_ENABLED` (default `false`) |
 | Auth | Bearer `FD_API_KEY`, fail-closed |
-| Observability | Prometheus at `/metrics`, trace ring at `/v1/traces` |
+| Observability & docs | Prometheus at `/metrics`, trace ring at `/v1/traces`, public `/help`, `/docs`, `/openapi.json` |
 
 [CONTRIBUTING.md](./CONTRIBUTING.md) covers setup and the gates a change must pass; [SECURITY.md](./SECURITY.md) explains private vulnerability reporting.
 
@@ -64,10 +65,13 @@ docker compose up -d
 
 `docker-compose.override.yaml` loads `.env` when it exists, and `FD_API_KEY` fails closed: with an empty or missing key, every protected endpoint returns `401`. Compose pins `GIN_MODE=release`.
 
-Wait until the API is healthy. TEI loads the BERT model on CPU at first start and can take several minutes; fd retries warmup in the background and reports `503 degraded` until TEI answers.
+Wait until the API is ready. TEI loads the BERT model on CPU at first start and can take several minutes; fd retries warmup in the background, reporting `503` on `/ready` and `503` (`status: degraded`) on `/health` until TEI answers.
 
 ```bash
-until curl -fsS http://localhost:8000/ready >/dev/null; do sleep 5; done
+until curl -fsS http://127.0.0.1:8000/ready >/dev/null; do sleep 5; done
+
+# Inspect live capabilities, limits, endpoints, and copy-paste examples (public):
+curl -s http://127.0.0.1:8000/help?format=text
 ```
 
 Export the same key and run a smoke request:
@@ -75,7 +79,7 @@ Export the same key and run a smoke request:
 ```bash
 export FD_API_KEY="$(grep -E '^FD_API_KEY=' .env | cut -d= -f2-)"
 
-curl -s http://localhost:8000/v1/embeddings \
+curl -s http://127.0.0.1:8000/v1/embeddings \
   -H "Authorization: Bearer $FD_API_KEY" \
   -H 'Content-Type: application/json' \
   -d '{"model":"deepvk/USER-bge-m3","input":"short non-sensitive smoke text"}'
@@ -106,9 +110,9 @@ client
   |
   v
 fd API (Go, Gin)
-  |-- headers, CORS, API-key auth, per-IP rate limit
-  |-- route validation and lifecycle gate
-  |-- L1 cache (exact LRU: entry and byte budgets, TTL with jitter)
+  |-- recovery, security headers, CORS, traces, metrics, API-key auth, per-IP rate limit, cache headers
+  |-- route validation, per-user rate limit, and lifecycle gate
+  |-- L1 cache (32-shard LRU: entry and byte budgets, TTL with jitter)
   |-- L2 cache (Valkey, binary blobs, namespace + TTL)
   |-- optional coalescer (FD_COALESCE_ENABLED)
   |-- optional queue worker (FD_QUEUE_ENABLED)
@@ -118,12 +122,12 @@ TEI (CPU) -- deepvk/USER-bge-m3, local snapshot under /data
 
 Request flow for `POST /v1/embeddings`:
 
-1. Middleware sets `Server` and `X-Request-Id`, applies CORS, authentication, and the per-IP limit; the route then validates shape and limits.
-2. The lifecycle gate rejects warming-up or shutting-down requests and enforces `FD_MAX_IN_FLIGHT` when set.
-3. Inputs are looked up in L1 by `[32]byte` SHA-256 digest of the text, then remaining unique misses are fetched from L2 in bounded Valkey `MGET` chunks (at most 128 keys per call) against canonical `:d1024` entries shared by both 512- and 1024-dimensional requests.
-4. Remaining unique misses are stably sorted by byte length and sent to TEI in chunks of at most 32 texts with strict vector-count and 1024-dimension validation; the optional coalescer can merge concurrent calls. Each completed chunk backfills immutable 1024-d entries into L1 and flushes one pipelined L2 `SET` batch. The response is shaped in original caller order (slicing to 512 when requested), and `X-Cache` is `HIT` only when every input came from cache.
+1. Middleware recovers panics into JSON envelopes, sets `Server`, `X-Content-Type-Options`, and `X-Request-Id` (including on `OPTIONS` preflight), applies CORS, records traces and metrics, authenticates the bearer token, and enforces the per-IP limit using the direct peer IP (trusted proxies are disabled). The route then validates shape and limits, applies the shared per-user rate limit, and checks the lifecycle gate (`FD_MAX_IN_FLIGHT` when set).
+2. The handler computes a deterministic request-derived SHA-256 `ETag` from the inputs, `dimensions`, `encoding_format`, `model`, and active cache namespace. If `If-None-Match` matches, it returns `304 Not Modified` immediately before any cache or TEI work.
+3. Inputs are looked up in L1 by `[32]byte` SHA-256 digest of the text; remaining unique misses are fetched from L2 (single-key `GET` or chunked Valkey `MGET` of at most 128 keys) against canonical `:d1024` entries shared by both 512- and 1024-dimensional requests, with batched L1 backfill.
+4. Remaining unique misses are stably sorted by byte length and sent to TEI in chunks of at most 32 texts using TEI's `encoding_format: "base64"` wire protocol (with JSON float-array fallback) and strict vector-count, 1024-dimension, and finite-value (`NaN`/`±Inf`) validation; the optional coalescer can merge concurrent calls. Each completed chunk backfills immutable 1024-d entries into L1 and flushes one pipelined L2 `SET` batch. The `200 OK` response streams in original caller order (slicing to 512 when requested) without full-body buffering, and `X-Cache` is `HIT` only when every input came from cache.
 
-L1 is an exact LRU with independent entry-count and payload-byte budgets. Each entry maps a 32-byte SHA-256 text digest to an immutable 1024-dimensional `[]float32` slice (`32 + 4 * 1024 = 4128` payload bytes per entry, not Go heap), so raw input text is never held in L1 keys and L1 hits perform zero binary decoding. Each entry lives for `FD_CACHE_LOCAL_TTL` with ±10% jitter. L2 stores canonical 1024-dimensional entries (`:d1024`) with a 2-byte dimension prefix plus `4 * 1024` bytes of little-endian float32; both 512- and 1024-dimensional reads share the same canonical entry. The cache namespace is part of every L2 key. Changing the model, tokenizer, or chunking behavior without changing the namespace can serve incompatible vectors from the old population.
+L1 uses 32 cache-line-padded LRU shards keyed by digest byte 0 to keep lock contention low and avoid stop-the-world TTL sweeps; budgets below 1024 entries or 1 MiB collapse to a single shard to preserve exact global LRU semantics. Independent entry-count and payload-byte budgets bound memory. Each entry maps a 32-byte SHA-256 text digest to an immutable 1024-dimensional `[]float32` slice (`32 + 4 * 1024 = 4128` payload bytes per entry, not Go heap), so raw input text is never held in L1 keys and L1 hits perform zero binary decoding. Each entry lives for `FD_CACHE_LOCAL_TTL` with ±10% jitter. L2 stores canonical 1024-dimensional entries (`:d1024`) with a 2-byte dimension prefix plus `4 * 1024` bytes of little-endian float32; both 512- and 1024-dimensional reads share the same canonical entry. The cache namespace is part of every L2 key. Changing the model, tokenizer, or chunking behavior without changing the namespace can serve incompatible vectors from the old population.
 
 ## API
 
@@ -140,7 +144,7 @@ Public routes: `GET /live`, `/ready`, `/health`, `/v1/healthcheck`, `/help`, `/d
 | `GET` | `/live`, `/ready`, `/health`, `/v1/healthcheck` | Liveness, readiness, deep health, and its alias. |
 | `GET` | `/info`, `/version` | Model metadata; build hash, date, and uptime. |
 | `GET` | `/metrics` | Prometheus text. Protected. |
-| `GET` | `/v1/traces` | Ring buffer of the last 100 requests. |
+| `GET` | `/v1/traces` | Ring buffer of the last 100 non-probe requests (excludes `/live`, `/ready`, `/health`, `/v1/healthcheck`, `/metrics`, `/v1/traces`). |
 | `GET` / `POST` | `/warmup` | Warmup status, or start warmup in the background. |
 | `POST` | `/v1/embeddings` | OpenAI-compatible embeddings. |
 | `POST` | `/v1/batch` | Up to 100 groups of up to 32 inputs each. |
@@ -200,10 +204,11 @@ Only `input` is required. It may be a string or an array of up to 128 strings. `
 
 | Header | When | Value |
 |--------|------|-------|
-| `Server`, `X-Content-Type-Options` | All responses | `fd/<version>` (`fd/dev` locally); `nosniff`. |
+| `Server`, `X-Content-Type-Options` | All responses (incl. `OPTIONS`) | `fd/<version>` (`fd/dev` locally); `nosniff`. |
 | `X-Request-Id` | All responses | Echoed request value, or a generated UUID. |
+| `Vary` | All responses | `Origin` everywhere; `GET /help` also adds `Accept`. |
 | `X-Model-Id`, `X-Dimensions`, `X-Cache` | `/v1/embeddings` | Model ID, `1024`/`512`, `HIT`/`MISS`. |
-| `ETag`, `Cache-Control` | `/v1/embeddings`, `/info` | `private, max-age=86400`; `If-None-Match` returns `304`. |
+| `ETag`, `Cache-Control` | `/v1/embeddings`, `/info` | `private, max-age=86400`; `If-None-Match` returns `304` (pre-cache/TEI on `/v1/embeddings`, response-body on `/info`). |
 | `X-RateLimit-Limit/Remaining/Reset` | Rate-limited routes | `Reset` is seconds until the bucket is full. |
 | `Retry-After` | `429`, warmup/overload `503`, queue full, shutdown | Seconds to wait. |
 | `Allow` | `405` | Methods registered for the path. |
@@ -235,13 +240,13 @@ Rate-limited responses carry `Retry-After` with the seconds until the next token
 
 `POST /v1/batch` takes `{"batches":[["a","b"],["c"]]}` and returns `{"batches":[[[...]],[[...]]]}` in group order. `POST /embeddings/batch` takes `{"inputs":["a"],"dimensions":1024,"encoding_format":"base64"}` and returns `{"embeddings":["..."],"count":1,"dimensions":1024}`; `encoding_format: "float"` returns arrays instead.
 
-`POST /v1/cache/flush` ignores its body and returns the number of L2 keys removed. `POST /v1/cache/delete` accepts `{"input":"text"}` or `{"input":["a","b"]}` (optional `dimensions` 512 or 1024) and evicts the canonical L1 entry plus both `:d1024` and legacy `:d512` L2 keys for each text regardless of the requested dimension; it reports how many inputs it processed, not how many keys existed. Existing `VALKEY_CACHE_NO_EXPIRE=true` (or legacy `REDIS_CACHE_NO_EXPIRE=true`) deployments upgrading from pre-canonical caches should run `/v1/cache/flush` once to reclaim unreferenced legacy `:d512` keys.
+`POST /v1/cache/flush` ignores its body and returns the number of L2 keys removed. `POST /v1/cache/delete` accepts `{"input":"text"}` or `{"input":["a","b"]}` (up to 128 inputs, exact whitespace preserved to match `/v1/embeddings` keys, optional `dimensions` 512 or 1024) and evicts the canonical L1 entry plus both `:d1024` and legacy `:d512` L2 keys for each text regardless of the requested dimension; it reports how many inputs it processed, not how many keys existed. Existing `VALKEY_CACHE_NO_EXPIRE=true` (or legacy `REDIS_CACHE_NO_EXPIRE=true`) deployments upgrading from pre-canonical caches should run `/v1/cache/flush` once to reclaim unreferenced legacy `:d512` keys.
 
 The queue is enabled only with `FD_QUEUE_ENABLED=true`. `POST /v1/queue` accepts the same body as `/v1/embeddings`, enforces readiness/shutdown gating (`503 model_not_loaded` during warmup, `503 shutting_down` during shutdown, independent of `FD_MAX_IN_FLIGHT`) and shares the per-user rate limiter with `/v1/embeddings`, and returns `202` with `X-Request-Id`. `GET /v1/queue/:id` stays ungated so callers can poll existing jobs during shutdown. The queue worker integrates with the shared canonical 1024-d L1/L2 cache: each drain cycle collects up to `FD_QUEUE_BATCH_MAX_SIZE` items and 128 texts (still admitting an oversized single item), completes 100%-cache-hit items immediately without waiting on TEI, sends remaining unique misses in `<=32`-text length-sorted TEI chunks with per-chunk cache backfill, and isolates non-context TEI errors to only the items referencing the failed chunk. Terminal results are retained for five minutes after completion; pending requests reserve capacity until they finish. Results are lost on restart; items still queued at shutdown are marked failed when the worker drains them.
 
 Both queue result limits must be positive integers when configured; invalid values prevent startup when the queue is enabled.
 
-Each accepted request reserves space for its maximum vector payload and one result entry before enqueueing. When either result limit or the submission channel is full, new requests return `503 model_overloaded` with `Retry-After: 5`. Already accepted results are not evicted early to admit new requests. Failed results retain their reservation for the same five-minute period; their error text is limited to 1024 bytes. For 512 dimensions, backend vectors must contain at least 512 elements; for 1024 dimensions they must contain exactly 1024. Other lengths fail the queued request. These budgets do not limit process RSS: map and allocation overhead, in-flight requests, backend responses, HTTP responses, and caches consume additional memory. With the defaults, 4096 single-input 1024-dimensional results reserve 16 MiB, while 256 maximum-size requests reserve 128 MiB.
+Each accepted request reserves space for its maximum vector payload and one result entry before enqueueing. When either result limit or the submission channel is full, new requests return `503 model_overloaded` with `Retry-After: 5`. Already accepted results are not evicted early to admit new requests. Failed results keep their one-entry slot for five minutes with error text capped at 1024 bytes, and immediately release their reserved vector payload bytes down to the stored error string length. For 512 dimensions, backend vectors must contain at least 512 elements; for 1024 dimensions they must contain exactly 1024. Other lengths fail the queued request. These budgets do not limit process RSS: map and allocation overhead, in-flight requests, backend responses, HTTP responses, and caches consume additional memory. With the defaults, 4096 single-input 1024-dimensional results reserve 16 MiB, while 256 maximum-size requests reserve 128 MiB.
 
 ## Configuration
 
@@ -291,20 +296,20 @@ Zero, negative, or unparseable values for any of the three deadlines fall back t
 | `FD_RATE_LIMIT_IP_RPM` | `100` | Per-IP requests per minute. |
 | `FD_RATE_LIMIT_USER_RPM` | `1000` | Per-`user` requests per minute. |
 
-CORS allows `GET, POST, OPTIONS` and the `Content-Type`, `Authorization`, and `X-Request-Id` request headers; preflight returns `204`. The per-IP limiter applies to every route when enabled. The per-user limiter uses a single shared token bucket across `POST /v1/embeddings` and `POST /v1/queue` when the request carries `user`; `/v1/batch` and `/embeddings/batch` carry no `user` field and remain governed by per-IP rate limiting.
+CORS allows `GET,POST,OPTIONS` and the `Content-Type,Authorization,X-Request-Id` request headers; preflight returns `204`. Trusted proxies are disabled (`SetTrustedProxies(nil)`), so the per-IP limiter keys on the direct peer IP rather than `X-Forwarded-For` and applies to every route when enabled. The per-user limiter uses a single shared token bucket across `POST /v1/embeddings` and `POST /v1/queue` when the request carries `user`; `/v1/batch` and `/embeddings/batch` carry no `user` field and remain governed by per-IP rate limiting.
 
 ### Coalescing, queue, warmup, observability
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `FD_COALESCE_ENABLED` | `false` | Merge concurrent calls into fewer TEI requests. |
-| `FD_COALESCE_WINDOW_MS` | `5ms` | Collection window before a batch is flushed. |
+| `FD_COALESCE_WINDOW_MS` | `5ms` | Collection window before a batch is flushed (Go duration like `5ms` or bare integer milliseconds like `5`). |
 | `FD_QUEUE_ENABLED` | `false` | Registers `/v1/queue` and starts the worker. |
 | `FD_QUEUE_MAX_SIZE` | `1024` | Bounded in-memory channel capacity. |
 | `FD_QUEUE_RESULT_MAX_BYTES` | `134217728` (128 MiB) | Maximum reserved float32 vector payload across pending and retained results; not an RSS limit. |
 | `FD_QUEUE_RESULT_MAX_ENTRIES` | `4096` | Maximum pending and retained results. |
 | `FD_QUEUE_BATCH_MAX_SIZE` | `32` | Maximum items per worker batch. |
-| `FD_QUEUE_BATCH_WINDOW_MS` | `10ms` | Time the worker waits to fill a batch. |
+| `FD_QUEUE_BATCH_WINDOW_MS` | `10ms` | Time the worker waits to fill a batch (Go duration like `10ms` or bare integer milliseconds like `10`). |
 | `FD_WARMUP_START_MAX_ATTEMPTS` | `5` | Startup attempts before the recovery loop takes over. |
 | `FD_WARMUP_START_BACKOFF_SEC` | `5` | Fixed wait between startup attempts. |
 | `FD_WARMUP_RECOVERY_INTERVAL_SEC` | `30` | Background retry interval. |
@@ -321,18 +326,18 @@ TEI starts from the local snapshot path shown in [Quick Start](#quick-start), no
 
 ### Health, readiness, and warmup recovery
 
-`/health` returns lifecycle state, the runtime block, in-flight counts, and concurrent lightweight TEI and Valkey reachability probes with a shared 750ms budget. It does not run inference. `/health` is `503` with `status: degraded` while warming up and `status: down` during shutdown; `last_error` keeps the latest failure visible. `/ready` is `200` only after warmup.
+`/health` returns lifecycle state, the `runtime` block, in-flight counts, and concurrent lightweight reachability probes under `dependencies.tei` and `dependencies.valkey` (renamed from `dependencies.redis` during the Valkey migration) with a shared 750ms budget. It does not run inference. `/health` is `503` with `status: degraded` while warming up and `status: down` during shutdown; `last_error` keeps the latest failure visible. `/ready` is `200` only after warmup.
 
 The `runtime` block reports `backend`, `model`, `dimensions`, `production_default`, and `cache_namespace`:
 
 ```bash
-curl -s http://localhost:8000/health
+curl -s http://127.0.0.1:8000/health
 ```
 
 Startup warmup makes up to `FD_WARMUP_START_MAX_ATTEMPTS` attempts with `FD_WARMUP_START_BACKOFF_SEC` between them. A background loop also retries every `FD_WARMUP_RECOVERY_INTERVAL_SEC` until TEI answers, the process shuts down, or the loop is disabled. No operator action is needed.
 
 ```bash
-curl -s http://localhost:8000/ready
+curl -s http://127.0.0.1:8000/ready
 docker compose logs --follow api | grep -E 'warmup recovery|model warmup'
 ```
 
@@ -346,7 +351,7 @@ docker compose build --no-cache api
 docker compose up -d api
 ```
 
-Logs are structured JSON on stdout; request bodies and secrets are never logged. `docker compose up -d --force-recreate api` re-reads `.env`: if the file is missing or `FD_API_KEY` is empty, protected routes start returning `401`, so verify the key after a recreate. Never commit the key. Compose publishes the API only on `127.0.0.1:8000`, TEI only on `127.0.0.1:30080`, and the override publishes Valkey only on `127.0.0.1:6379`; L2 survives API restarts in the `valkey_data` volume.
+The `api` container is a minimal shell-less non-root `FROM scratch` image (`USER 65532:65532`) with CA certificates and a built-in `/api -healthcheck` probe (which reads `PORT`/`BIND_HOST`, or accepts `-healthcheck-url`, and exits `0` on HTTP 200). Logs are structured JSON on stdout; request bodies and secrets are never logged. `docker compose up -d --force-recreate api` re-reads `.env`: if the file is missing or `FD_API_KEY` is empty, protected routes start returning `401`, so verify the key after a recreate. Never commit the key. Compose publishes the API only on `127.0.0.1:8000`, TEI only on `127.0.0.1:30080`, and the override publishes Valkey only on `127.0.0.1:6379`; L2 survives API restarts in the `valkey_data` volume.
 
 ### Metrics
 
@@ -356,6 +361,7 @@ Logs are structured JSON on stdout; request bodies and secrets are never logged.
 - Lifecycle: `fd_model_loaded` (derived from lifecycle readiness at scrape time), `fd_in_flight_requests`, `fd_in_flight_capacity`.
 - Cache: `fd_cache_hits_total{result="hit|miss",tier="l1|l2|miss|all"}`, `fd_cache_entries{tier}`, `fd_cache_memory_bytes{tier}`, `fd_cache_lookup_duration_seconds`, `fd_cache_evictions_total` (capacity evictions only, not TTL expiry).
 - TEI: `fd_tei_request_duration_seconds`, `fd_tei_requests_in_flight`, `fd_tei_errors_total{reason="timeout|http_error|circuit_open|model_mismatch|transport"}`, `fd_tei_batch_fill_ratio`.
+- Coalescer: `fd_coalesce_batches_total`, `fd_coalesce_batch_size`, `fd_coalesce_dedup_saved_total`. Active when `FD_COALESCE_ENABLED=true`.
 - Queue: `fd_queue_depth` (sampled at scrape time from the channel buffer), `fd_queue_drain_total`, `fd_queue_submit_total{result="accepted|rejected"}`, `fd_queue_batch_size` (items per worker batch cycle), `fd_queue_process_duration_seconds`. Active when `FD_QUEUE_ENABLED=true`.
 
 `fd_cache_entries` and `fd_cache_memory_bytes` are cheap O(1) reads at scrape time: L1 reads the in-process count directly, and L2 reads a cached count refreshed asynchronously in a background goroutine (immediate startup scan, 30s interval, 5s per-scan timeout, flush-epoch guarded on `/v1/cache/flush`) so `/metrics` scrapes never execute synchronous Valkey `SCAN`. Namespace flushes use non-blocking Valkey `UNLINK`.
@@ -377,34 +383,32 @@ Logs are structured JSON on stdout; request bodies and secrets are never logged.
 
 ## Development
 
-The module lives in `api/` and declares `go 1.26.11`; CI reads the toolchain from `api/go.mod`.
+The module lives in `api/` and declares `go 1.26.11`; CI reads the toolchain from `api/go.mod`. Run the full local CI gate from the repository root with `make check`:
 
 ```bash
-cd api
-go test -tags=go_json ./... -short -race -count=1     # the CI suite
-go test -tags=go_json ./... -race -count=1            # full suite
-go vet -tags=go_json ./...
-go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2 \
-  run --build-tags=go_json --config ../.golangci.yml ./...
-go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -tags=go_json ./...
+make check          # fmt, vet, vet-integration, lint (18 linters), test (-short -race), vuln
+make test-full      # full Go test suite (-race -count=1 -tags=go_json)
+make bench          # Go benchmarks under api/ (-benchmem -count=3)
+make docker-build   # build the production scratch fd-api image
 ```
 
-Use `-race` for changes that touch `cache`, `embed` (the coalescer), or `queue`. All packages pass with these commands on the pinned toolchain; the lint configuration enables 18 linters in fail mode. TEI on CPU can take minutes for the first load, so do not restart the API repeatedly during that window.
+Individual targets (`make fmt`, `make fmt-fix`, `make vet`, `make vet-integration`, `make lint`, `make test`, `make vuln`) mirror `.github/workflows/go-quality.yml` using `-tags=go_json`, `golangci-lint@v2.12.2` with `.golangci.yml`, and `govulncheck@v1.10.0`. Use `-race` for changes that touch `cache`, `embed` (the coalescer), `lifecycle`, or `queue`. TEI on CPU can take minutes for the first load, so do not restart the API repeatedly during that window.
+
+Run black-box integration and contract checks against a running local stack:
 
 ```bash
-cd tests/integration
-FD_BASE_URL=http://localhost:8000 \
-FD_INTEGRATION_API_KEY="<same key as FD_API_KEY>" \
-go test -v .
+set -a && source .env && set +a
+python3 tools/verify_fd_v2_contract.py
+(cd tests/integration && FD_BASE_URL=http://127.0.0.1:8000 FD_INTEGRATION_API_KEY="$FD_API_KEY" go test -v .)
 ```
 
-Without `FD_INTEGRATION_API_KEY`, the suite checks public diagnostics and auth fail-closed behavior and skips protected happy paths. `docker compose config` validates both compose files after an edit. Host-side checks live in `tools/`: `verify_fd_v2_contract.py`, `verify_fd_v2_perf.sh`, and `verify_warmup_recovery.sh`; `benchmark.py` reproduces the latency/cache snapshot.
+Without `FD_INTEGRATION_API_KEY`, the Go integration suite checks public diagnostics and auth fail-closed behavior and skips protected happy paths. `verify_fd_v2_contract.py` prints its report to stdout by default (pass `--out <path>` to write a Markdown file). `docker compose config` validates both compose files after an edit. Additional host-side checks live in `tools/` (`verify_fd_v2_perf.sh`, `verify_warmup_recovery.sh`); `benchmark.py` reproduces the latency/cache snapshot.
 
 ### CI and review
 
-- `Go Quality` runs on every pull request to `master` and on pushes to `master`. Its job `Go tests and lint` is a required check: `go test -tags=go_json ./... -short -race -count=1`, `go vet -tags=go_json`, golangci-lint v2.12.2 (`--build-tags=go_json`), and `govulncheck -tags=go_json`. There are no path filters, so a documentation-only PR still reports the check.
+- `Go Quality` runs on every pull request to `master` and on pushes to `master`. Its job `Go tests and lint` is a required check: `gofmt` on `api` and `tests/integration`, `go test -tags=go_json ./... -short -race -count=1`, `go vet -tags=go_json`, `tests/integration` vet and compile check, `golangci-lint@v2.12.2` (`--build-tags=go_json`), and `govulncheck@v1.10.0 -tags=go_json`. There are no path filters, so a documentation-only PR still reports the check.
 - `Release notes` runs on a `v*` tag and generates the GitHub release notes with `cliff.toml`; `CHANGELOG.md` stays authoritative.
-- CodeRabbit is configured in `.coderabbit.yaml`. The repository is public with fewer than 10 stars, so automatic review is not triggered; comment `@coderabbitai review` on a pull request to request one.
+- CodeRabbit is configured in `.coderabbit.yaml` and checks diffs against `CODING_STANDARDS.md`, `REVIEW.md`, and `AGENTS.md`. Comment `@coderabbitai review` on a pull request to request a review if automatic review is skipped.
 
 ## Performance
 
@@ -425,21 +429,25 @@ Cold latency grows steeply with batch size and concurrent load because TEI sched
 ## Repository Layout
 
 ```text
-api/                     Go service: cache/, embed/, handlers/, lifecycle/,
-                         middleware/, observability/, openapi/, queue/
+api/                     Go service: buildinfo/, cache/, embed/, handlers/,
+                         internal/, lifecycle/, middleware/, observability/,
+                         openapi/, queue/
 tests/integration/       black-box Go module for a running stack
 tools/                   contract, perf, and model verification scripts
 docs/                    consumer contract and design notes
 documents/               investigation and closeout reports
 benchmark-results/       committed local benchmark snapshots
 .github/                 workflows, issue forms, PR template, CODEOWNERS, dependabot
+Makefile                 single-command local CI gates (make check, bench, docker-build)
 benchmark.py             host-side latency and cache benchmark
-docker-compose.yaml      tei + api + valkey
+docker-compose.yaml      tei + api + valkey (loopback-only ports)
 docker-compose.override.yaml  local env, Valkey port binding, TEI health grace
 .env.example             local environment template
 .golangci.yml            lint configuration
 .coderabbit.yaml         CodeRabbit review configuration
 AGENTS.md                rules for AI coding agents
+CODING_STANDARDS.md      repository defect-class rules
+REVIEW.md                code review policy and required evidence
 CITATION.cff             citation metadata
 cliff.toml               release-note configuration
 CONTRIBUTING.md          setup, gates, PR expectations
@@ -460,7 +468,8 @@ Only `api/` is compiled into the service. Everything else is tooling, documentat
 | [`documents/tei-startup-mitigation-m045.md`](documents/tei-startup-mitigation-m045.md) | Local snapshot startup mode, inventory, and rollback. |
 | [`benchmark-results/fd-v2-validation-m041.md`](benchmark-results/fd-v2-validation-m041.md) | Contract validation run and cache-hot latency. |
 | [`benchmark-results/m045-tei-local-path-startup-proof.md`](benchmark-results/m045-tei-local-path-startup-proof.md) | Controlled proof of the local snapshot startup. |
-| [`api/openapi/spec.go`](api/openapi/spec.go) | Source of the served OpenAPI document. |
+| [`api/openapi/openapi.json`](api/openapi/openapi.json) | Embedded OpenAPI 3.1.0 specification (served via [`api/openapi/spec.go`](api/openapi/spec.go)). |
+| [`CODING_STANDARDS.md`](CODING_STANDARDS.md), [`REVIEW.md`](REVIEW.md) | Defect-class standards and code review evidence policy. |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Setup, required gates, PR expectations. |
 | [`SECURITY.md`](SECURITY.md), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) | Private vulnerability reporting; Contributor Covenant 3.0. |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release history and the `[Unreleased]` section. |
@@ -478,7 +487,7 @@ Only `api/` is compiled into the service. Everything else is tooling, documentat
 
 ## Contributing
 
-Read [CONTRIBUTING.md](./CONTRIBUTING.md) before opening a pull request. One logical change per PR; `go test ./... -short`, `go vet`, golangci-lint v2.12.2, and `govulncheck` must be clean; user-visible changes need a `CHANGELOG.md` entry under `[Unreleased]`; new configuration must be documented here and in `.env.example`. The [issue chooser](https://github.com/rager306/fd/issues/new/choose) has forms for bugs and feature requests.
+Read [CONTRIBUTING.md](./CONTRIBUTING.md) before opening a pull request. One logical change per PR; `make check` (`gofmt`, `go vet -tags=go_json`, `tests/integration` vet/compile, `golangci-lint@v2.12.2`, `go test -tags=go_json ./... -short -race -count=1`, and `govulncheck@v1.10.0`) must be clean; user-visible changes need a `CHANGELOG.md` entry under `[Unreleased]`; new configuration must be documented here and in `.env.example`. The [issue chooser](https://github.com/rager306/fd/issues/new/choose) has forms for bugs and feature requests.
 
 ## Security
 
