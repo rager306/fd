@@ -254,4 +254,34 @@ func TestWarmupControllerStartStartupRetriesAndRecordsTerminalError(t *testing.T
 			t.Fatalf("LastError = %v, want preserved %v", state.LastError(), priorErr)
 		}
 	})
+
+	t.Run("wait_joins_active_goroutines_and_blocks_new_triggers", func(t *testing.T) {
+		state := NewState()
+		started := make(chan struct{})
+		model := warmupModelFunc(func(ctx context.Context, _ []string) ([][]float32, error) {
+			close(started)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		ctrl := NewWarmupController(ctx, state, model, 5*time.Second, discardLogger())
+		if !ctrl.TriggerAsync() {
+			t.Fatal("TriggerAsync() = false, want true")
+		}
+		<-started
+
+		cancel()
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), time.Second)
+		defer waitCancel()
+		if err := ctrl.Wait(waitCtx); err != nil {
+			t.Fatalf("Wait() = %v, want nil", err)
+		}
+		if ctrl.InProgress() {
+			t.Fatal("InProgress() should be false after Wait()")
+		}
+		if ctrl.TriggerAsync() {
+			t.Fatal("TriggerAsync() after Wait() should return false")
+		}
+	})
 }

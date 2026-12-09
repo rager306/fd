@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"context"
 	"errors"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -243,5 +244,25 @@ func TestStateContextHelpers(t *testing.T) {
 	plain := context.Background()
 	if WithState(plain, nil) != plain {
 		t.Fatal("WithState(nil) should leave context unchanged")
+	}
+}
+
+func TestWaitDrainDoesNotLeakGoroutinesOnTimeoutOrZeroTimeout(t *testing.T) {
+	state := NewState()
+	doneRequest := state.TrackRequest()
+	defer doneRequest()
+
+	before := runtime.NumGoroutine()
+	for range 10 {
+		if err := state.WaitDrain(0); !errors.Is(err, ErrDrainTimeout) {
+			t.Fatalf("WaitDrain(0) = %v, want ErrDrainTimeout", err)
+		}
+		if err := state.WaitDrain(time.Millisecond); !errors.Is(err, ErrDrainTimeout) {
+			t.Fatalf("WaitDrain(1ms) = %v, want ErrDrainTimeout", err)
+		}
+	}
+	after := runtime.NumGoroutine()
+	if after > before+2 {
+		t.Fatalf("goroutines grew from %d to %d after WaitDrain timeouts (leaked waiter goroutines)", before, after)
 	}
 }

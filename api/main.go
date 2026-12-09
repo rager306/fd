@@ -138,15 +138,7 @@ func closeResource(name string, resource interface{ Close() error }, logger *slo
 	}
 }
 
-type serverErrorSignal struct {
-	err error
-}
-
-func (serverErrorSignal) Signal() {}
-
-func (serverErrorSignal) String() string { return "server_error" }
-
-func reportHTTPServerError(logger *slog.Logger, addr string, listen func() error, shutdownCh chan<- os.Signal) {
+func reportHTTPServerError(logger *slog.Logger, addr string, listen func() error, errCh chan<- error) {
 	logger.Info("listening", "addr", addr)
 	if err := listen(); err != nil {
 		if errors.Is(err, http.ErrServerClosed) {
@@ -154,10 +146,19 @@ func reportHTTPServerError(logger *slog.Logger, addr string, listen func() error
 		}
 		logger.Error("server error", "error", err)
 		select {
-		case shutdownCh <- serverErrorSignal{err: err}:
+		case errCh <- err:
 		default:
 			logger.Error("server error shutdown signal dropped", "error", err)
 		}
+	}
+}
+
+func awaitShutdownTrigger(sigCh <-chan os.Signal, serverErrCh <-chan error) (signalName string, listenErr error) {
+	select {
+	case sig := <-sigCh:
+		return sig.String(), nil
+	case err := <-serverErrCh:
+		return "server_error", fmt.Errorf("http server listen failed: %w", err)
 	}
 }
 
@@ -652,8 +653,10 @@ func run() error {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(sigCh)
 
-	go reportHTTPServerError(logger, addr, srv.ListenAndServe, sigCh)
+	serverErrCh := make(chan error, 1)
+	go reportHTTPServerError(logger, addr, srv.ListenAndServe, serverErrCh)
 
 	warmupPolicy := warmupRetryPolicyFromEnv()
 	logger.Info("model warmup policy",
@@ -672,21 +675,26 @@ func run() error {
 	)
 	warmupCtrl.StartRecovery(warmupCtx, recoveryInterval, recoveryEnabled)
 
-	sig := <-sigCh
+	signalName, listenErr := awaitShutdownTrigger(sigCh, serverErrCh)
 	lifecycleState.BeginShutdown()
 	warmupCancel()
-	if err := lifecycle.GracefulShutdown(
+	shutdownErr := lifecycle.GracefulShutdown(
 		context.Background(),
-		sig.String(),
+		signalName,
 		srv,
 		lifecycleState,
 		logger,
 		lifecycle.DefaultShutdownTimeout,
-	); err != nil {
-		logger.Error("shutdown failed", "error", err)
-		return err
+	)
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	if waitErr := warmupCtrl.Wait(waitCtx); waitErr != nil {
+		logger.Warn("warmup controller did not stop within 2s", "error", waitErr)
 	}
-	return nil
+	waitCancel()
+	if shutdownErr != nil {
+		logger.Error("shutdown failed", "error", shutdownErr)
+	}
+	return errors.Join(listenErr, shutdownErr)
 }
 
 func resolveListenAddr(bindHost, port string) string {
