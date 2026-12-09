@@ -3,6 +3,8 @@ package lifecycle
 import (
 	"context"
 	"errors"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 )
@@ -243,5 +245,71 @@ func TestStateContextHelpers(t *testing.T) {
 	plain := context.Background()
 	if WithState(plain, nil) != plain {
 		t.Fatal("WithState(nil) should leave context unchanged")
+	}
+}
+
+func TestWaitDrainDoesNotLeakGoroutinesOnTimeoutOrZeroTimeout(t *testing.T) {
+	state := NewState()
+	doneRequest := state.TrackRequest()
+	defer doneRequest()
+
+	before := runtime.NumGoroutine()
+	for range 10 {
+		if err := state.WaitDrain(0); !errors.Is(err, ErrDrainTimeout) {
+			t.Fatalf("WaitDrain(0) = %v, want ErrDrainTimeout", err)
+		}
+		if err := state.WaitDrain(time.Millisecond); !errors.Is(err, ErrDrainTimeout) {
+			t.Fatalf("WaitDrain(1ms) = %v, want ErrDrainTimeout", err)
+		}
+	}
+	after := runtime.NumGoroutine()
+	if after > before+2 {
+		t.Fatalf("goroutines grew from %d to %d after WaitDrain timeouts (leaked waiter goroutines)", before, after)
+	}
+}
+
+func TestStateConcurrentTrackAndWaitDrainRace(t *testing.T) {
+	state := NewState()
+	state.MarkWarmupDone()
+
+	var workers sync.WaitGroup
+	for range 8 {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for range 40 {
+				done := state.TrackRequest()
+				runtime.Gosched()
+				done()
+				if doneTry, ok := state.TryTrackRequest(32); ok {
+					runtime.Gosched()
+					doneTry()
+				}
+			}
+		}()
+	}
+
+	var drainers sync.WaitGroup
+	for range 4 {
+		drainers.Add(1)
+		go func() {
+			defer drainers.Done()
+			for range 20 {
+				_ = state.WaitDrain(0)
+				_ = state.WaitDrain(time.Millisecond)
+			}
+		}()
+	}
+
+	time.Sleep(time.Millisecond)
+	state.BeginShutdown()
+	workers.Wait()
+	drainers.Wait()
+
+	if err := state.WaitDrain(time.Second); err != nil {
+		t.Fatalf("final WaitDrain = %v, want nil", err)
+	}
+	if got := state.InFlightCount(); got != 0 {
+		t.Fatalf("InFlightCount() = %d, want 0", got)
 	}
 }

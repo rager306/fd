@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 )
@@ -89,8 +91,77 @@ func TestTraceStoreRingKeepsLastEntries(t *testing.T) {
 
 func TestTraceStoreDisabledRecordsNothing(t *testing.T) {
 	store := NewTraceStore(3, false)
+	if store.entries != nil {
+		t.Fatal("disabled TraceStore should not allocate backing slice")
+	}
 	store.Add(TraceEntry{Path: "/x"})
-	if entries := store.Snapshot(); len(entries) != 0 {
-		t.Fatalf("disabled store entries = %d, want 0", len(entries))
+	entries := store.Snapshot()
+	if entries == nil || len(entries) != 0 {
+		t.Fatalf("disabled store entries = %#v, want non-nil empty slice", entries)
+	}
+}
+
+func TestTraceStoreSkipsProbesAndCapsFieldLengths(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store := NewTraceStore(10, true)
+	r := gin.New()
+	r.Use(store.Middleware("test-model"))
+	probes := []string{"/live", "/ready", tracePathHealth, "/v1/healthcheck", "/metrics"}
+	for _, probe := range probes {
+		r.GET(probe, func(c *gin.Context) { c.Status(http.StatusOK) })
+	}
+	r.GET("/work/*any", func(c *gin.Context) {
+		c.Header("X-Request-Id", strings.Repeat("я", 200))
+		c.Status(http.StatusOK)
+	})
+
+	for _, probe := range probes {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, probe, http.NoBody))
+	}
+	if got := len(store.Snapshot()); got != 0 {
+		t.Fatalf("probe requests recorded %d traces, want 0", got)
+	}
+
+	w := httptest.NewRecorder()
+	longPath := "/work/" + strings.Repeat("a", 500)
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, longPath, http.NoBody))
+	entries := store.Snapshot()
+	if len(entries) != 1 {
+		t.Fatalf("entries = %d, want 1", len(entries))
+	}
+	if len(entries[0].RequestID) > maxTraceRequestIDBytes || !utf8.ValidString(entries[0].RequestID) {
+		t.Fatalf("RequestID len=%d valid=%v", len(entries[0].RequestID), utf8.ValidString(entries[0].RequestID))
+	}
+	if len(entries[0].Path) > maxTracePathBytes || !utf8.ValidString(entries[0].Path) {
+		t.Fatalf("Path len=%d valid=%v", len(entries[0].Path), utf8.ValidString(entries[0].Path))
+	}
+}
+
+func TestTruncateUTF8CloneHandlesMultibyteBoundariesAndInvalidBytes(t *testing.T) {
+	cases := []struct {
+		name     string
+		input    string
+		maxBytes int
+		want     string
+	}{
+		{name: "non_positive_limit", input: "abc", maxBytes: 0, want: ""},
+		{name: "valid_ascii_short", input: "req-123", maxBytes: 128, want: "req-123"},
+		{name: "odd_offset_2byte_rune", input: "a" + strings.Repeat("я", 100), maxBytes: 128, want: "a" + strings.Repeat("я", 63)},
+		{name: "3byte_rune_boundary", input: "€€€", maxBytes: 7, want: "€€"},
+		{name: "4byte_rune_boundary", input: "a😀😀", maxBytes: 6, want: "a😀"},
+		{name: "invalid_run_collapsed", input: "\xff\xfeabc", maxBytes: 10, want: "?abc"},
+		{name: "invalid_bytes_truncated_at_cap", input: "a\xff\xfe\xfdb" + strings.Repeat("\xff", 1000), maxBytes: 3, want: "a?b"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := truncateUTF8Clone(tc.input, tc.maxBytes)
+			if got != tc.want {
+				t.Fatalf("truncateUTF8Clone(%q, %d) = %q (len %d), want %q (len %d)", tc.input, tc.maxBytes, got, len(got), tc.want, len(tc.want))
+			}
+			if len(got) > max(tc.maxBytes, 0) || !utf8.ValidString(got) {
+				t.Fatalf("invalid result %q: len=%d valid=%v", got, len(got), utf8.ValidString(got))
+			}
+		})
 	}
 }

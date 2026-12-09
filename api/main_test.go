@@ -50,40 +50,33 @@ func (f warmupModelFunc) Embed(ctx context.Context, texts []string) ([][]float32
 
 func TestReportHTTPServerErrorIgnoresWrappedServerClosed(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	shutdownCh := make(chan os.Signal, 1)
+	errCh := make(chan error, 1)
 
 	reportHTTPServerError(logger, "127.0.0.1:0", func() error {
 		return fmt.Errorf("wrapped: %w", http.ErrServerClosed)
-	}, shutdownCh)
+	}, errCh)
 
 	select {
-	case sig := <-shutdownCh:
-		t.Fatalf("unexpected shutdown signal for ErrServerClosed: %v", sig)
+	case err := <-errCh:
+		t.Fatalf("unexpected server error for ErrServerClosed: %v", err)
 	default:
 	}
 }
 
 func TestReportHTTPServerErrorSignalsFatalError(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	shutdownCh := make(chan os.Signal, 1)
+	errCh := make(chan error, 1)
 	boom := errors.New("accept failed")
 
-	reportHTTPServerError(logger, "127.0.0.1:0", func() error { return boom }, shutdownCh)
+	reportHTTPServerError(logger, "127.0.0.1:0", func() error { return boom }, errCh)
 
-	select {
-	case sig := <-shutdownCh:
-		serverSig, ok := sig.(serverErrorSignal)
-		if !ok {
-			t.Fatalf("signal type = %T, want serverErrorSignal", sig)
-		}
-		if !errors.Is(serverSig.err, boom) {
-			t.Fatalf("signal error = %v, want %v", serverSig.err, boom)
-		}
-		if got := sig.String(); got != "server_error" {
-			t.Fatalf("signal string = %q, want server_error", got)
-		}
-	default:
-		t.Fatal("expected fatal listener error to trigger shutdown signal")
+	sigCh := make(chan os.Signal, 1)
+	signalName, listenErr := awaitShutdownTrigger(sigCh, errCh)
+	if signalName != "server_error" {
+		t.Fatalf("signalName = %q, want server_error", signalName)
+	}
+	if !errors.Is(listenErr, boom) {
+		t.Fatalf("listenErr = %v, want wrapped %v", listenErr, boom)
 	}
 }
 

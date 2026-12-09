@@ -24,6 +24,10 @@ const (
 	// request (~300k OpenAI token budget at 4 chars/token). Per-input token
 	// admission belongs to the embedding backend tokenizer.
 	MaxTotalInputChars = 300_000 * 4
+
+	// MaxUserIDChars caps the byte length of the optional request.user field so
+	// unbounded strings cannot bloat UserRateLimit map keys.
+	MaxUserIDChars = 256
 )
 
 // ApplyRequestBodyLimit bounds c.Request.Body via http.MaxBytesReader and
@@ -114,7 +118,17 @@ func validateEmbeddingsPayload(c *gin.Context, req *embed.EmbeddingsRequest) boo
 	return validateEmbeddingsInputLengths(c, req.Input) &&
 		validateEmbeddingsDimensions(c, req.Dimensions) &&
 		validateEmbeddingsEncodingFormat(c, req.EncodingFormat) &&
-		validateEmbeddingsPriority(c, req.Priority)
+		validateEmbeddingsPriority(c, req.Priority) &&
+		validateEmbeddingsUser(c, req.User)
+}
+
+func validateEmbeddingsUser(c *gin.Context, user *string) bool {
+	if user == nil || len(*user) <= MaxUserIDChars {
+		return true
+	}
+	WriteError(c, CodeInputTooLong, "user",
+		fmt.Sprintf("user length %d bytes exceeds max %d bytes", len(*user), MaxUserIDChars))
+	return false
 }
 
 func validateEmbeddingsInputLengths(c *gin.Context, input []string) bool {

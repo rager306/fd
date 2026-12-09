@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"container/list"
 	"errors"
 	"strings"
 	"sync"
@@ -10,9 +11,7 @@ import (
 	"fd-api/embed"
 )
 
-// defaultResultTTL is how long a completed result stays in the store
-// before the eviction goroutine prunes it. Operators can override this
-// through FD_QUEUE_RESULT_TTL (not wired in this version; default applied).
+// Default result store retention limits.
 const (
 	defaultResultTTL        = 5 * time.Minute
 	DefaultResultMaxBytes   = 128 << 20
@@ -21,21 +20,26 @@ const (
 )
 
 // ResultStore provides in-memory storage for queue results, indexed by
-// request ID. A background eviction loop runs at most once per tick to
-// prune expired entries. The store is goroutine-safe.
+// request ID. Completed/failed entries are tracked in completion order so
+// expiration sweeps run in O(expired) time under the store lock. The store is
+// goroutine-safe.
 type ResultStore struct {
 	mu                  sync.Mutex
 	data                map[string]*storedResult
+	expiryOrder         list.List
 	maxBytes, usedBytes int
 	maxEntries          int
 	closed              bool
 	done                chan struct{}
+	loopDone            chan struct{}
+	closeOnce           sync.Once
 }
 
 type storedResult struct {
 	res                *Result
 	ts                 time.Time
 	bytes, count, dims int
+	expiryElem         *list.Element
 }
 
 // NewResultStore creates a store with TTL-based eviction. Call Close
@@ -52,6 +56,7 @@ func NewResultStoreWithLimits(maxBytes, maxEntries int) *ResultStore {
 	s := &ResultStore{
 		data:       make(map[string]*storedResult),
 		done:       make(chan struct{}),
+		loopDone:   make(chan struct{}),
 		maxBytes:   maxBytes,
 		maxEntries: maxEntries,
 	}
@@ -96,6 +101,8 @@ func (s *ResultStore) DeletePending(id string) {
 }
 
 // CompleteExisting publishes a compact, bounded terminal result for a reservation.
+// Failed entries immediately release their reserved vector payload bytes down to
+// the actual stored error string length.
 func (s *ResultStore) CompleteExisting(id string, res *Result) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -133,8 +140,19 @@ func (s *ResultStore) CompleteExisting(id string, res *Result) {
 		}
 		result.Err = errors.New(strings.Clone(message))
 	}
+	if result.Status == StatusFailed {
+		errBytes := 0
+		if result.Err != nil {
+			errBytes = len(result.Err.Error())
+		}
+		if errBytes < entry.bytes {
+			s.usedBytes -= entry.bytes - errBytes
+			entry.bytes = errBytes
+		}
+	}
 	entry.res = &result
 	entry.ts = time.Now()
+	entry.expiryElem = s.expiryOrder.PushBack(entry)
 }
 
 func validResult(res *Result, entry *storedResult) bool {
@@ -173,20 +191,21 @@ func (s *ResultStore) Size() int {
 	return len(s.data)
 }
 
-// Close stops the background eviction loop. Safe to call multiple times.
+// Close stops the background eviction loop and waits until it exits. Safe to
+// call multiple times concurrently.
 func (s *ResultStore) Close() error {
-	s.mu.Lock()
-	if s.closed {
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closed = true
 		s.mu.Unlock()
-		return nil
-	}
-	s.closed = true
-	s.mu.Unlock()
-	close(s.done)
+		close(s.done)
+		<-s.loopDone
+	})
 	return nil
 }
 
 func (s *ResultStore) evictLoop() {
+	defer close(s.loopDone)
 	ticker := time.NewTicker(defaultResultTTL / 2)
 	defer ticker.Stop()
 	for {
@@ -206,14 +225,22 @@ func (s *ResultStore) evict() {
 }
 
 func (s *ResultStore) evictLocked(now time.Time) {
-	for id, sr := range s.data {
-		if sr.res.Status != StatusPending && now.Sub(sr.ts) > defaultResultTTL {
-			s.removeLocked(id, sr)
+	for front := s.expiryOrder.Front(); front != nil; {
+		sr := front.Value.(*storedResult)
+		if now.Sub(sr.ts) <= defaultResultTTL {
+			return
 		}
+		next := front.Next()
+		s.removeLocked(sr.res.ID, sr)
+		front = next
 	}
 }
 
 func (s *ResultStore) removeLocked(id string, sr *storedResult) {
 	delete(s.data, id)
+	if sr.expiryElem != nil {
+		s.expiryOrder.Remove(sr.expiryElem)
+		sr.expiryElem = nil
+	}
 	s.usedBytes -= sr.bytes
 }

@@ -7,11 +7,17 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 )
 
-const defaultTraceCapacity = 100
+const (
+	defaultTraceCapacity   = 100
+	maxTraceRequestIDBytes = 128
+	maxTracePathBytes      = 256
+	tracePathHealth        = "/health"
+)
 
 // TraceEntry is one request trace exposed by GET /v1/traces.
 type TraceEntry struct {
@@ -35,11 +41,16 @@ type TraceStore struct {
 }
 
 // NewTraceStore creates a trace ring buffer. Non-positive capacity uses 100.
+// When enabled is false, no backing slice is allocated.
 func NewTraceStore(capacity int, enabled bool) *TraceStore {
 	if capacity <= 0 {
 		capacity = defaultTraceCapacity
 	}
-	return &TraceStore{entries: make([]TraceEntry, capacity), capacity: capacity, enabled: enabled}
+	var entries []TraceEntry
+	if enabled {
+		entries = make([]TraceEntry, capacity)
+	}
+	return &TraceStore{entries: entries, capacity: capacity, enabled: enabled}
 }
 
 // NewTraceStoreFromEnv creates the default store. FD_TRACES_ENABLED defaults true.
@@ -47,10 +58,11 @@ func NewTraceStoreFromEnv() *TraceStore {
 	return NewTraceStore(defaultTraceCapacity, tracesEnabledFromEnv())
 }
 
-// Middleware records completed requests into the trace ring.
+// Middleware records completed requests into the trace ring, excluding
+// high-frequency health/metrics probes so they do not evict inference traces.
 func (s *TraceStore) Middleware(modelID string) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if !s.enabled || c.Request.URL.Path == "/v1/traces" {
+		if !s.enabled || isSkippedTracePath(c.Request.URL.Path) {
 			c.Next()
 			return
 		}
@@ -75,11 +87,15 @@ func (s *TraceStore) Handler() gin.HandlerFunc {
 	}
 }
 
-// Add appends one trace to the ring buffer.
+// Add appends one trace to the ring buffer, bounding RequestID and Path lengths
+// on valid UTF-8 boundaries and cloning substrings to release large buffers.
 func (s *TraceStore) Add(entry TraceEntry) {
 	if !s.enabled {
 		return
 	}
+	entry.RequestID = truncateUTF8Clone(entry.RequestID, maxTraceRequestIDBytes)
+	entry.Path = truncateUTF8Clone(entry.Path, maxTracePathBytes)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.entries[s.next] = entry
@@ -89,8 +105,11 @@ func (s *TraceStore) Add(entry TraceEntry) {
 	}
 }
 
-// Snapshot returns trace entries oldest-first.
+// Snapshot returns trace entries oldest-first as a non-nil slice.
 func (s *TraceStore) Snapshot() []TraceEntry {
+	if !s.enabled {
+		return []TraceEntry{}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.filled {
@@ -102,6 +121,49 @@ func (s *TraceStore) Snapshot() []TraceEntry {
 	out = append(out, s.entries[s.next:]...)
 	out = append(out, s.entries[:s.next]...)
 	return out
+}
+
+func isSkippedTracePath(path string) bool {
+	switch path {
+	case "/v1/traces", "/live", "/ready", tracePathHealth, "/v1/healthcheck", "/metrics":
+		return true
+	default:
+		return false
+	}
+}
+
+func truncateUTF8Clone(s string, maxBytes int) string {
+	if maxBytes <= 0 || s == "" {
+		return ""
+	}
+	if len(s) <= maxBytes && utf8.ValidString(s) {
+		return strings.Clone(s)
+	}
+	var b strings.Builder
+	b.Grow(min(len(s), maxBytes))
+	prevInvalid := false
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			i++
+			if prevInvalid {
+				continue
+			}
+			if b.Len()+1 > maxBytes {
+				break
+			}
+			b.WriteByte('?')
+			prevInvalid = true
+			continue
+		}
+		prevInvalid = false
+		if b.Len()+size > maxBytes {
+			break
+		}
+		b.WriteString(s[i : i+size])
+		i += size
+	}
+	return b.String()
 }
 
 func tracesEnabledFromEnv() bool {

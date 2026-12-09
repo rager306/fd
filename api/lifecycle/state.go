@@ -20,8 +20,9 @@ type State struct {
 	warmupMu        sync.Mutex
 	warmupDone      atomic.Bool
 	shuttingDown    atomic.Bool
-	inflight        sync.WaitGroup
+	inflightMu      sync.Mutex
 	inflightCount   atomic.Int64
+	drainCh         chan struct{}
 	lastInferenceAt atomic.Value // stores time.Time
 	lastError       atomic.Value // stores errorSnapshot
 }
@@ -100,8 +101,9 @@ func (s *State) IsShuttingDown() bool {
 // idempotent done function that decrements it. Callers should defer the
 // returned function after accepting a request.
 func (s *State) TrackRequest() func() {
-	s.inflight.Add(1)
+	s.inflightMu.Lock()
 	s.inflightCount.Add(1)
+	s.inflightMu.Unlock()
 	return s.doneRequestOnce()
 }
 
@@ -111,24 +113,26 @@ func (s *State) TryTrackRequest(maxInFlight int64) (func(), bool) {
 	if maxInFlight <= 0 {
 		return s.TrackRequest(), true
 	}
-	for {
-		current := s.inflightCount.Load()
-		if current >= maxInFlight {
-			return nil, false
-		}
-		if s.inflightCount.CompareAndSwap(current, current+1) {
-			s.inflight.Add(1)
-			return s.doneRequestOnce(), true
-		}
+	s.inflightMu.Lock()
+	if s.inflightCount.Load() >= maxInFlight {
+		s.inflightMu.Unlock()
+		return nil, false
 	}
+	s.inflightCount.Add(1)
+	s.inflightMu.Unlock()
+	return s.doneRequestOnce(), true
 }
 
 func (s *State) doneRequestOnce() func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			s.inflightCount.Add(-1)
-			s.inflight.Done()
+			s.inflightMu.Lock()
+			if s.inflightCount.Add(-1) == 0 && s.drainCh != nil {
+				close(s.drainCh)
+				s.drainCh = nil
+			}
+			s.inflightMu.Unlock()
 		})
 	}
 }
@@ -154,20 +158,22 @@ func (s *State) LastInferenceAt() (time.Time, bool) {
 }
 
 // WaitDrain waits until all tracked requests finish or timeout elapses.
-// A timeout <= 0 performs a non-blocking check.
+// A timeout <= 0 performs a non-blocking check without spawning goroutines.
 func (s *State) WaitDrain(timeout time.Duration) error {
-	drained := make(chan struct{})
-	go func() {
-		s.inflight.Wait()
-		close(drained)
-	}()
-
+	s.inflightMu.Lock()
+	if s.inflightCount.Load() == 0 {
+		s.inflightMu.Unlock()
+		return nil
+	}
 	if timeout <= 0 {
-		if s.inflightCount.Load() == 0 {
-			return nil
-		}
+		s.inflightMu.Unlock()
 		return ErrDrainTimeout
 	}
+	if s.drainCh == nil {
+		s.drainCh = make(chan struct{})
+	}
+	drained := s.drainCh
+	s.inflightMu.Unlock()
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()

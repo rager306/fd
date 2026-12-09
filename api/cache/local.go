@@ -6,10 +6,17 @@ import (
 	"context"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-const float32ByteSize = 4
+const (
+	float32ByteSize         = 4
+	defaultLocalCacheShards = 32
+	minShardedMaxEntries    = 1024
+	minShardedMaxBytes      = 1 << 20
+	stackBatchGroupingCap   = 128
+)
 
 type l1Entry struct {
 	key       [32]byte
@@ -18,27 +25,35 @@ type l1Entry struct {
 	bytes     int64
 }
 
-// LocalCache is an in-memory TTL-aware cache used as fd's L1 layer
-// (Valkey is the L2). It is goroutine-safe.
-//
-// Entries are keyed by fixed-size 32-byte SHA-256 text digests mapped to
-// immutable embedding vectors, and kept in least-recently-used order: Get and
-// Set move an entry to the front, and capacity eviction drops entries from the
-// back. Two limits bound the cache, an entry count and a byte budget; a limit
-// of 0 disables that dimension. The byte budget counts payload bytes as
-// len(key)+len(value)*4 (32 + 4*len(value)) per entry. That is payload
-// accounting, not Go heap usage: map and list overhead and slice capacity slack
-// are not counted.
-type LocalCache struct {
+type localCacheShard struct {
 	mu         sync.Mutex
 	data       map[[32]byte]*list.Element
 	lru        list.List
 	maxEntries int
 	maxBytes   int64
 	bytes      int64
-	evictTTL   time.Duration
+	_          [64]byte // prevent false sharing between adjacent shard mutexes
+}
 
-	evictionObserver func(int)
+// LocalCache is an in-memory TTL-aware cache used as fd's L1 layer
+// (Valkey is the L2). It is goroutine-safe.
+//
+// Entries are keyed by fixed-size 32-byte SHA-256 text digests mapped to
+// immutable embedding vectors, and kept in least-recently-used order: Get and
+// Set move an entry to the front, and capacity eviction drops entries from the
+// back. Production-sized budgets shard across 32 independent LRU shards keyed
+// by digest byte 0 to reduce mutex contention and avoid stop-the-world TTL
+// sweeps; small budgets (<1024 entries or <1 MiB) collapse to 1 shard so exact
+// global LRU semantics hold without balls-into-bins skew.
+//
+// Two limits bound the cache, an entry count and a byte budget; a limit of 0
+// disables that dimension. The byte budget counts payload bytes as
+// len(key)+len(value)*4 (32 + 4*len(value)) per entry.
+type LocalCache struct {
+	shards           []localCacheShard
+	shardMask        byte
+	evictTTL         time.Duration
+	evictionObserver atomic.Pointer[func(int)]
 
 	stopCh    chan struct{}
 	doneCh    chan struct{}
@@ -58,13 +73,34 @@ func NewLocalCache(maxSize int, evictTTL time.Duration) *LocalCache {
 // the byte budget counts. Background TTL eviction follows the same rule as
 // NewLocalCache.
 func NewLocalCacheWithBudget(maxEntries int, maxBytes int64, evictTTL time.Duration) *LocalCache {
+	numShards := defaultLocalCacheShards
+	if (maxEntries > 0 && maxEntries < minShardedMaxEntries) || (maxBytes > 0 && maxBytes < minShardedMaxBytes) {
+		numShards = 1
+	}
+
+	shards := make([]localCacheShard, numShards)
+	for i := range shards {
+		shards[i].data = make(map[[32]byte]*list.Element)
+		if maxEntries > 0 {
+			shards[i].maxEntries = maxEntries / numShards
+			if i < maxEntries%numShards {
+				shards[i].maxEntries++
+			}
+		}
+		if maxBytes > 0 {
+			shards[i].maxBytes = maxBytes / int64(numShards)
+			if int64(i) < maxBytes%int64(numShards) {
+				shards[i].maxBytes++
+			}
+		}
+	}
+
 	c := &LocalCache{
-		data:       make(map[[32]byte]*list.Element),
-		maxEntries: maxEntries,
-		maxBytes:   maxBytes,
-		evictTTL:   evictTTL,
-		stopCh:     make(chan struct{}),
-		doneCh:     make(chan struct{}),
+		shards:    shards,
+		shardMask: byte(numShards - 1),
+		evictTTL:  evictTTL,
+		stopCh:    make(chan struct{}),
+		doneCh:    make(chan struct{}),
 	}
 	if evictTTL > 0 {
 		go c.evictLoop()
@@ -72,6 +108,10 @@ func NewLocalCacheWithBudget(maxEntries int, maxBytes int64, evictTTL time.Durat
 		close(c.doneCh)
 	}
 	return c
+}
+
+func (c *LocalCache) shardFor(key [32]byte) *localCacheShard {
+	return &c.shards[key[0]&c.shardMask]
 }
 
 // Close stops the background eviction loop. It is safe to call multiple times.
@@ -89,29 +129,106 @@ func (c *LocalCache) Close() error {
 // implementation.
 func (c *LocalCache) Get(_ context.Context, key [32]byte) ([]float32, bool) {
 	now := time.Now()
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	s := c.shardFor(key)
+	s.mu.Lock()
+	val, ok := s.getLocked(key, now)
+	s.mu.Unlock()
+	return val, ok
+}
 
-	elem, ok := c.data[key]
-	if !ok {
-		return nil, false
+// GetMany looks up all keys in a single batch using one timestamp and at most
+// one lock acquisition per touched shard. Returned slice is index-aligned with
+// keys (nil entries indicate misses or expired entries).
+func (c *LocalCache) GetMany(_ context.Context, keys [][32]byte) [][]float32 {
+	out := make([][]float32, len(keys))
+	c.getManyInto(keys, out)
+	return out
+}
+
+func (c *LocalCache) getManyInto(keys [][32]byte, dst [][]float32) {
+	n := min(len(keys), len(dst))
+	if n == 0 {
+		return
 	}
-	e := elem.Value.(*l1Entry)
-	if now.After(e.expiresAt) {
-		c.removeLocked(elem)
-		return nil, false
+	now := time.Now()
+	if len(c.shards) == 1 {
+		s := &c.shards[0]
+		s.mu.Lock()
+		for i := 0; i < n; i++ {
+			if val, ok := s.getLocked(keys[i], now); ok {
+				dst[i] = val
+			}
+		}
+		s.mu.Unlock()
+		return
 	}
-	c.lru.MoveToFront(elem)
-	return e.value, true
+
+	var head [defaultLocalCacheShards]int
+	var stackNext [stackBatchGroupingCap]int
+	var next []int
+	if n <= len(stackNext) {
+		next = stackNext[:n]
+	} else {
+		next = make([]int, n)
+	}
+	var touched [defaultLocalCacheShards]int
+	touchedCount := groupKeysByShardPreservingOrder(keys[:n], c.shardMask, &head, next, &touched)
+
+	for ti := 0; ti < touchedCount; ti++ {
+		si := touched[ti]
+		s := &c.shards[si]
+		s.mu.Lock()
+		for idx := head[si]; idx != -1; idx = next[idx] {
+			if val, ok := s.getLocked(keys[idx], now); ok {
+				dst[idx] = val
+			}
+		}
+		s.mu.Unlock()
+	}
+}
+
+func groupKeysByShardPreservingOrder(
+	keys [][32]byte,
+	shardMask byte,
+	head *[defaultLocalCacheShards]int,
+	next []int,
+	touched *[defaultLocalCacheShards]int,
+) int {
+	for i := range head {
+		head[i] = -1
+	}
+	touchedCount := 0
+	for i := len(keys) - 1; i >= 0; i-- {
+		si := int(keys[i][0] & shardMask)
+		if head[si] == -1 {
+			touched[touchedCount] = si
+			touchedCount++
+		}
+		next[i] = head[si]
+		head[si] = i
+	}
+	return touchedCount
 }
 
 // SetEvictionObserver registers a callback that receives the number of entries
 // dropped by one capacity sweep. Pass nil to detach. The observer runs outside
-// the cache lock, after the write completes; it must be non-blocking.
+// all shard locks, after the write completes; it must be non-blocking.
 func (c *LocalCache) SetEvictionObserver(observer func(int)) {
-	c.mu.Lock()
-	c.evictionObserver = observer
-	c.mu.Unlock()
+	if observer == nil {
+		c.evictionObserver.Store(nil)
+		return
+	}
+	fn := observer
+	c.evictionObserver.Store(&fn)
+}
+
+func (c *LocalCache) notifyEvictions(evicted int) {
+	if evicted <= 0 {
+		return
+	}
+	if ptr := c.evictionObserver.Load(); ptr != nil && *ptr != nil {
+		(*ptr)(evicted)
+	}
 }
 
 // Set stores value under key with a per-entry TTL and marks the key as most
@@ -121,33 +238,67 @@ func (c *LocalCache) SetEvictionObserver(observer func(int)) {
 // entries dropped to make room are reported to the eviction observer. The entry
 // just written is kept whenever another entry can be dropped instead.
 func (c *LocalCache) Set(_ context.Context, key [32]byte, value []float32, ttl time.Duration) {
-	size := int64(len(key)) + int64(len(value))*float32ByteSize
-	c.mu.Lock()
-	if elem, ok := c.data[key]; ok {
-		e := elem.Value.(*l1Entry)
-		c.bytes -= e.bytes
-		e.value = value
-		e.expiresAt = time.Now().Add(jitteredTTL(ttl))
-		e.bytes = size
-		c.bytes += size
-		c.lru.MoveToFront(elem)
-	} else {
-		e := &l1Entry{
-			key:       key,
-			value:     value,
-			expiresAt: time.Now().Add(jitteredTTL(ttl)),
-			bytes:     size,
-		}
-		c.data[key] = c.lru.PushFront(e)
-		c.bytes += size
-	}
-	evicted := c.enforceLimitsLocked(key)
-	observer := c.evictionObserver
-	c.mu.Unlock()
+	expiresAt := time.Now().Add(jitteredTTL(ttl))
+	s := c.shardFor(key)
+	s.mu.Lock()
+	evicted := s.setLocked(key, value, expiresAt)
+	s.mu.Unlock()
+	c.notifyEvictions(evicted)
+}
 
-	if evicted > 0 && observer != nil {
-		observer(evicted)
+// SetMany stores all (key, value) pairs with independent per-entry TTL jitter
+// computed outside shard locks, holding at most one shard lock at a time, and
+// invokes the eviction observer once after all shard locks are released.
+func (c *LocalCache) SetMany(_ context.Context, keys [][32]byte, values [][]float32, ttl time.Duration) {
+	n := min(len(keys), len(values))
+	if n == 0 {
+		return
 	}
+	now := time.Now()
+	var stackExp [stackBatchGroupingCap]time.Time
+	var expiries []time.Time
+	if n <= len(stackExp) {
+		expiries = stackExp[:n]
+	} else {
+		expiries = make([]time.Time, n)
+	}
+	for i := 0; i < n; i++ {
+		expiries[i] = now.Add(jitteredTTL(ttl))
+	}
+
+	totalEvicted := 0
+	if len(c.shards) == 1 {
+		s := &c.shards[0]
+		s.mu.Lock()
+		for i := 0; i < n; i++ {
+			totalEvicted += s.setLocked(keys[i], values[i], expiries[i])
+		}
+		s.mu.Unlock()
+		c.notifyEvictions(totalEvicted)
+		return
+	}
+
+	var head [defaultLocalCacheShards]int
+	var stackNext [stackBatchGroupingCap]int
+	var next []int
+	if n <= len(stackNext) {
+		next = stackNext[:n]
+	} else {
+		next = make([]int, n)
+	}
+	var touched [defaultLocalCacheShards]int
+	touchedCount := groupKeysByShardPreservingOrder(keys[:n], c.shardMask, &head, next, &touched)
+
+	for ti := 0; ti < touchedCount; ti++ {
+		si := touched[ti]
+		s := &c.shards[si]
+		s.mu.Lock()
+		for idx := head[si]; idx != -1; idx = next[idx] {
+			totalEvicted += s.setLocked(keys[idx], values[idx], expiries[idx])
+		}
+		s.mu.Unlock()
+	}
+	c.notifyEvictions(totalEvicted)
 }
 
 // ttlJitterFraction is the relative spread applied to positive TTLs, so entries
@@ -167,20 +318,24 @@ func jitteredTTL(ttl time.Duration) time.Duration {
 
 // Delete removes the entry under key. No-op if the key is absent.
 func (c *LocalCache) Delete(_ context.Context, key [32]byte) {
-	c.mu.Lock()
-	if elem, ok := c.data[key]; ok {
-		c.removeLocked(elem)
+	s := c.shardFor(key)
+	s.mu.Lock()
+	if elem, ok := s.data[key]; ok {
+		s.removeLocked(elem)
 	}
-	c.mu.Unlock()
+	s.mu.Unlock()
 }
 
 // Flush removes all entries from the local cache.
 func (c *LocalCache) Flush(_ context.Context) {
-	c.mu.Lock()
-	c.data = make(map[[32]byte]*list.Element)
-	c.lru.Init()
-	c.bytes = 0
-	c.mu.Unlock()
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.Lock()
+		s.data = make(map[[32]byte]*list.Element)
+		s.lru.Init()
+		s.bytes = 0
+		s.mu.Unlock()
+	}
 }
 
 // Size returns the current number of local cache entries.
@@ -188,45 +343,90 @@ func (c *LocalCache) Size() int {
 	return c.currentSize()
 }
 
-// enforceLimitsLocked drops least recently used entries until the cache is back
-// within maxEntries and maxBytes, and returns how many it dropped.
-// protectedKey — the entry just written, which sits at the front — is never
-// dropped while another entry remains. Callers must hold c.mu.
-func (c *LocalCache) enforceLimitsLocked(protectedKey [32]byte) int {
+func (c *LocalCache) currentSize() int {
+	total := 0
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.Lock()
+		total += len(s.data)
+		s.mu.Unlock()
+	}
+	return total
+}
+
+func (c *LocalCache) totalBytes() int64 {
+	var total int64
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.Lock()
+		total += s.bytes
+		s.mu.Unlock()
+	}
+	return total
+}
+
+func (s *localCacheShard) getLocked(key [32]byte, now time.Time) ([]float32, bool) {
+	elem, ok := s.data[key]
+	if !ok {
+		return nil, false
+	}
+	e := elem.Value.(*l1Entry)
+	if now.After(e.expiresAt) {
+		s.removeLocked(elem)
+		return nil, false
+	}
+	s.lru.MoveToFront(elem)
+	return e.value, true
+}
+
+func (s *localCacheShard) setLocked(key [32]byte, value []float32, expiresAt time.Time) int {
+	size := int64(len(key)) + int64(len(value))*float32ByteSize
+	if elem, ok := s.data[key]; ok {
+		e := elem.Value.(*l1Entry)
+		s.bytes -= e.bytes
+		e.value = value
+		e.expiresAt = expiresAt
+		e.bytes = size
+		s.bytes += size
+		s.lru.MoveToFront(elem)
+	} else {
+		e := &l1Entry{
+			key:       key,
+			value:     value,
+			expiresAt: expiresAt,
+			bytes:     size,
+		}
+		s.data[key] = s.lru.PushFront(e)
+		s.bytes += size
+	}
+	return s.enforceLimitsLocked(key)
+}
+
+func (s *localCacheShard) enforceLimitsLocked(protectedKey [32]byte) int {
 	evicted := 0
-	for c.overLimitLocked() {
-		elem := c.lru.Back()
+	for s.overLimitLocked() {
+		elem := s.lru.Back()
 		if elem == nil || elem.Value.(*l1Entry).key == protectedKey {
 			break
 		}
-		c.removeLocked(elem)
+		s.removeLocked(elem)
 		evicted++
 	}
 	return evicted
 }
 
-// overLimitLocked reports whether either capacity limit is exceeded. Callers
-// must hold c.mu.
-func (c *LocalCache) overLimitLocked() bool {
-	if c.maxEntries > 0 && len(c.data) > c.maxEntries {
+func (s *localCacheShard) overLimitLocked() bool {
+	if s.maxEntries > 0 && len(s.data) > s.maxEntries {
 		return true
 	}
-	return c.maxBytes > 0 && c.bytes > c.maxBytes
+	return s.maxBytes > 0 && s.bytes > s.maxBytes
 }
 
-// removeLocked unlinks one entry and updates the byte counter. Callers must
-// hold c.mu.
-func (c *LocalCache) removeLocked(elem *list.Element) {
+func (s *localCacheShard) removeLocked(elem *list.Element) {
 	e := elem.Value.(*l1Entry)
-	delete(c.data, e.key)
-	c.lru.Remove(elem)
-	c.bytes -= e.bytes
-}
-
-func (c *LocalCache) currentSize() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.data)
+	delete(s.data, e.key)
+	s.lru.Remove(elem)
+	s.bytes -= e.bytes
 }
 
 func (c *LocalCache) evictLoop() {
@@ -244,11 +444,14 @@ func (c *LocalCache) evictLoop() {
 }
 
 func (c *LocalCache) evictExpired(now time.Time) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, elem := range c.data {
-		if now.After(elem.Value.(*l1Entry).expiresAt) {
-			c.removeLocked(elem)
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.Lock()
+		for _, elem := range s.data {
+			if now.After(elem.Value.(*l1Entry).expiresAt) {
+				s.removeLocked(elem)
+			}
 		}
+		s.mu.Unlock()
 	}
 }

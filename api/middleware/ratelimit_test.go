@@ -190,3 +190,75 @@ func assertRateLimitEnvelope(t *testing.T, w *httptest.ResponseRecorder) {
 		t.Fatalf("error.type = %q, want %q", resp.Error.Type, handlers.TypeRateLimitError)
 	}
 }
+
+func TestRateLimiterBackwardClockStepDoesNotCorruptTokens(t *testing.T) {
+	limiter := NewRateLimiter(10)
+	now := time.Unix(1_700_000_100, 0)
+	limiter.now = func() time.Time { return now }
+
+	allowed, rem1, _, _ := limiter.take("ip:clock")
+	if !allowed || rem1 != 9 {
+		t.Fatalf("first take = (%v, %d), want (true, 9)", allowed, rem1)
+	}
+
+	now = now.Add(-30 * time.Second)
+	allowed, rem2, _, _ := limiter.take("ip:clock")
+	if !allowed || rem2 != 8 {
+		t.Fatalf("after backward clock step = (%v, %d), want (true, 8)", allowed, rem2)
+	}
+}
+
+func TestRateLimiterLRUKeepsActiveThrottledKeyHotUnderChurn(t *testing.T) {
+	limiter := NewRateLimiter(1)
+	now := time.Unix(1_700_000_000, 0)
+	limiter.now = func() time.Time { return now }
+
+	if allowed, _, _, _ := limiter.take("ip:hot"); !allowed {
+		t.Fatal("initial hot take should succeed")
+	}
+	for i := 0; i < maxRateLimitKeys-1; i++ {
+		limiter.take(fmt.Sprintf("ip:fill-%d", i))
+	}
+	if allowed, _, _, _ := limiter.take("ip:hot"); allowed {
+		t.Fatal("second hot take should be rejected")
+	}
+	limiter.take("ip:new")
+	if _, ok := limiter.items["ip:hot"]; !ok {
+		t.Fatal("actively throttled ip:hot was evicted under churn")
+	}
+	if _, ok := limiter.items["ip:fill-0"]; ok {
+		t.Fatal("oldest inactive key ip:fill-0 should have been evicted")
+	}
+}
+
+func TestUserRateLimitZeroRPMUsesUserDefault(t *testing.T) {
+	r := rateLimitTestRouter(nil, UserRateLimit(true, 0))
+	w := performRateLimitRequest(r, "alice", "127.0.0.1:1234")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	if got := w.Header().Get(headerRateLimitLimit); got != "1000" {
+		t.Fatalf("X-RateLimit-Limit = %q, want 1000", got)
+	}
+}
+
+func BenchmarkRateLimiterChurn10K(b *testing.B) {
+	const churnKeys = maxRateLimitKeys + 4096
+	keys := make([]string, churnKeys)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("ip:10.%d.%d.%d", (i>>16)&255, (i>>8)&255, i&255)
+	}
+
+	limiter := NewRateLimiter(100)
+	now := time.Unix(1_700_000_000, 0)
+	limiter.now = func() time.Time { return now }
+	for i := 0; i < maxRateLimitKeys; i++ {
+		limiter.take(keys[i])
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		limiter.take(keys[(maxRateLimitKeys+i)%churnKeys])
+	}
+}

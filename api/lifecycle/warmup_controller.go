@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"context"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,6 +29,11 @@ type WarmupController struct {
 	timeout    time.Duration
 	logger     *slog.Logger
 	inProgress atomic.Bool
+
+	wgMu    sync.Mutex
+	stopped bool
+	active  int
+	doneCh  chan struct{}
 }
 
 // NewWarmupController builds a single-flight warmup coordinator bound to
@@ -88,6 +94,57 @@ func (c *WarmupController) RunOnce(ctx context.Context) (ran bool, err error) {
 	return c.runAttemptLocked(ctx)
 }
 
+func (c *WarmupController) tryStartGoroutine(ctx context.Context) bool {
+	c.wgMu.Lock()
+	defer c.wgMu.Unlock()
+	if c.stopped || c.state.IsShuttingDown() || ctx.Err() != nil {
+		return false
+	}
+	c.active++
+	return true
+}
+
+func (c *WarmupController) finishGoroutine() {
+	c.wgMu.Lock()
+	c.active--
+	if c.active == 0 && c.doneCh != nil {
+		close(c.doneCh)
+		c.doneCh = nil
+	}
+	c.wgMu.Unlock()
+}
+
+// Wait prevents new background warmup goroutines from starting and blocks
+// until active startup, recovery, and manual warmup goroutines exit or ctx
+// expires.
+func (c *WarmupController) Wait(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	c.wgMu.Lock()
+	c.stopped = true
+	if c.active == 0 {
+		c.wgMu.Unlock()
+		return nil
+	}
+	if c.doneCh == nil {
+		c.doneCh = make(chan struct{})
+	}
+	done := c.doneCh
+	c.wgMu.Unlock()
+
+	if ctx == nil {
+		<-done
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // TriggerAsync starts a single background warmup attempt bound to the
 // controller's baseCtx. It acquires the in-flight guard synchronously before
 // returning so concurrent /warmup status probes immediately observe progress.
@@ -105,8 +162,13 @@ func (c *WarmupController) TriggerAsync() bool {
 	if !c.inProgress.CompareAndSwap(false, true) {
 		return false
 	}
+	if !c.tryStartGoroutine(baseCtx) {
+		c.inProgress.Store(false)
+		return false
+	}
 
 	go func() {
+		defer c.finishGoroutine()
 		defer c.inProgress.Store(false)
 		_, _ = c.runAttemptLocked(baseCtx)
 	}()
@@ -157,7 +219,13 @@ func (c *WarmupController) StartStartup(ctx context.Context, policy WarmupRetryP
 		policy.Backoff = func(int) time.Duration { return 0 }
 	}
 
-	go c.runStartupLoop(ctx, policy)
+	if !c.tryStartGoroutine(ctx) {
+		return
+	}
+	go func() {
+		defer c.finishGoroutine()
+		c.runStartupLoop(ctx, policy)
+	}()
 }
 
 func (c *WarmupController) runStartupLoop(ctx context.Context, policy WarmupRetryPolicy) {
@@ -231,7 +299,13 @@ func (c *WarmupController) StartRecovery(ctx context.Context, interval time.Dura
 		return
 	}
 
-	go c.runRecoveryLoop(ctx, interval)
+	if !c.tryStartGoroutine(ctx) {
+		return
+	}
+	go func() {
+		defer c.finishGoroutine()
+		c.runRecoveryLoop(ctx, interval)
+	}()
 }
 
 func (c *WarmupController) runRecoveryLoop(ctx context.Context, interval time.Duration) {

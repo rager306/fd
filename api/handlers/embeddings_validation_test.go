@@ -64,6 +64,16 @@ func TestStandaloneHandlersEnforceUnifiedEmbeddingsValidation(t *testing.T) {
 			assertValidationErrorEnvelope(t, w, http.StatusBadRequest, CodeDimensionsInvalid, "dimensions")
 		})
 
+		t.Run(endpoint+"/oversized_user_413", func(t *testing.T) {
+			body := `{"input":"hello","user":"` + strings.Repeat("u", MaxUserIDChars+1) + `"}`
+			req := httptest.NewRequest(http.MethodPost, endpoint, strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+
+			assertValidationErrorEnvelope(t, w, http.StatusRequestEntityTooLarge, CodeInputTooLong, "user")
+		})
+
 		t.Run(endpoint+"/declared_oversize_413", func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, endpoint, strings.NewReader(`{"input":"hello"}`))
 			req.ContentLength = MaxRequestBodyBytes + 1
