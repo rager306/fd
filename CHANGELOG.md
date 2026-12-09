@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Fixed
+
+- Enforced `middleware.LimitRequestBody()` on `POST /v1/cache/delete` and mapped `*http.MaxBytesError` to `413 payload_too_large` in `CacheHandler.Delete`, closing the body-limit gap on cache invalidation routes.
+- Upgraded `github.com/redis/go-redis/v9` from `v9.23.0` to `v9.24.1` and migrated `RedisCache.FlushNamespace` and `RedisCache.Size` scan loops from deprecated `ScanIterator.Next`/`Val` to Go 1.23 native `ScanIterator.Vals(ctx)`.
+- Updated `.golangci.yml` to valid `golangci-lint` v2 schema (`linters.exclusions.rules` for `goconst` on `_test.go` and `errorlint` boolean keys, dropping the obsolete `gosec.exclusions` block so `G107`/`G304` remain enforced via per-call `//nolint:gosec`) verified via `golangci-lint config verify`.
+- Fixed `api/Dockerfile.tests` (with `api/Dockerfile.tests.dockerignore` so root `*_test.go` files stay in the test context) to run `go test -v -tags=go_json -short -count=1 ./...` directly on `golang:1.27.4-alpine` instead of invoking `go` inside a bare `alpine` runtime stage without the Go toolchain.
+
 ### Changed
 
 - **Async L2 cache size metrics, `UNLINK` flush, concurrent `/health` probes, `165s` `WriteTimeout`, `-tags=go_json`, and Compose hardening.**

@@ -28,25 +28,21 @@ linters:
     - contextcheck  # missing context propagation on function calls
     - nilnil        # returns (nil, nil) in error-returning functions
 
+  exclusions:
+    rules:
+      # goconst in _test.go: test fixtures legitimately repeat string literals
+      # (e.g., "input" for input param name across table-driven cases). Production
+      # code is still linted by goconst.
+      - path: _test\.go
+        linters:
+          - goconst
+
   settings:
-    gosec:
-      # G107: URL from variable — fd loads TEI_URL, REDIS_HOST, MODEL_ID, etc. from env.
-      # Operator-controlled, not user input. Per-call //nolint:gosec with justification.
-      # G304: file inclusion via variable — fd paths come from env vars
-      # (ONNX_ARTIFACT_MANIFEST, etc) and manifest-validated keys. Operator-controlled.
-      # Per-call //nolint:gosec G304 with justification (see main.go, onnx_manifest.go).
-      exclusions:
-        - "G107"
-        - "G304"
-    goconst:
-      # Test files often repeat string literals as part of table-driven fixtures.
-      # Skipping _test.go for goconst avoids extracting test-only constants
-      # that would hurt readability. Production code is still linted.
-      # golangci-lint v2 path-pattern uses doublestar glob. _test.go match
-      # prevents noise on table-driven test fixtures.
-      path-pattern: "!**/*_test.go"
     errorlint:
-      checks: ["all"]
+      errorf: true
+      errorf-multi: true
+      asserts: true
+      comparison: true
     gocyclo:
       # M043 S02: fail when a function exceeds 15 branches.
       # CreateEmbedding is expected to be the highest-risk candidate.
@@ -93,10 +89,3 @@ linters:
 issues:
   max-issues-per-linter: 0
   max-same-issues: 0
-  # Exclude rules — used to skip linters for specific path patterns.
-  exclude-rules:
-    # goconst in _test.go: test fixtures legitimately repeat string literals
-    # (e.g., "input" for input param name across table-driven cases). Production
-    # code is still linted by goconst.
-    - path: "**/*_test\\.go"
-      linters: [goconst]

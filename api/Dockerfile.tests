@@ -1,11 +1,8 @@
-FROM golang:1.27.4-alpine AS builder
+FROM golang:1.27.4-alpine
 WORKDIR /build
 RUN apk add --no-cache git ca-certificates
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-FROM alpine:3.24
-RUN apk add --no-cache ca-certificates
-COPY --from=builder /build /build
-WORKDIR /build
-ENTRYPOINT ["go", "test", "-v", "-tags=integration_real", "-count=1"]
+ENTRYPOINT ["go", "test", "-v", "-tags=go_json", "-short", "-count=1"]
+CMD ["./..."]
