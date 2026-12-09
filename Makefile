@@ -1,0 +1,53 @@
+GO ?= go
+GO_TAGS ?= go_json
+GOLANGCI_LINT ?= $(if $(shell command -v golangci-lint 2>/dev/null),golangci-lint,$(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2)
+GOVULNCHECK ?= $(if $(shell command -v govulncheck 2>/dev/null),govulncheck,$(GO) run golang.org/x/vuln/cmd/govulncheck@latest)
+
+.PHONY: help fmt fmt-fix vet lint test test-full vuln check bench docker-build
+
+help:
+	@echo "Targets:"
+	@echo "  make check        Run all local CI gates (fmt, vet, lint, test, vuln)"
+	@echo "  make fmt          Verify Go formatting without modifying files"
+	@echo "  make fmt-fix      Format Go files under api/ in place"
+	@echo "  make vet          Run go vet -tags=$(GO_TAGS)"
+	@echo "  make lint         Run golangci-lint v2 with --build-tags=$(GO_TAGS)"
+	@echo "  make test         Run unit tests (-short -race -count=1 -tags=$(GO_TAGS))"
+	@echo "  make test-full    Run full Go test suite (-race -count=1 -tags=$(GO_TAGS))"
+	@echo "  make vuln         Run govulncheck -tags=$(GO_TAGS)"
+	@echo "  make bench        Run Go benchmarks under api/ (-count=3)"
+	@echo "  make docker-build Build the production fd-api Docker image"
+
+fmt:
+	@unformatted=$$(cd api && gofmt -l .); \
+	if [ -n "$$unformatted" ]; then \
+		echo "Unformatted Go files (run 'make fmt-fix'):"; \
+		echo "$$unformatted"; \
+		exit 1; \
+	fi
+
+fmt-fix:
+	cd api && gofmt -w .
+
+vet:
+	cd api && $(GO) vet -tags=$(GO_TAGS) ./...
+
+lint:
+	cd api && $(GOLANGCI_LINT) run --build-tags=$(GO_TAGS) --config ../.golangci.yml ./...
+
+test:
+	cd api && $(GO) test -tags=$(GO_TAGS) ./... -short -race -count=1
+
+test-full:
+	cd api && $(GO) test -tags=$(GO_TAGS) ./... -race -count=1
+
+vuln:
+	cd api && $(GOVULNCHECK) -tags=$(GO_TAGS) ./...
+
+check: fmt vet lint test vuln
+
+bench:
+	cd api && $(GO) test -tags=$(GO_TAGS) -run='^$$' -bench='.' -benchmem -count=3 ./...
+
+docker-build:
+	docker compose build api
