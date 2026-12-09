@@ -1,6 +1,7 @@
 GO ?= go
 GO_TAGS ?= go_json
-GOLANGCI_LINT ?= $(if $(shell command -v golangci-lint 2>/dev/null),golangci-lint,$(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2)
+GOLANGCI_LINT_VERSION ?= v2.12.2
+GOLANGCI_LINT ?= $(if $(shell golangci-lint version 2>/dev/null | grep -F "$(patsubst v%,%,$(GOLANGCI_LINT_VERSION))"),golangci-lint,$(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION))
 GOVULNCHECK ?= $(if $(shell command -v govulncheck 2>/dev/null),govulncheck,$(GO) run golang.org/x/vuln/cmd/govulncheck@latest)
 
 .PHONY: help fmt fmt-fix vet lint test test-full vuln check bench docker-build

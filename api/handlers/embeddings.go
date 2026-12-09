@@ -63,12 +63,12 @@ func (h *EmbeddingsHandler) SetCacheNamespace(namespace string) {
 // CreateEmbedding serves POST /v1/embeddings.
 //
 // Validation (body size, JSON shape, input length, batch size, dimensions,
-// encoding_format) is performed by middleware.ValidateEmbeddingsRequest
-// and the parsed request is fetched from the gin context. This handler
-// therefore only handles embedding generation and response shaping.
+// encoding_format, priority) is performed by middleware.ValidateEmbeddingsRequest
+// on production routes or via the identical ValidatedEmbeddingsRequest inline
+// path when mounted standalone.
 //
-// All error envelopes go through handlers.WriteError (R-P0-18) so the
-// wire shape is OpenAI-compatible and machine-readable.
+// All error envelopes go through handlers.WriteError so the wire shape is
+// OpenAI-compatible and machine-readable.
 func (h *EmbeddingsHandler) CreateEmbedding(c *gin.Context) {
 	req, ok := ValidatedEmbeddingsRequest(c)
 	if !ok {
@@ -103,9 +103,9 @@ func (h *EmbeddingsHandler) CreateEmbedding(c *gin.Context) {
 }
 
 func embeddingDefaults(req *embed.EmbeddingsRequest) (dims int, encodingFormat string) {
-	// Default dimensions: 1024. Pointer absence means "use default".
+	// Default dimensions: 1024. Nil or zero means "use default".
 	dims = 1024
-	if req.Dimensions != nil {
+	if req.Dimensions != nil && *req.Dimensions != 0 {
 		dims = *req.Dimensions
 	}
 

@@ -4,7 +4,6 @@ import (
 	"net/http"
 	"time"
 
-	"fd-api/embed"
 	"fd-api/queue"
 
 	"github.com/gin-gonic/gin"
@@ -57,14 +56,7 @@ func (h *QueueHandler) Submit(c *gin.Context) {
 		return
 	}
 
-	dims := 1024
-	if req.Dimensions != nil && *req.Dimensions != 0 {
-		dims = *req.Dimensions
-	}
-	encodingFormat := embed.EncodingFormatFloat
-	if req.EncodingFormat != nil && *req.EncodingFormat != "" {
-		encodingFormat = *req.EncodingFormat
-	}
+	dims, encodingFormat := embeddingDefaults(req)
 
 	id := queue.NewRequestID()
 	item := queue.Item{

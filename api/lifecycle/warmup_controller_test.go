@@ -157,3 +157,101 @@ func TestWarmupControllerLateFailureDoesNotClobberReadyState(t *testing.T) {
 		t.Fatalf("state.IsReady() = false after late failure, LastError = %v", state.LastError())
 	}
 }
+
+func TestWarmupControllerStartStartupRetriesAndRecordsTerminalError(t *testing.T) {
+	t.Run("retries_and_marks_ready", func(t *testing.T) {
+		state := NewState()
+		boom := errors.New("boom")
+		var attempts atomic.Int32
+		model := warmupModelFunc(func(_ context.Context, _ []string) ([][]float32, error) {
+			if attempts.Add(1) == 1 {
+				return nil, boom
+			}
+			return [][]float32{{1}}, nil
+		})
+
+		ctrl := NewWarmupController(context.Background(), state, model, time.Second, discardLogger())
+		ctrl.StartStartup(context.Background(), WarmupRetryPolicy{
+			MaxAttempts: 3,
+			Backoff:     func(int) time.Duration { return 0 },
+		})
+
+		waitForCondition(t, state.IsReady)
+		if attempts.Load() != 2 {
+			t.Fatalf("attempts = %d, want 2", attempts.Load())
+		}
+		if err := state.LastError(); err != nil {
+			t.Fatalf("LastError after recovery = %v, want nil", err)
+		}
+	})
+
+	t.Run("records_terminal_error_after_max_attempts", func(t *testing.T) {
+		state := NewState()
+		boom := errors.New("boom")
+		var attempts atomic.Int32
+		model := warmupModelFunc(func(_ context.Context, _ []string) ([][]float32, error) {
+			attempts.Add(1)
+			return nil, boom
+		})
+
+		ctrl := NewWarmupController(context.Background(), state, model, time.Second, discardLogger())
+		ctrl.StartStartup(context.Background(), WarmupRetryPolicy{
+			MaxAttempts: 3,
+			Backoff:     func(int) time.Duration { return 0 },
+		})
+
+		waitForCondition(t, func() bool { return attempts.Load() == 3 && !ctrl.InProgress() })
+		if !errors.Is(state.LastError(), boom) {
+			t.Fatalf("LastError = %v, want boom", state.LastError())
+		}
+		if state.IsReady() {
+			t.Fatal("state should not be ready after terminal warmup failure")
+		}
+	})
+
+	t.Run("zero_timeout_and_nil_ctx_do_not_panic_or_expire", func(t *testing.T) {
+		state := NewState()
+		model := warmupModelFunc(func(_ context.Context, _ []string) ([][]float32, error) {
+			return [][]float32{{1}}, nil
+		})
+		ctrl := NewWarmupController(context.Background(), state, model, 0, discardLogger())
+		if ran, err := ctrl.RunOnce(nil); ran || err != nil { //nolint:staticcheck // SA1012: intentionally exercising nil-ctx defensive guard
+			t.Fatalf("RunOnce(nil) = (%v, %v), want (false, nil)", ran, err)
+		}
+		ran, err := ctrl.RunOnce(context.Background())
+		if !ran || err != nil {
+			t.Fatalf("RunOnce(zero timeout) = (%v, %v), want (true, nil)", ran, err)
+		}
+		if !state.IsReady() {
+			t.Fatal("expected state ready after RunOnce with zero timeout")
+		}
+	})
+
+	t.Run("parent_cancel_does_not_overwrite_prior_last_error", func(t *testing.T) {
+		state := NewState()
+		priorErr := errors.New("tei unavailable")
+		state.SetWarmupError(priorErr)
+
+		started := make(chan struct{})
+		model := warmupModelFunc(func(ctx context.Context, _ []string) ([][]float32, error) {
+			close(started)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		ctrl := NewWarmupController(ctx, state, model, 5*time.Second, discardLogger())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = ctrl.RunOnce(ctx)
+		}()
+		<-started
+		cancel()
+		<-done
+
+		if !errors.Is(state.LastError(), priorErr) {
+			t.Fatalf("LastError = %v, want preserved %v", state.LastError(), priorErr)
+		}
+	})
+}

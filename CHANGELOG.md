@@ -10,27 +10,12 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 ### Added
 
 - Added root `Makefile` with single-command local CI gate (`make check` running `fmt`, `vet`, `lint`, `test`, and `vuln` with `-tags=go_json`, plus `test-full`, `bench`, and `docker-build`) and aligned `AGENTS.md` with GitNexus and `make check`.
-- Added in-binary `-healthcheck` (and `-healthcheck-url`) CLI mode in `api/main.go` with bounded 2s timeout, no-redirect transport, and `PORT`/`BIND_HOST` resolution.
+- Added in-binary `-healthcheck` (and `-healthcheck-url`) CLI mode in `api/main.go` with bounded 2s timeout, proxy-free transport, no-redirect client, and IPv4/IPv6 `PORT`/`BIND_HOST` resolution.
 
 ### Changed
 
-- Hardened `api/Dockerfile` to a shell-less non-root `FROM scratch` runtime image (`USER 65532:65532` with CA certificates, `HEALTHCHECK CMD ["/api", "-healthcheck"]`, ~14 MB vs ~72 MB), switched `docker-compose.yaml` `api` healthcheck to `["CMD", "/api", "-healthcheck"]` (preserving `127.0.0.1` loopback port bindings), and updated `.env` secret-loading instructions in `tools/verify_fd_v2_contract.py` and `CONTRIBUTING.md`.
+- Hardened `api/Dockerfile` to a shell-less non-root `FROM scratch` runtime image (`USER 65532:65532` with CA certificates, `HEALTHCHECK CMD ["/api", "-healthcheck"]`, `12.6 MB` vs `71.8 MB`), switched `docker-compose.yaml` `api` healthcheck to `["CMD", "/api", "-healthcheck"]` (preserving `127.0.0.1` loopback port bindings), and updated `.env` secret-loading instructions in `tools/verify_fd_v2_contract.py` and `CONTRIBUTING.md`.
 - Cleaned up residual Valkey/auth naming (`api/cache/valkey_binary_test.go`, removed empty `api/handlers/constants.go`, renamed `publicMetrics` to `metricsPath`, and corrected middleware ordering comments).
-
-### Fixed
-
-- Consolidated `/v1/embeddings` and `/v1/queue` request body-limit (`10 MiB`), JSON bind error mapping (`*http.MaxBytesError`, `*json.UnmarshalTypeError`), and payload validation (`1.2M` total-char cap, batch size, dimensions, encoding format, priority) into `api/handlers/embeddings_validation.go` shared by middleware and standalone handler paths.
-- Coordinated startup retry warmup, periodic recovery warmup, and manual `POST /warmup` through a single-flight, shutdown-cancellable `lifecycle.WarmupController` that cancels in-flight warmup immediately on `SIGTERM`/`SIGINT` before HTTP drain and prevents late failures from clobbering a ready state.
-- Fixed `CoalescingEmbedder` head-of-line blocking, `Close()` send-on-closed-channel panic, and per-batch timer leaks by switching to an idempotent `closeOnce`/`stopCh`/`runDone` shutdown protocol, bounded asynchronous batch dispatch, in-batch text deduplication, backend count validation, and `fd_coalesce_{batches_total,batch_size,dedup_saved_total}` Prometheus metrics.
-- Replaced hand-built OpenAPI 3.1 map assembly with an embedded `api/openapi/openapi.json` document covering all 19 server routes (adding `/embeddings/batch`, `/v1/cache/flush`, `/v1/cache/delete`, `/v1/queue`, and `/v1/queue/{id}`), `200`/`202` on `POST /warmup`, `text/html` on `GET /docs`, `If-None-Match`/`304`, and explicit `"security": []` overrides on the 6 public endpoints, guarded by an automated Gin/auth parity test.
-- Bound the `api` service port in `docker-compose.yaml` to loopback (`127.0.0.1:8000:8000`) so all three Compose-published endpoints (`api:8000`, `tei:30080`, `valkey:6379`) stay reachable only from the local host.
-- Enforced `middleware.LimitRequestBody()` on `POST /v1/cache/delete` and mapped `*http.MaxBytesError` to `413 payload_too_large` in `CacheHandler.Delete`, closing the body-limit gap on cache invalidation routes.
-- Upgraded `github.com/redis/go-redis/v9` from `v9.23.0` to `v9.24.1` and migrated L2 `FlushNamespace` and `Size` scan loops from deprecated `ScanIterator.Next`/`Val` to Go 1.23 native `ScanIterator.Vals(ctx)`.
-- Updated `.golangci.yml` to valid `golangci-lint` v2 schema (`linters.exclusions.rules` for `goconst` on `_test.go` and `errorlint` boolean keys, dropping the obsolete `gosec.exclusions` block so `G107`/`G304` remain enforced via per-call `//nolint:gosec`) verified via `golangci-lint config verify`.
-- Fixed `api/Dockerfile.tests` (with `api/Dockerfile.tests.dockerignore` so root `*_test.go` files stay in the test context) to run `go test -v -tags=go_json -short -count=1 ./...` directly on `golang:1.27.4-alpine` instead of invoking `go` inside a bare `alpine` runtime stage without the Go toolchain.
-
-### Changed
-
 - **Deterministic `/v1/embeddings` ETag streaming and TEI `base64` wire protocol.**
   - `POST /v1/embeddings` now computes a deterministic request-derived SHA-256 ETag from normalized inputs, dimensions, `encoding_format`, model ID, and active cache namespace, short-circuiting matching `If-None-Match` requests with `304 Not Modified` before cache/TEI work and streaming `200 OK` responses directly through `middleware.CacheHeaders` without buffering multi-MB payloads (`CacheHeaders` fallback buffering for `/info` is bounded at 64 KiB).
   - `TEIClient.Embed` now requests `encoding_format: "base64"` from TEI and decodes IEEE-754 little-endian float32 vectors directly from raw JSON tokens into exact-capacity 1024-d slices (~5× faster decode, ~52% fewer allocations on 32×1024 batches) with 16 MiB response / 64 KiB element caps, `NaN`/`±Inf` rejection, and JSON float-array fallback compatibility.
@@ -129,6 +114,16 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Fixed
 
+- Consolidated `/v1/embeddings` and `/v1/queue` request body-limit (`10 MiB`), JSON bind error mapping (`*http.MaxBytesError`, `*json.UnmarshalTypeError`), and payload validation (`1.2M` total-char cap, batch size, dimensions, encoding format, priority) into `api/handlers/embeddings_validation.go` shared by middleware and standalone handler paths.
+- Coordinated startup retry warmup, periodic recovery warmup, and manual `POST /warmup` through a single-flight, shutdown-cancellable `lifecycle.WarmupController` that cancels in-flight warmup immediately on `SIGTERM`/`SIGINT` before HTTP drain and atomically prevents late failures from clobbering a ready state.
+- Fixed IPv6 `BIND_HOST` handling in `api/main.go` (`net.JoinHostPort` for both HTTP listener and `-healthcheck` resolution).
+- Fixed `CoalescingEmbedder` head-of-line blocking, `Close()` send-on-closed-channel panic, and per-batch timer leaks by switching to an idempotent `closeOnce`/`stopCh`/`runDone` shutdown protocol, bounded asynchronous batch dispatch, in-batch text deduplication, backend count validation, and `fd_coalesce_{batches_total,batch_size,dedup_saved_total}` Prometheus metrics.
+- Replaced hand-built OpenAPI 3.1 map assembly with an embedded `api/openapi/openapi.json` document covering all 19 server routes (adding `/embeddings/batch`, `/v1/cache/flush`, `/v1/cache/delete`, `/v1/queue`, and `/v1/queue/{id}`), `200`/`202` on `POST /warmup`, `text/html` on `GET /docs`, `If-None-Match`/`304`, and explicit `"security": []` overrides on the 6 public endpoints, guarded by an automated Gin/auth parity test.
+- Bound the `api` service port in `docker-compose.yaml` to loopback (`127.0.0.1:8000:8000`) so all three Compose-published endpoints (`api:8000`, `tei:30080`, `valkey:6379`) stay reachable only from the local host.
+- Enforced `middleware.LimitRequestBody()` on `POST /v1/cache/delete` and mapped `*http.MaxBytesError` to `413 payload_too_large` in `CacheHandler.Delete`, closing the body-limit gap on cache invalidation routes.
+- Upgraded `github.com/redis/go-redis/v9` from `v9.23.0` to `v9.24.1` and migrated L2 `FlushNamespace` and `Size` scan loops from deprecated `ScanIterator.Next`/`Val` to Go 1.23 native `ScanIterator.Vals(ctx)`.
+- Updated `.golangci.yml` to valid `golangci-lint` v2 schema (`linters.exclusions.rules` for `goconst` on `_test.go` and `errorlint` boolean keys, dropping the obsolete `gosec.exclusions` block so `G107`/`G304` remain enforced via per-call `//nolint:gosec`) verified via `golangci-lint config verify`.
+- Fixed `api/Dockerfile.tests` (with `api/Dockerfile.tests.dockerignore` so root `*_test.go` files stay in the test context) to run `go test -v -tags=go_json -short -count=1 ./...` directly on `golang:1.27.4-alpine` instead of invoking `go` inside a bare `alpine` runtime stage without the Go toolchain.
 - **Strict TEI response validation and error/fill observability.** `TEIClient`
   now rejects wrong vector counts and non-1024 vector dimensions as
   non-retriable `model_mismatch` errors, pre-allocates exact 1024-capacity

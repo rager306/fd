@@ -17,6 +17,7 @@ var ErrDrainTimeout = errors.New("lifecycle drain timeout")
 // State tracks fd process lifecycle: warmup completion, shutdown mode,
 // in-flight request count, and the last warmup/runtime error.
 type State struct {
+	warmupMu        sync.Mutex
 	warmupDone      atomic.Bool
 	shuttingDown    atomic.Bool
 	inflight        sync.WaitGroup
@@ -55,8 +56,23 @@ func FromContext(ctx context.Context) (*State, bool) {
 
 // MarkWarmupDone marks model warmup as completed and clears any previous error.
 func (s *State) MarkWarmupDone() {
+	s.warmupMu.Lock()
+	defer s.warmupMu.Unlock()
 	s.SetLastError(nil)
 	s.warmupDone.Store(true)
+}
+
+// SetWarmupError records a warmup failure only while warmup has not yet
+// succeeded and shutdown has not started. Serializing with MarkWarmupDone
+// prevents a late failure from clobbering a ready state.
+func (s *State) SetWarmupError(err error) bool {
+	s.warmupMu.Lock()
+	defer s.warmupMu.Unlock()
+	if s.warmupDone.Load() || s.shuttingDown.Load() {
+		return false
+	}
+	s.SetLastError(err)
+	return true
 }
 
 // IsWarmupDone reports whether model warmup has completed successfully.

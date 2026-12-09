@@ -52,13 +52,6 @@ func NewWarmupController(
 	}
 }
 
-func (c *WarmupController) processContext() context.Context {
-	if c.baseCtx != nil {
-		return c.baseCtx
-	}
-	return context.Background()
-}
-
 // State returns the lifecycle state observed and updated by the controller.
 func (c *WarmupController) State() *State {
 	if c == nil {
@@ -78,7 +71,7 @@ func (c *WarmupController) InProgress() bool {
 // when skipped (already warm, shutting down, cancelled, or another attempt is
 // active); callers must not interpret (false, nil) as warmup success.
 func (c *WarmupController) RunOnce(ctx context.Context) (ran bool, err error) {
-	if c == nil || c.state == nil || c.model == nil {
+	if c == nil || c.state == nil || c.model == nil || ctx == nil {
 		return false, nil
 	}
 	if c.state.IsWarmupDone() || c.state.IsShuttingDown() {
@@ -102,7 +95,10 @@ func (c *WarmupController) TriggerAsync() bool {
 	if c == nil || c.state == nil || c.model == nil {
 		return false
 	}
-	baseCtx := c.processContext()
+	baseCtx := c.baseCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
 	if c.state.IsWarmupDone() || c.state.IsShuttingDown() || baseCtx.Err() != nil {
 		return false
 	}
@@ -125,16 +121,20 @@ func (c *WarmupController) runAttemptLocked(ctx context.Context) (ran bool, err 
 		return false, ctx.Err()
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
+	callCtx := ctx
+	if c.timeout > 0 {
+		var cancel context.CancelFunc
+		callCtx, cancel = context.WithTimeout(ctx, c.timeout)
+		defer cancel()
+	}
 
 	err = PreWarm(callCtx, c.model)
 	if err == nil {
 		c.state.MarkWarmupDone()
 		return true, nil
 	}
-	if !c.state.IsWarmupDone() && !c.state.IsShuttingDown() {
-		c.state.SetLastError(err)
+	if ctx.Err() == nil {
+		c.state.SetWarmupError(err)
 	}
 	return true, err
 }
@@ -147,7 +147,7 @@ func (c *WarmupController) shouldStop(ctx context.Context) bool {
 // this controller. The in-flight guard is held only during PreWarm attempts,
 // allowing manual POST /warmup calls during retry backoff sleeps.
 func (c *WarmupController) StartStartup(ctx context.Context, policy WarmupRetryPolicy) {
-	if c == nil || c.state == nil || c.model == nil {
+	if c == nil || c.state == nil || c.model == nil || ctx == nil {
 		return
 	}
 	if policy.MaxAttempts < 1 {
@@ -187,6 +187,9 @@ func (c *WarmupController) runStartupLoop(ctx context.Context, policy WarmupRetr
 			c.logger.Info("model warmup done", "attempt", attempt, "latency_ms", time.Since(started).Milliseconds())
 			return
 		}
+		if c.shouldStop(ctx) {
+			return
+		}
 
 		lastErr = err
 		c.logger.Warn("model warmup attempt failed",
@@ -212,7 +215,7 @@ func (c *WarmupController) runStartupLoop(ctx context.Context, policy WarmupRetr
 // this controller. It exits cleanly on ctx cancellation, warmup completion,
 // or service shutdown.
 func (c *WarmupController) StartRecovery(ctx context.Context, interval time.Duration, enabled bool) {
-	if c == nil {
+	if c == nil || ctx == nil {
 		return
 	}
 	if !enabled {
@@ -275,6 +278,10 @@ func (c *WarmupController) runRecoveryLoop(ctx context.Context, interval time.Du
 				"latency_ms", latencyMs,
 				"elapsed_ms", time.Since(started).Milliseconds(),
 			)
+			return
+		}
+		if reason, stop := c.recoveryStopReason(ctx, true); stop {
+			c.logRecoveryStopped(reason, attempt, started)
 			return
 		}
 

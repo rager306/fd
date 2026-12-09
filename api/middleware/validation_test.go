@@ -34,7 +34,7 @@ func TestLimitRequestBodyRejectsDeclaredOversizeBeforeDownstream(t *testing.T) {
 	})
 
 	req := httptest.NewRequest(http.MethodPost, "/batch", strings.NewReader(`{"inputs":["ok"]}`))
-	req.ContentLength = maxRequestBodyBytes + 1
+	req.ContentLength = handlers.MaxRequestBodyBytes + 1
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
@@ -292,7 +292,7 @@ func TestValidationPayloadTooLarge(t *testing.T) {
 	// truncated reader so the error is deterministic.
 	big := bytes.Repeat([]byte("x"), 100) // actual body is small
 	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", bytes.NewReader(big))
-	req.ContentLength = int64(maxRequestBodyBytes + 1) // declared as oversized
+	req.ContentLength = int64(handlers.MaxRequestBodyBytes + 1) // declared as oversized
 	req.Header.Set("Content-Type", "application/json")
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
@@ -343,7 +343,7 @@ func TestValidationChunkedOversizePayloadReturns413(t *testing.T) {
 	body := &repeatingByteReader{
 		prefix:   []byte(`{"input":"`),
 		fillByte: 'a',
-		fillRem:  maxRequestBodyBytes + 1024,
+		fillRem:  handlers.MaxRequestBodyBytes + 1024,
 		suffix:   []byte(`"}`),
 	}
 	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", body)
@@ -433,7 +433,7 @@ func TestBatchHandlersChunkedOversizeAndBindErrorEnvelopes(t *testing.T) {
 			body := &repeatingByteReader{
 				prefix:   []byte(tc.prefix),
 				fillByte: 'a',
-				fillRem:  maxRequestBodyBytes + 1024,
+				fillRem:  handlers.MaxRequestBodyBytes + 1024,
 				suffix:   []byte(tc.suffix),
 			}
 			req := httptest.NewRequest(http.MethodPost, tc.path, body)
@@ -474,7 +474,7 @@ func TestCacheDeleteChunkedOversizeAndBindErrorEnvelopes(t *testing.T) {
 
 	t.Run("declared_oversize", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, testCacheDeletePath, strings.NewReader(`{"input":"ok"}`))
-		req.ContentLength = maxRequestBodyBytes + 1
+		req.ContentLength = handlers.MaxRequestBodyBytes + 1
 		req.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
@@ -485,7 +485,7 @@ func TestCacheDeleteChunkedOversizeAndBindErrorEnvelopes(t *testing.T) {
 		body := &repeatingByteReader{
 			prefix:   []byte(`{"input":"`),
 			fillByte: 'a',
-			fillRem:  maxRequestBodyBytes + 1024,
+			fillRem:  handlers.MaxRequestBodyBytes + 1024,
 			suffix:   []byte(`"}`),
 		}
 		req := httptest.NewRequest(http.MethodPost, testCacheDeletePath, body)

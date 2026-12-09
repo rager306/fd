@@ -22,11 +22,6 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const (
-	// maxRequestBodyBytes aliases handlers.MaxRequestBodyBytes for package tests.
-	maxRequestBodyBytes = handlers.MaxRequestBodyBytes
-)
-
 // ValidateEmbeddingsRequest is a gin middleware that enforces the 10 MiB body
 // cap, binds JSON into embed.EmbeddingsRequest, validates input count,
 // aggregate input length, dimensions, encoding_format, and priority via the

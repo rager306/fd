@@ -48,84 +48,6 @@ func (f warmupModelFunc) Embed(ctx context.Context, texts []string) ([][]float32
 	return f(ctx, texts)
 }
 
-func TestStartModelWarmupMarksStateReady(t *testing.T) {
-	state := lifecycle.NewState()
-	model := warmupModelFunc(func(_ context.Context, _ []string) ([][]float32, error) {
-		return [][]float32{{1}}, nil
-	})
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-
-	startModelWarmup(logger, state, model, time.Second)
-	waitForCondition(t, state.IsReady)
-}
-
-func TestStartModelWarmupStoresError(t *testing.T) {
-	state := lifecycle.NewState()
-	boom := errors.New("boom")
-	model := warmupModelFunc(func(_ context.Context, _ []string) ([][]float32, error) {
-		return nil, boom
-	})
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-
-	startModelWarmup(logger, state, model, time.Second)
-	waitForCondition(t, func() bool {
-		return errors.Is(state.LastError(), boom)
-	})
-	if state.IsReady() {
-		t.Fatal("state should not be ready after warmup failure")
-	}
-}
-
-func TestStartModelWarmupRetriesAndMarksReady(t *testing.T) {
-	state := lifecycle.NewState()
-	boom := errors.New("boom")
-	var attempts atomic.Int32
-	model := warmupModelFunc(func(_ context.Context, _ []string) ([][]float32, error) {
-		if attempts.Add(1) == 1 {
-			return nil, boom
-		}
-		return [][]float32{{1}}, nil
-	})
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-
-	startModelWarmupWithPolicy(logger, state, model, time.Second, warmupRetryPolicy{
-		maxAttempts: 3,
-		backoff:     func(int) time.Duration { return 0 },
-	})
-
-	waitForCondition(t, state.IsReady)
-	if attempts.Load() != 2 {
-		t.Fatalf("attempts = %d, want 2", attempts.Load())
-	}
-	if err := state.LastError(); err != nil {
-		t.Fatalf("LastError after successful retry = %v, want nil", err)
-	}
-}
-
-func TestStartModelWarmupRecordsTerminalErrorAfterMaxAttempts(t *testing.T) {
-	state := lifecycle.NewState()
-	boom := errors.New("boom")
-	var attempts atomic.Int32
-	model := warmupModelFunc(func(_ context.Context, _ []string) ([][]float32, error) {
-		attempts.Add(1)
-		return nil, boom
-	})
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-
-	startModelWarmupWithPolicy(logger, state, model, time.Second, warmupRetryPolicy{
-		maxAttempts: 3,
-		backoff:     func(int) time.Duration { return 0 },
-	})
-
-	waitForCondition(t, func() bool { return attempts.Load() == 3 })
-	if !errors.Is(state.LastError(), boom) {
-		t.Fatalf("LastError = %v, want boom", state.LastError())
-	}
-	if state.IsReady() {
-		t.Fatal("state should not be ready after terminal warmup failure")
-	}
-}
-
 func TestReportHTTPServerErrorIgnoresWrappedServerClosed(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	shutdownCh := make(chan os.Signal, 1)
@@ -376,11 +298,11 @@ func TestEmbeddingRuntimeConfigHealthReturnsSafeTEIMetadata(t *testing.T) {
 
 func TestWarmupRetryPolicyFromEnvDefaultsTo5(t *testing.T) {
 	policy := warmupRetryPolicyFromEnv()
-	if policy.maxAttempts != 5 {
-		t.Fatalf("maxAttempts = %d, want 5", policy.maxAttempts)
+	if policy.MaxAttempts != 5 {
+		t.Fatalf("MaxAttempts = %d, want 5", policy.MaxAttempts)
 	}
-	if policy.backoff(1) != 5*time.Second {
-		t.Fatalf("backoff(1) = %s, want 5s", policy.backoff(1))
+	if policy.Backoff(1) != 5*time.Second {
+		t.Fatalf("Backoff(1) = %s, want 5s", policy.Backoff(1))
 	}
 }
 
@@ -799,6 +721,27 @@ func TestParseCLIArgs(t *testing.T) {
 	if _, err := parseCLIArgs([]string{"positional"}); err == nil {
 		t.Fatal("expected error for positional argument")
 	}
+	if _, err := parseCLIArgs([]string{"-healthcheck-url", "http://127.0.0.1:8000/health"}); err == nil {
+		t.Fatal("expected error when -healthcheck-url is passed without -healthcheck")
+	}
+}
+
+func TestResolveListenAddrHandlesIPv4AndIPv6(t *testing.T) {
+	cases := []struct {
+		bindHost string
+		port     string
+		want     string
+	}{
+		{"0.0.0.0", "8000", "0.0.0.0:8000"},
+		{"::1", "9090", "[::1]:9090"},
+		{"[::1]", "9090", "[::1]:9090"},
+		{"::", "8000", "[::]:8000"},
+	}
+	for _, tc := range cases {
+		if got := resolveListenAddr(tc.bindHost, tc.port); got != tc.want {
+			t.Fatalf("resolveListenAddr(%q, %q) = %q, want %q", tc.bindHost, tc.port, got, tc.want)
+		}
+	}
 }
 
 func TestResolveHealthcheckURL(t *testing.T) {
@@ -814,22 +757,29 @@ func TestResolveHealthcheckURL(t *testing.T) {
 		}
 	})
 
-	t.Run("custom_port_and_ipv6_loopback", func(t *testing.T) {
+	t.Run("ipv6_wildcard_and_bracketed_loopback", func(t *testing.T) {
 		t.Setenv("PORT", "9090")
-		t.Setenv("BIND_HOST", "::1")
+		t.Setenv("BIND_HOST", "::")
 		got, err := resolveHealthcheckURL("")
-		if err != nil {
-			t.Fatalf("resolveHealthcheckURL: %v", err)
+		if err != nil || got != "http://[::1]:9090/health" {
+			t.Fatalf("ipv6 wildcard = (%q, %v), want http://[::1]:9090/health", got, err)
 		}
-		if got != "http://[::1]:9090/health" {
-			t.Fatalf("url = %q, want http://[::1]:9090/health", got)
+		t.Setenv("BIND_HOST", "[::1]")
+		got, err = resolveHealthcheckURL("")
+		if err != nil || got != "http://[::1]:9090/health" {
+			t.Fatalf("bracketed ipv6 = (%q, %v), want http://[::1]:9090/health", got, err)
 		}
 	})
 
-	t.Run("invalid_port", func(t *testing.T) {
+	t.Run("invalid_port_and_bind_host", func(t *testing.T) {
 		t.Setenv("PORT", "70000")
 		if _, err := resolveHealthcheckURL(""); err == nil {
 			t.Fatal("expected error for out-of-range PORT")
+		}
+		t.Setenv("PORT", "8000")
+		t.Setenv("BIND_HOST", "127.0.0.1/evil")
+		if _, err := resolveHealthcheckURL(""); err == nil {
+			t.Fatal("expected error for malformed BIND_HOST")
 		}
 	})
 
@@ -838,8 +788,14 @@ func TestResolveHealthcheckURL(t *testing.T) {
 		if err != nil || got != "http://127.0.0.1:8123/health" {
 			t.Fatalf("override = (%q, %v)", got, err)
 		}
-		if _, err := resolveHealthcheckURL("file:///etc/passwd"); err == nil {
-			t.Fatal("expected error for non-http scheme")
+		for _, bad := range []string{
+			"file:///etc/passwd",
+			"http://:8000/health",
+			"http://user:pass@127.0.0.1:8000/health",
+		} {
+			if _, err := resolveHealthcheckURL(bad); err == nil {
+				t.Fatalf("expected error for invalid probe url %q", bad)
+			}
 		}
 	})
 }

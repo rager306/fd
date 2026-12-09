@@ -65,14 +65,19 @@ func BindAndValidateEmbeddingsRequest(c *gin.Context) (*embed.EmbeddingsRequest,
 
 // ValidatedEmbeddingsRequest returns the request validated by
 // middleware.ValidateEmbeddingsRequest when present, or runs the identical
-// BindAndValidateEmbeddingsRequest path inline for standalone handler mounts.
+// BindAndValidateEmbeddingsRequest path inline for standalone handler mounts
+// and caches the validated request in the Gin context.
 func ValidatedEmbeddingsRequest(c *gin.Context) (*embed.EmbeddingsRequest, bool) {
 	if v, ok := c.Get(ContextKeyValidatedRequest); ok {
-		if req, ok := v.(*embed.EmbeddingsRequest); ok {
+		if req, ok := v.(*embed.EmbeddingsRequest); ok && req != nil {
 			return req, true
 		}
 	}
-	return BindAndValidateEmbeddingsRequest(c)
+	req, ok := BindAndValidateEmbeddingsRequest(c)
+	if ok {
+		c.Set(ContextKeyValidatedRequest, req)
+	}
+	return req, ok
 }
 
 func handleEmbeddingsBindError(c *gin.Context, err error) {

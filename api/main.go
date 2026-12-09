@@ -207,54 +207,25 @@ func newHTTPServer(addr string, handler http.Handler) *http.Server {
 	}
 }
 
-type warmupRetryPolicy struct {
-	maxAttempts int
-	backoff     func(attempt int) time.Duration
-}
-
-func defaultWarmupRetryPolicy() warmupRetryPolicy {
-	return warmupRetryPolicy{
-		maxAttempts: 3,
-		backoff: func(attempt int) time.Duration {
-			return 2 * time.Second << max(attempt-1, 0)
-		},
-	}
-}
-
 // warmupRetryPolicyFromEnv builds the startup warmup retry policy from
-// environment. This expands the startup window over the legacy
-// defaultWarmupRetryPolicy so fd-api survives a slow TEI startup (CPU BERT
-// load ~15-20s) without operator intervention. Backoff is a fixed interval
-// rather than exponential: the legacy doubling backoff (2s,4s,8s) blew past
-// the TEI load window and looked like a hang in logs.
+// environment so fd-api survives a slow TEI startup (CPU BERT load ~15-20s)
+// without operator intervention.
 //
 // Env knobs (all safe to leave unset):
 //
 //	FD_WARMUP_START_MAX_ATTEMPTS  default 5   (>=1, clamped)
 //	FD_WARMUP_START_BACKOFF_SEC   default 5   (>=0, 0 disables backoff)
-func warmupRetryPolicyFromEnv() warmupRetryPolicy {
+func warmupRetryPolicyFromEnv() lifecycle.WarmupRetryPolicy {
 	maxAttempts := envutil.Int("FD_WARMUP_START_MAX_ATTEMPTS", 5)
 	if maxAttempts < 1 {
 		maxAttempts = 1
 	}
 	backoffSeconds := envutil.Int("FD_WARMUP_START_BACKOFF_SEC", 5)
 	backoff := time.Duration(backoffSeconds) * time.Second
-	return warmupRetryPolicy{
-		maxAttempts: maxAttempts,
-		backoff:     func(int) time.Duration { return backoff },
+	return lifecycle.WarmupRetryPolicy{
+		MaxAttempts: maxAttempts,
+		Backoff:     func(int) time.Duration { return backoff },
 	}
-}
-
-func startModelWarmup(logger *slog.Logger, state *lifecycle.State, model embed.Embedder, timeout time.Duration) {
-	startModelWarmupWithPolicy(logger, state, model, timeout, defaultWarmupRetryPolicy())
-}
-
-func startModelWarmupWithPolicy(logger *slog.Logger, state *lifecycle.State, model embed.Embedder, timeout time.Duration, policy warmupRetryPolicy) {
-	ctrl := lifecycle.NewWarmupController(context.Background(), state, model, timeout, logger)
-	ctrl.StartStartup(context.Background(), lifecycle.WarmupRetryPolicy{
-		MaxAttempts: policy.maxAttempts,
-		Backoff:     policy.backoff,
-	})
 }
 
 // healthParams groups the inputs needed to build the deep /health handler.
@@ -676,7 +647,7 @@ func run() error {
 	})
 	defer stopQueue()
 
-	addr := bindHost + ":" + port
+	addr := resolveListenAddr(bindHost, port)
 	srv := newHTTPServer(addr, r)
 
 	sigCh := make(chan os.Signal, 1)
@@ -686,13 +657,10 @@ func run() error {
 
 	warmupPolicy := warmupRetryPolicyFromEnv()
 	logger.Info("model warmup policy",
-		"max_attempts", warmupPolicy.maxAttempts,
-		"backoff", warmupPolicy.backoff(1).String(),
+		"max_attempts", warmupPolicy.MaxAttempts,
+		"backoff", warmupPolicy.Backoff(1).String(),
 	)
-	warmupCtrl.StartStartup(warmupCtx, lifecycle.WarmupRetryPolicy{
-		MaxAttempts: warmupPolicy.maxAttempts,
-		Backoff:     warmupPolicy.backoff,
-	})
+	warmupCtrl.StartStartup(warmupCtx, warmupPolicy)
 
 	// Background warmup recovery coordinated with startup and manual POST /warmup
 	// behind warmupCtrl; cancelled immediately on shutdown signal before HTTP drain.
@@ -705,6 +673,7 @@ func run() error {
 	warmupCtrl.StartRecovery(warmupCtx, recoveryInterval, recoveryEnabled)
 
 	sig := <-sigCh
+	lifecycleState.BeginShutdown()
 	warmupCancel()
 	if err := lifecycle.GracefulShutdown(
 		context.Background(),
@@ -718,6 +687,11 @@ func run() error {
 		return err
 	}
 	return nil
+}
+
+func resolveListenAddr(bindHost, port string) string {
+	host := strings.Trim(strings.TrimSpace(bindHost), "[]")
+	return net.JoinHostPort(host, strings.TrimSpace(port))
 }
 
 type cliOptions struct {
@@ -738,6 +712,9 @@ func parseCLIArgs(args []string) (cliOptions, error) {
 	if fs.NArg() > 0 {
 		return cliOptions{}, fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
 	}
+	if strings.TrimSpace(opts.healthcheckURL) != "" && !opts.healthcheck {
+		return cliOptions{}, errors.New("-healthcheck-url requires -healthcheck")
+	}
 	return opts, nil
 }
 
@@ -752,12 +729,17 @@ func resolveHealthcheckURL(override string) (string, error) {
 		return "", fmt.Errorf("invalid PORT %q for healthcheck", portStr)
 	}
 
-	host := strings.TrimSpace(getEnv("BIND_HOST", "127.0.0.1"))
-	switch host {
-	case "", "0.0.0.0", "::":
-		host = "127.0.0.1"
+	host := strings.Trim(strings.TrimSpace(getEnv("BIND_HOST", "127.0.0.1")), "[]")
+	if strings.ContainsAny(host, "/@?#") {
+		return "", fmt.Errorf("invalid BIND_HOST %q for healthcheck", host)
 	}
-	return "http://" + net.JoinHostPort(host, strconv.Itoa(port)) + "/health", nil
+	switch host {
+	case "", "0.0.0.0":
+		host = "127.0.0.1"
+	case "::":
+		host = "::1"
+	}
+	return validateProbeURL("http://" + net.JoinHostPort(host, strconv.Itoa(port)) + "/health")
 }
 
 func validateProbeURL(raw string) (string, error) {
@@ -765,8 +747,8 @@ func validateProbeURL(raw string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("invalid healthcheck url: %w", err)
 	}
-	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", fmt.Errorf("healthcheck url must use http or https with a host")
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Opaque != "" {
+		return "", fmt.Errorf("healthcheck url must use http or https with a host and no credentials")
 	}
 	return u.String(), nil
 }
@@ -779,6 +761,10 @@ func runHealthcheck(ctx context.Context, rawURL string, client *http.Client) err
 	if client == nil {
 		client = &http.Client{
 			Timeout: defaultHealthcheckTimeout,
+			Transport: &http.Transport{
+				Proxy:             nil,
+				DisableKeepAlives: true,
+			},
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
