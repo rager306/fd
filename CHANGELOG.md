@@ -14,6 +14,16 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Changed
 
+- **32-shard `LocalCache` with batched `GetMany`/`SetMany` and O(1) `RateLimiter` LRU.**
+  - Sharded `cache.LocalCache` across 32 cache-line-padded LRU shards keyed by digest byte 0 (collapsing to 1 shard for small budgets `<1024` entries or `<1 MiB` to preserve exact LRU semantics), stored `evictionObserver` atomically, added zero-allocation stack-grouped `GetMany`/`getManyInto` and batched `SetMany` with per-entry `jitteredTTL` computed outside shard locks, and swept expired entries one shard at a time instead of under one global lock.
+  - Replaced `O(N)` full-map scans in `middleware.RateLimiter` with a `container/list` `O(1)` LRU (`MoveToFront` on every hit, `O(expired)` tail prune, `O(1)` oldest eviction), clamped negative clock steps, and fixed `UserRateLimit(enabled, 0)` to fall back to `defaultUserRateLimitRPM` (`1000`).
+  - A/B/B2 Go benchmarks (`-tags=go_json -benchmem -benchtime=500ms -count=6`, Go `1.26.11`, AMD EPYC 14-core):
+    - `BenchmarkRateLimiterChurn10K`: `755.0 µs/op` (`705–806 µs`) → `0.75 µs/op` / `0.73 µs/op` (~1,000× faster; `32 → 96 B/op`, `1 → 2 allocs/op`).
+    - `BenchmarkLocalCacheGetSetParallel`: `394.8 ns/op` (`364–463 ns`) → `197.2 ns/op` / `237.1 ns/op` (~1.7–2.0× faster; `0 B/op`, `0 allocs/op`).
+    - `BenchmarkTieredCacheGetManyIfPresent_L1HitShort`: `156.7 µs/op` (`87–298 µs`) → `64.1 µs/op` / `85.5 µs/op` (~1.8–2.4× faster; `24,576 B/op`, `11 allocs/op`).
+    - `BenchmarkTieredCacheGetManyIfPresentParallel`: `57.2 µs/op` (`47–69 µs`) → `20.3 µs/op` / `48.9 µs/op` (`12,864 B/op`, `11 allocs/op`).
+    - Single-thread `BenchmarkLocalCacheGetHit`: `125.8 ns/op` → `129.8 / 132.8 ns/op` (within noise; `0 B/op`, `0 allocs/op`); `BenchmarkLocalCacheSet`: `172.8 ns/op` → `192.1 / 197.8 ns/op` (+~20 ns for shard dispatch; `0 B/op`, `0 allocs/op`).
+    - `BenchmarkTieredCacheGetManyIfPresent_L1HitLegalArticle8KB` (`260.0 → 230.0 / 244.2 µs/op`, `6,412 B/op`, `10 allocs/op`) and `BenchmarkBatchOrchestration_PartialHit128` (`416.8 → 268.0 / 464.5 µs/op`, `179.8 KB/op`, `66 allocs/op`) stayed within or improved over baseline with zero extra allocations.
 - Hardened `api/Dockerfile` to a shell-less non-root `FROM scratch` runtime image (`USER 65532:65532` with CA certificates, `HEALTHCHECK CMD ["/api", "-healthcheck"]`, `12.6 MB` vs `71.8 MB`), switched `docker-compose.yaml` `api` healthcheck to `["CMD", "/api", "-healthcheck"]` (preserving `127.0.0.1` loopback port bindings), and updated `.env` secret-loading instructions in `tools/verify_fd_v2_contract.py` and `CONTRIBUTING.md`.
 - Cleaned up residual Valkey/auth naming (`api/cache/valkey_binary_test.go`, removed empty `api/handlers/constants.go`, renamed `publicMetrics` to `metricsPath`, and corrected middleware ordering comments).
 - **Deterministic `/v1/embeddings` ETag streaming and TEI `base64` wire protocol.**
@@ -114,6 +124,9 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Fixed
 
+- Fixed `lifecycle.State.WaitDrain` goroutine leak on timeout/`timeout <= 0` and `sync.WaitGroup` Add/Wait race by tracking in-flight requests with a mutex-guarded counter and lazy close-on-zero `drainCh` (keeping `InFlightCount()` lock-free), added `WarmupController.Wait(ctx)` with a mutex-guarded `stopped` flag to join warmup goroutines on shutdown, deferred `signal.Stop`, and returned fatal HTTP listener errors from `runServer` so `main()` exits non-zero instead of `0`.
+- Fixed `queue.ResultStore` phantom vector byte retention on `StatusFailed` completions (releasing reserved vector bytes down to stored error length on both failure branches), replaced `O(N)` full-map expiry scans with a completion-ordered `O(expired)` FIFO list unlinked inside `removeLocked`, and joined `evictLoop` deterministically in `Close()`.
+- Bounded `request.user` to `MaxUserIDChars = 256` bytes (`413 input_too_long`, `param: "user"`) in `api/handlers/embeddings_validation.go`, and hardened `observability.TraceStore` to allocate zero backing slice and take no locks when disabled, exclude probe/metrics/trace paths (`/live`, `/ready`, `/health`, `/v1/healthcheck`, `/metrics`, `/v1/traces`), and UTF-8-safely truncate + clone `RequestID` (`<=128` B) and `Path` (`<=256` B).
 - Consolidated `/v1/embeddings` and `/v1/queue` request body-limit (`10 MiB`), JSON bind error mapping (`*http.MaxBytesError`, `*json.UnmarshalTypeError`), and payload validation (`1.2M` total-char cap, batch size, dimensions, encoding format, priority) into `api/handlers/embeddings_validation.go` shared by middleware and standalone handler paths.
 - Coordinated startup retry warmup, periodic recovery warmup, and manual `POST /warmup` through a single-flight, shutdown-cancellable `lifecycle.WarmupController` that cancels in-flight warmup immediately on `SIGTERM`/`SIGINT` before HTTP drain and atomically prevents late failures from clobbering a ready state.
 - Fixed IPv6 `BIND_HOST` handling in `api/main.go` (`net.JoinHostPort` for both HTTP listener and `-healthcheck` resolution).
