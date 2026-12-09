@@ -256,7 +256,7 @@ Variables are read at startup. `.env.example` lists the local compose values; th
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error`; JSON logs to stdout. |
 | `GIN_MODE` | unset | Compose pins `release`; `debug` enables Gin debug output. |
 | `FD_HTTP_READ_TIMEOUT` | `35s` | Read deadline: 30s handler budget + 5s body margin. |
-| `FD_HTTP_WRITE_TIMEOUT` | `75s` | Write deadline: 35s read + 30s handler + 10s response margin. |
+| `FD_HTTP_WRITE_TIMEOUT` | `165s` | Write deadline: 35s read + 120s batch handler + 10s response margin. |
 | `FD_HTTP_IDLE_TIMEOUT` | `75s` | Keep-alive idle timeout. |
 
 Zero, negative, or unparseable values for any of the three deadlines fall back to the default. `ReadHeaderTimeout` is fixed at 10s. fd does not set `GOMAXPROCS`: the runtime sizes itself from the container CPU limit, and the resolved value is logged as `gomaxprocs`. The TEI HTTP client has a 30s timeout.
@@ -318,7 +318,7 @@ TEI starts from the local snapshot path shown in [Quick Start](#quick-start), no
 
 ### Health, readiness, and warmup recovery
 
-`/health` returns lifecycle state, the runtime block, in-flight counts, and cheap TEI and Redis reachability probes with a 750ms budget. It does not run inference. `/health` is `503` with `status: degraded` while warming up and `status: down` during shutdown; `last_error` keeps the latest failure visible. `/ready` is `200` only after warmup.
+`/health` returns lifecycle state, the runtime block, in-flight counts, and concurrent lightweight TEI and Redis reachability probes with a shared 750ms budget. It does not run inference. `/health` is `503` with `status: degraded` while warming up and `status: down` during shutdown; `last_error` keeps the latest failure visible. `/ready` is `200` only after warmup.
 
 The `runtime` block reports `backend`, `model`, `dimensions`, `production_default`, and `cache_namespace`:
 
@@ -343,19 +343,19 @@ docker compose build --no-cache api
 docker compose up -d api
 ```
 
-Logs are structured JSON on stdout; request bodies and secrets are never logged. `docker compose up -d --force-recreate api` re-reads `.env`: if the file is missing or `FD_API_KEY` is empty, protected routes start returning `401`, so verify the key after a recreate. Never commit the key. The override publishes Redis only on `127.0.0.1:6379`; L2 survives API restarts in the `redis_data` volume.
+Logs are structured JSON on stdout; request bodies and secrets are never logged. `docker compose up -d --force-recreate api` re-reads `.env`: if the file is missing or `FD_API_KEY` is empty, protected routes start returning `401`, so verify the key after a recreate. Never commit the key. Compose publishes TEI only on `127.0.0.1:30080` and the override publishes Redis only on `127.0.0.1:6379`; L2 survives API restarts in the `redis_data` volume.
 
 ### Metrics
 
 `GET /metrics` returns Prometheus text and is protected by the API key. The series are:
 
-- HTTP: `fd_requests_total{status="success|error|timeout"}`, `fd_request_duration_seconds`, `fd_batch_size`, `fd_errors_total{code}`.
-- Lifecycle: `fd_model_loaded`, `fd_in_flight_requests`, `fd_in_flight_capacity`.
+- HTTP: `fd_requests_total{status="success|error|timeout"}`, `fd_request_duration_seconds`, `fd_batch_size` (buckets through 128), `fd_errors_total{code}`.
+- Lifecycle: `fd_model_loaded` (derived from lifecycle readiness at scrape time), `fd_in_flight_requests`, `fd_in_flight_capacity`.
 - Cache: `fd_cache_hits_total{result="hit|miss",tier="l1|l2|miss|all"}`, `fd_cache_entries{tier}`, `fd_cache_memory_bytes{tier}`, `fd_cache_lookup_duration_seconds`, `fd_cache_evictions_total` (capacity evictions only, not TTL expiry).
 - TEI: `fd_tei_request_duration_seconds`, `fd_tei_requests_in_flight`, `fd_tei_errors_total{reason="timeout|http_error|circuit_open|model_mismatch|transport"}`, `fd_tei_batch_fill_ratio`.
 - Queue: `fd_queue_depth` (sampled at scrape time from the channel buffer), `fd_queue_drain_total`, `fd_queue_submit_total{result="accepted|rejected"}`, `fd_queue_batch_size` (items per worker batch cycle), `fd_queue_process_duration_seconds`. Active when `FD_QUEUE_ENABLED=true`.
 
-`fd_cache_entries` and `fd_cache_memory_bytes` are sampled at scrape time. L2 uses `SCAN` over the namespace, so scrape cost grows with key count.
+`fd_cache_entries` and `fd_cache_memory_bytes` are cheap O(1) reads at scrape time: L1 reads the in-process count directly, and L2 reads a cached count refreshed asynchronously in a background goroutine (immediate startup scan, 30s interval, 5s per-scan timeout, flush-epoch guarded on `/v1/cache/flush`) so `/metrics` scrapes never execute synchronous Redis `SCAN`. Namespace flushes use non-blocking Redis `UNLINK`.
 
 ## Troubleshooting
 
@@ -378,12 +378,12 @@ The module lives in `api/` and declares `go 1.26.11`; CI reads the toolchain fro
 
 ```bash
 cd api
-go test ./... -short -count=1     # the CI suite
-go test ./... -race -count=1      # full suite
-go vet ./...
+go test -tags=go_json ./... -short -race -count=1     # the CI suite
+go test -tags=go_json ./... -race -count=1            # full suite
+go vet -tags=go_json ./...
 go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2 \
-  run --config ../.golangci.yml ./...
-go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+  run --build-tags=go_json --config ../.golangci.yml ./...
+go run golang.org/x/vuln/cmd/govulncheck@latest -tags=go_json ./...
 ```
 
 Use `-race` for changes that touch `cache`, `embed` (the coalescer), or `queue`. All packages pass with these commands on the pinned toolchain; the lint configuration enables 18 linters in fail mode. TEI on CPU can take minutes for the first load, so do not restart the API repeatedly during that window.
@@ -399,7 +399,7 @@ Without `FD_INTEGRATION_API_KEY`, the suite checks public diagnostics and auth f
 
 ### CI and review
 
-- `Go Quality` runs on every pull request to `master` and on pushes to `master`. Its job `Go tests and lint` is a required check: `go test ./... -short -count=1`, `go vet`, golangci-lint v2.12.2, and `govulncheck`. There are no path filters, so a documentation-only PR still reports the check.
+- `Go Quality` runs on every pull request to `master` and on pushes to `master`. Its job `Go tests and lint` is a required check: `go test -tags=go_json ./... -short -race -count=1`, `go vet -tags=go_json`, golangci-lint v2.12.2 (`--build-tags=go_json`), and `govulncheck -tags=go_json`. There are no path filters, so a documentation-only PR still reports the check.
 - `Release notes` runs on a `v*` tag and generates the GitHub release notes with `cliff.toml`; `CHANGELOG.md` stays authoritative.
 - CodeRabbit is configured in `.coderabbit.yaml`. The repository is public with fewer than 10 stars, so automatic review is not triggered; comment `@coderabbitai review` on a pull request to request one.
 

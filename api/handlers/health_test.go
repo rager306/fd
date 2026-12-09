@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"fd-api/lifecycle"
 
@@ -203,6 +204,62 @@ func TestDeepHealthReportsLastErrorCapacityAndDependencies(t *testing.T) {
 	}
 	if body.Dependencies.Redis == nil || body.Dependencies.Redis.Reachable || body.Dependencies.Redis.Namespace != testCacheNamespace || body.Dependencies.Redis.Error == "" {
 		t.Fatalf("redis dependency = %+v", body.Dependencies.Redis)
+	}
+}
+
+func TestDependencyChecksRunConcurrently(t *testing.T) {
+	teiEntered := make(chan struct{})
+	redisEntered := make(chan struct{})
+	checks := &DependencyChecks{
+		TEI: DependencyProbeFunc(func(ctx context.Context) DependencyStatus {
+			close(teiEntered)
+			select {
+			case <-redisEntered:
+				return DependencyStatus{Reachable: true, LatencyMS: 1}
+			case <-ctx.Done():
+				return DependencyStatus{Reachable: false, Error: ctx.Err().Error()}
+			}
+		}),
+		Redis: DependencyProbeFunc(func(ctx context.Context) DependencyStatus {
+			close(redisEntered)
+			select {
+			case <-teiEntered:
+				return DependencyStatus{Reachable: true, LatencyMS: 1}
+			case <-ctx.Done():
+				return DependencyStatus{Reachable: false, Error: ctx.Err().Error()}
+			}
+		}),
+	}
+
+	deps := checks.Check(context.Background(), 500*time.Millisecond)
+	if deps == nil || deps.TEI == nil || deps.Redis == nil {
+		t.Fatalf("deps = %+v, want both TEI and Redis populated", deps)
+	}
+	if !deps.TEI.Reachable || !deps.Redis.Reachable {
+		t.Fatalf("expected concurrent rendezvous to succeed, got tei=%+v redis=%+v", deps.TEI, deps.Redis)
+	}
+}
+
+func TestDependencyChecksTimedOutTEIDoesNotBlockFastRedis(t *testing.T) {
+	checks := &DependencyChecks{
+		TEI: DependencyProbeFunc(func(ctx context.Context) DependencyStatus {
+			<-ctx.Done()
+			return DependencyStatus{Reachable: false, Error: ctx.Err().Error()}
+		}),
+		Redis: DependencyProbeFunc(func(_ context.Context) DependencyStatus {
+			return DependencyStatus{Reachable: true, LatencyMS: 1.0}
+		}),
+	}
+
+	deps := checks.Check(context.Background(), 80*time.Millisecond)
+	if deps == nil || deps.TEI == nil || deps.Redis == nil {
+		t.Fatalf("deps = %+v, want both TEI and Redis populated", deps)
+	}
+	if deps.TEI.Reachable {
+		t.Fatalf("expected TEI unreachable after timeout, got %+v", deps.TEI)
+	}
+	if !deps.Redis.Reachable {
+		t.Fatalf("expected fast Redis probe to report reachable=true, got %+v", deps.Redis)
 	}
 }
 

@@ -521,3 +521,56 @@ func TestRedisCache_GetMany_StopsOnCanceledContext(t *testing.T) {
 		t.Fatalf("commands sent on canceled context = %d, want 0", got)
 	}
 }
+
+func TestRedisCache_FlushNamespace_UsesUnlink(t *testing.T) {
+	ctx := context.Background()
+	srv := newFakeRESPServer(t)
+	rc, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions(testRedisPrefix, 2))
+	if err != nil {
+		t.Fatalf("new cache: %v", err)
+	}
+	defer closeRedisCache(t, rc)
+
+	ownedKeys := []string{
+		rc.key("alpha", 1024),
+		rc.key("beta", 1024),
+		rc.key("gamma", 512),
+	}
+	for _, k := range ownedKeys {
+		srv.SetRaw(k, []byte("val"))
+	}
+	unrelatedKey := "other:ns:keep"
+	srv.SetRaw(unrelatedKey, []byte("keep"))
+	srv.ResetCommands()
+
+	deleted, err := rc.FlushNamespace(ctx)
+	if err != nil {
+		t.Fatalf("FlushNamespace error: %v", err)
+	}
+	if deleted != int64(len(ownedKeys)) {
+		t.Fatalf("deleted = %d, want %d", deleted, len(ownedKeys))
+	}
+
+	var sawScan, sawUnlink bool
+	for _, cmd := range srv.Commands() {
+		switch cmd[0] {
+		case respCmdScan:
+			sawScan = true
+		case respCmdUnlink:
+			sawUnlink = true
+		case respCmdDel:
+			t.Fatalf("FlushNamespace issued blocking DEL instead of UNLINK: %v", cmd)
+		}
+	}
+	if !sawScan || !sawUnlink {
+		t.Fatalf("expected SCAN and UNLINK commands, got %v", srv.Commands())
+	}
+	for _, k := range ownedKeys {
+		if _, ok := srv.GetRaw(k); ok {
+			t.Fatalf("namespace key %q was not unlinked", k)
+		}
+	}
+	if _, ok := srv.GetRaw(unrelatedKey); !ok {
+		t.Fatalf("unrelated key %q must not be deleted", unrelatedKey)
+	}
+}

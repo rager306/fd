@@ -1,6 +1,7 @@
 package observability
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -300,5 +301,62 @@ func TestMetricsQueueDepthObserverAndQueueCollectors(t *testing.T) {
 	body = serveMetricsRequest(r, http.MethodGet, "/metrics", "").Body.String()
 	if !strings.Contains(body, "fd_queue_depth 0") {
 		t.Fatalf("queue depth did not update at scrape time:\n%s", body)
+	}
+}
+
+func TestMetricsScrapeDerivesModelLoadedFromLifecycleState(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	metrics := NewMetrics()
+	state := lifecycle.NewState()
+	metrics.SetRuntimeObservers(state, 0, nil)
+
+	r := gin.New()
+	r.GET("/metrics", metrics.Handler())
+
+	body := serveMetricsRequest(r, http.MethodGet, "/metrics", "").Body.String()
+	if !strings.Contains(body, "fd_model_loaded 0") {
+		t.Fatalf("before warmup expected fd_model_loaded 0:\n%s", body)
+	}
+
+	state.MarkWarmupDone()
+	body = serveMetricsRequest(r, http.MethodGet, "/metrics", "").Body.String()
+	if !strings.Contains(body, "fd_model_loaded 1") {
+		t.Fatalf("after MarkWarmupDone expected fd_model_loaded 1 without serving embedding requests:\n%s", body)
+	}
+
+	state.SetLastError(errors.New("tei unavailable"))
+	body = serveMetricsRequest(r, http.MethodGet, "/metrics", "").Body.String()
+	if !strings.Contains(body, "fd_model_loaded 0") {
+		t.Fatalf("after SetLastError expected fd_model_loaded 0:\n%s", body)
+	}
+
+	state.MarkWarmupDone()
+	state.BeginShutdown()
+	body = serveMetricsRequest(r, http.MethodGet, "/metrics", "").Body.String()
+	if !strings.Contains(body, "fd_model_loaded 0") {
+		t.Fatalf("after BeginShutdown expected fd_model_loaded 0:\n%s", body)
+	}
+}
+
+func TestMetricsBatchSizeBucketsExtendTo128(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	metrics := NewMetrics()
+	r := gin.New()
+	r.Use(metrics.Middleware())
+	r.POST("/v1/embeddings", middleware.ValidateEmbeddingsRequest(), func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+	r.GET("/metrics", metrics.Handler())
+
+	serveMetricsRequest(r, http.MethodPost, "/v1/embeddings", `{"input":["a","b"]}`)
+	body := serveMetricsRequest(r, http.MethodGet, "/metrics", "").Body.String()
+	for _, want := range []string{
+		`fd_batch_size_bucket{le="32"}`,
+		`fd_batch_size_bucket{le="64"}`,
+		`fd_batch_size_bucket{le="128"}`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics output missing %s:\n%s", want, body)
+		}
 	}
 }

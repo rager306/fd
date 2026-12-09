@@ -76,7 +76,7 @@ func NewMetrics() *Metrics {
 		batchSize: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "fd_batch_size",
 			Help:    "fd embedding request batch size.",
-			Buckets: []float64{1, 10, 32},
+			Buckets: []float64{1, 10, 32, 64, 128},
 		}),
 		errorsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "fd_errors_total",
@@ -282,9 +282,9 @@ func (m *Metrics) SetRuntimeObservers(state *lifecycle.State, capacity int64, lo
 	m.localCacheSizeFn = localCacheSizeFn
 }
 
-// SetRedisCacheSizeObserver registers a callback returning the L2 Redis
-// namespace size. Called from observeRuntimeGauges at scrape cadence.
-// Safe to leave nil; the gauge stays at zero.
+// SetRedisCacheSizeObserver registers a callback returning the cached L2 Redis
+// namespace size. Called from observeRuntimeGauges at scrape cadence; the
+// callback must be cheap and non-blocking. Safe to leave nil.
 func (m *Metrics) SetRedisCacheSizeObserver(fn func() int) {
 	m.runtimeMu.Lock()
 	defer m.runtimeMu.Unlock()
@@ -314,6 +314,7 @@ func (m *Metrics) observeRuntimeGauges() {
 	m.runtimeMu.RUnlock()
 	if state != nil {
 		m.inFlightRequests.Set(float64(state.InFlightCount()))
+		m.SetModelLoaded(state.IsReady())
 	} else {
 		m.inFlightRequests.Set(0)
 	}

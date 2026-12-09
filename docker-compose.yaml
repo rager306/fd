@@ -4,7 +4,7 @@ services:
     container_name: fd_tei
     restart: unless-stopped
     ports:
-      - "30080:80"
+      - "127.0.0.1:30080:80"
     volumes:
       - tei_data:/data
     environment:
@@ -28,8 +28,6 @@ services:
     restart: unless-stopped
     ports:
       - "8000:8000"
-    volumes:
-      - ./api:/app
     environment:
       - TEI_URL=http://tei:80
       - REDIS_HOST=redis:6379

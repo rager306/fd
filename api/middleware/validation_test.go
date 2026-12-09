@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,7 +16,12 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const paramInput = "input"
+const (
+	paramInput          = "input"
+	testV1BatchPath     = "/v1/batch"
+	testLegacyBatchPath = "/embeddings/batch"
+	testNonObjectJSON   = `[1,2,3]`
+)
 
 func TestLimitRequestBodyRejectsDeclaredOversizeBeforeDownstream(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -294,6 +300,168 @@ func TestValidationPayloadTooLarge(t *testing.T) {
 	ValidateEmbeddingsRequest()(c)
 	if w.Code != http.StatusRequestEntityTooLarge {
 		t.Errorf("status = %d, want 413; body=%s", w.Code, w.Body.String())
+	}
+}
+
+type repeatingByteReader struct {
+	prefix    []byte
+	suffix    []byte
+	fillByte  byte
+	fillRem   int
+	prefixOff int
+	suffixOff int
+}
+
+func (r *repeatingByteReader) Read(p []byte) (int, error) {
+	if r.prefixOff < len(r.prefix) {
+		n := copy(p, r.prefix[r.prefixOff:])
+		r.prefixOff += n
+		return n, nil
+	}
+	if r.fillRem > 0 {
+		n := min(len(p), r.fillRem)
+		for i := 0; i < n; i++ {
+			p[i] = r.fillByte
+		}
+		r.fillRem -= n
+		return n, nil
+	}
+	if r.suffixOff < len(r.suffix) {
+		n := copy(p, r.suffix[r.suffixOff:])
+		r.suffixOff += n
+		return n, nil
+	}
+	return 0, io.EOF
+}
+
+func TestValidationChunkedOversizePayloadReturns413(t *testing.T) {
+	// Stream >10 MiB with ContentLength = -1 (chunked transfer) so the
+	// Content-Length fast-path is bypassed and http.MaxBytesReader must
+	// trigger *http.MaxBytesError inside ShouldBindJSON under both stdlib
+	// and -tags=go_json builds.
+	body := &repeatingByteReader{
+		prefix:   []byte(`{"input":"`),
+		fillByte: 'a',
+		fillRem:  maxRequestBodyBytes + 1024,
+		suffix:   []byte(`"}`),
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", body)
+	req.ContentLength = -1
+	req.Header.Set("Content-Type", "application/json")
+
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = req
+	ValidateEmbeddingsRequest()(c)
+
+	assertCode(t, w, handlers.CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "")
+}
+
+func TestValidationMalformedAndWrongTypedJSONEnvelopes(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "non_object_array",
+			body: testNonObjectJSON,
+		},
+		{
+			name: "wrong_typed_dimensions",
+			body: `{"input":"ok","dimensions":"bad"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := runMiddleware(t, tc.body, int64(len(tc.body)))
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body=%s", w.Code, w.Body.String())
+			}
+			var resp handlers.ErrorResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("unmarshal error envelope: %v; body=%s", err, w.Body.String())
+			}
+			if resp.Error.Type != handlers.TypeInvalidRequest {
+				t.Errorf("error.type = %q, want %q", resp.Error.Type, handlers.TypeInvalidRequest)
+			}
+			if resp.Error.Code == "" || resp.Error.Message == "" {
+				t.Errorf("error envelope missing code/message: %+v", resp.Error)
+			}
+			raw := w.Body.String()
+			for _, leak := range []string{"cannot unmarshal", "Go struct", "EmbeddingsRequest"} {
+				if strings.Contains(raw, leak) {
+					t.Errorf("response leaks Go internals (%q): %s", leak, raw)
+				}
+			}
+		})
+	}
+}
+
+func TestBatchHandlersChunkedOversizeAndBindErrorEnvelopes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	r := gin.New()
+	v1Batch := handlers.NewV1BatchHandler(nil, nil, logger)
+	legacyBatch := handlers.NewBatchHandler(nil, nil, "test-model", logger)
+	r.POST(testV1BatchPath, LimitRequestBody(), v1Batch.CreateBatch)
+	r.POST(testLegacyBatchPath, LimitRequestBody(), legacyBatch.CreateBatchEmbeddings)
+
+	chunkedCases := []struct {
+		name   string
+		path   string
+		prefix string
+		suffix string
+	}{
+		{
+			name:   "v1_batch_chunked_oversize",
+			path:   testV1BatchPath,
+			prefix: `{"batches":[["`,
+			suffix: `"]]}`,
+		},
+		{
+			name:   "legacy_batch_chunked_oversize",
+			path:   testLegacyBatchPath,
+			prefix: `{"inputs":["`,
+			suffix: `"]}`,
+		},
+	}
+	for _, tc := range chunkedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &repeatingByteReader{
+				prefix:   []byte(tc.prefix),
+				fillByte: 'a',
+				fillRem:  maxRequestBodyBytes + 1024,
+				suffix:   []byte(tc.suffix),
+			}
+			req := httptest.NewRequest(http.MethodPost, tc.path, body)
+			req.ContentLength = -1
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			assertCode(t, w, handlers.CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "")
+		})
+	}
+
+	malformedCases := []struct {
+		name string
+		path string
+		body string
+	}{
+		{name: "v1_batch_non_object", path: testV1BatchPath, body: testNonObjectJSON},
+		{name: "v1_batch_wrong_type", path: testV1BatchPath, body: `{"batches":"not-an-array"}`},
+		{name: "legacy_batch_non_object", path: testLegacyBatchPath, body: testNonObjectJSON},
+		{name: "legacy_batch_wrong_type", path: testLegacyBatchPath, body: `{"inputs":"not-an-array"}`},
+	}
+	for _, tc := range malformedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			assertCode(t, w, handlers.CodeInvalidJSON, http.StatusBadRequest, "")
+		})
 	}
 }
 

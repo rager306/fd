@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"net/http"
+	"sync"
 	"time"
 
 	"fd-api/lifecycle"
@@ -153,6 +154,8 @@ func writeHealth(c *gin.Context, runtime *RuntimeHealth, state *lifecycle.State,
 }
 
 // Check runs configured dependency probes and returns the dependency block.
+// When both TEI and Redis probes are configured they run concurrently under the
+// shared timeout budget.
 func (checks *DependencyChecks) Check(ctx context.Context, timeout time.Duration) *HealthDependencies {
 	if checks == nil {
 		return nil
@@ -163,15 +166,26 @@ func (checks *DependencyChecks) Check(ctx context.Context, timeout time.Duration
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	deps := &HealthDependencies{}
-	if checks.TEI != nil {
+	switch {
+	case checks.TEI != nil && checks.Redis != nil:
+		var teiStatus, redisStatus DependencyStatus
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			redisStatus = checks.Redis.Check(ctx)
+		}()
+		teiStatus = checks.TEI.Check(ctx)
+		wg.Wait()
+		deps.TEI = &teiStatus
+		deps.Redis = &redisStatus
+	case checks.TEI != nil:
 		status := checks.TEI.Check(ctx)
 		deps.TEI = &status
-	}
-	if checks.Redis != nil {
+	case checks.Redis != nil:
 		status := checks.Redis.Check(ctx)
 		deps.Redis = &status
-	}
-	if deps.TEI == nil && deps.Redis == nil {
+	default:
 		return nil
 	}
 	return deps
