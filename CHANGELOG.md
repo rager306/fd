@@ -14,6 +14,16 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Changed
 
+- **Zero-allocation stack base64 encoding, batched L2-to-L1 backfill, OpenAPI/CI parity, and expanded live E2E.**
+  - `embed.EncodeEmbedding` now encodes `<=1024`-d float32 vectors through stack-allocated raw/base64 buffers instead of allocating intermediate byte slices, cutting per-vector allocations from `3 → 1` (`-62.5%` bytes/op).
+  - `TieredCache.backfillFromL2` now populates L1 in one batched `LocalCache.SetMany` call instead of per-key `Set` loops, and `getSingleIfPresent` uses `ValkeyCache.getByDigest` (`GET`) instead of a single-key `MGET`.
+  - A/B/B2 Go benchmarks (`-tags=go_json -benchmem -benchtime=500ms -count=6`, Go `1.26.11`, AMD EPYC 14-core):
+    - `BenchmarkEncodeEmbeddingBase64_1024`: `31.0 µs/op` → `12.8 / 12.4 µs/op` (~2.4–2.5× faster; `16,384 → 6,144 B/op` [-62.5%], `3 → 1 alloc/op`).
+    - `BenchmarkEncodeEmbeddingBase64_512`: `15.7 µs/op` → `6.4 / 10.7 µs/op` (~1.5–2.4× faster; `8,192 → 3,072 B/op` [-62.5%], `3 → 1 alloc/op`).
+    - `BenchmarkTieredCacheGetSingleL2Hit`: `20,513 → 15,154 B/op` (-26.1%), `36 → 29 allocs/op` (-19.4%).
+    - `BenchmarkTieredCacheBackfillFromL2_64`: `4.10 ms/op` → `2.92 / 2.90 ms/op` (~1.40× faster).
+  - Tightened `api/openapi/openapi.json` with enforced request bounds (`user` `maxLength: 256`, batch/cache-delete item limits) and typed `HealthResponse`/`RuntimeHealth`/`HealthDependencies`/`DependencyStatus` schemas; cleaned dead `CACHE_PREFIX` and synced runtime knobs in `.env.example` and `README.md`; added `gofmt` check, pinned `govulncheck@v1.10.0`, and `tests/integration` vet+compile checks to `Makefile` and `.github/workflows/go-quality.yml`.
+  - Expanded `tests/integration/api_test.go` and `tools/verify_fd_v2_contract.py` (`--out` opt-in so committed M041 report stays clean; 47 checks) to verify `dependencies.tei`/`valkey`, `OPTIONS` standard headers, ETag `304`, `user > 256` `413`, and `/v1/traces` probe filtering.
 - **32-shard `LocalCache` with batched `GetMany`/`SetMany` and O(1) `RateLimiter` LRU.**
   - Sharded `cache.LocalCache` across 32 cache-line-padded LRU shards keyed by digest byte 0 (collapsing to 1 shard for small budgets `<1024` entries or `<1 MiB` to preserve exact LRU semantics), stored `evictionObserver` atomically, added zero-allocation stack-grouped `GetMany`/`getManyInto` and batched `SetMany` with per-entry `jitteredTTL` computed outside shard locks, and swept expired entries one shard at a time instead of under one global lock.
   - Replaced `O(N)` full-map scans in `middleware.RateLimiter` with a `container/list` `O(1)` LRU (`MoveToFront` on every hit, `O(expired)` tail prune, `O(1)` oldest eviction), clamped negative clock steps, and fixed `UserRateLimit(enabled, 0)` to fall back to `defaultUserRateLimitRPM` (`1000`).
@@ -124,6 +134,9 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Fixed
 
+- Fixed `handleEmbeddingsBindError` misclassifying non-`input` JSON type mismatches (`dimensions`, `encoding_format`, `priority`, `user`, `model`) and non-object JSON roots (`[]`) as `input_required`, and normalized `*json.UnmarshalTypeError` across `/embeddings/batch`, `/v1/batch`, and `/v1/cache/delete` so Go struct names never leak in error envelopes.
+- Fixed asymmetric `strings.TrimSpace` in `POST /v1/cache/delete` (preserving exact whitespace for single-string keys like array inputs) and capped delete arrays at `MaxEmbeddingsBatchSize` (`128`, returning `413 batch_too_large`).
+- Trimmed trailing `/` in `embed.NewTEIClient`, ordered `middleware.HeadersMiddleware` before `CORSFromEnv()` so `204` `OPTIONS` preflight responses carry `Server`, `X-Request-Id`, and `X-Content-Type-Options: nosniff`, added `envutil.MillisDurationOrDefault` so `FD_COALESCE_WINDOW_MS` and `FD_QUEUE_BATCH_WINDOW_MS` accept bare integer milliseconds (`"10"`) as well as Go durations (`"10ms"`), and removed unused `queue.Item.SubmitCtx`.
 - Fixed `lifecycle.State.WaitDrain` goroutine leak on timeout/`timeout <= 0` and `sync.WaitGroup` Add/Wait race by tracking in-flight requests with a mutex-guarded counter and lazy close-on-zero `drainCh` (keeping `InFlightCount()` lock-free), added `WarmupController.Wait(ctx)` with a mutex-guarded `stopped` flag to join warmup goroutines on shutdown, deferred `signal.Stop`, and returned fatal HTTP listener errors from `runServer` so `main()` exits non-zero instead of `0`.
 - Fixed `queue.ResultStore` phantom vector byte retention on `StatusFailed` completions (releasing reserved vector bytes down to stored error length on both failure branches), replaced `O(N)` full-map expiry scans with a completion-ordered `O(expired)` FIFO list unlinked inside `removeLocked`, and joined `evictLoop` deterministically in `Close()`.
 - Bounded `request.user` to `MaxUserIDChars = 256` bytes (`413 input_too_long`, `param: "user"`) in `api/handlers/embeddings_validation.go`, and hardened `observability.TraceStore` to allocate zero backing slice and take no locks when disabled, exclude probe/metrics/trace paths (`/live`, `/ready`, `/health`, `/v1/healthcheck`, `/metrics`, `/v1/traces`), and UTF-8-safely truncate + clone `RequestID` (`<=128` B) and `Path` (`<=256` B).

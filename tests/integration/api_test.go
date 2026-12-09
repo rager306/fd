@@ -184,13 +184,49 @@ func TestPublicRuntimeDiagnostics(t *testing.T) {
 	if _, ok := health["runtime"].(map[string]any); !ok {
 		t.Fatalf("expected health.runtime object, got %T", health["runtime"])
 	}
-	if _, ok := health["dependencies"].(map[string]any); !ok {
+	deps, ok := health["dependencies"].(map[string]any)
+	if !ok {
 		t.Fatalf("expected health.dependencies object, got %T", health["dependencies"])
+	}
+	for _, depName := range []string{"tei", "valkey"} {
+		dep, ok := deps[depName].(map[string]any)
+		if !ok {
+			t.Fatalf("expected health.dependencies.%s object, got %T", depName, deps[depName])
+		}
+		if reachable, _ := dep["reachable"].(bool); !reachable {
+			t.Fatalf("expected health.dependencies.%s.reachable=true, got %+v", depName, dep)
+		}
 	}
 	if _, ok := health["in_flight_capacity"].(float64); !ok {
 		t.Fatalf("expected health.in_flight_capacity number, got %T", health["in_flight_capacity"])
 	}
+}
 
+func TestPublicCORSPreflightIncludesStandardHeaders(t *testing.T) {
+	req, err := http.NewRequest(http.MethodOptions, baseURL()+"/v1/embeddings", nil)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("Origin", "https://example.test")
+	req.Header.Set("Access-Control-Request-Method", http.MethodPost)
+	resp, err := newClient().Do(req)
+	if err != nil {
+		t.Skipf("API not running at %s: %v", baseURL(), err)
+	}
+	defer resp.Body.Close()
+	requireStatus(t, resp, http.StatusNoContent)
+	if !strings.HasPrefix(resp.Header.Get("Server"), "fd/") {
+		t.Fatalf("Server = %q, want fd/ prefix", resp.Header.Get("Server"))
+	}
+	if resp.Header.Get("X-Request-Id") == "" {
+		t.Fatal("OPTIONS preflight missing X-Request-Id")
+	}
+	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if resp.Header.Get("Access-Control-Allow-Methods") == "" {
+		t.Fatal("OPTIONS preflight missing Access-Control-Allow-Methods")
+	}
 }
 
 func TestAuthenticatedMetricsDiagnostics(t *testing.T) {
@@ -323,4 +359,107 @@ func TestAuthenticatedEmbeddingCacheInvalidation(t *testing.T) {
 	requireStatus(t, afterDelete, http.StatusOK)
 	assertCacheHeader(t, afterDelete, "MISS")
 	afterDelete.Body.Close()
+}
+
+func TestAuthenticatedETagBatchValidationAndTraceFiltering(t *testing.T) {
+	apiKey := requireAPIKey(t)
+
+	infoResp := getIntegrationAuth(t, "/info", apiKey)
+	requireStatus(t, infoResp, http.StatusOK)
+	infoETag := infoResp.Header.Get("ETag")
+	infoResp.Body.Close()
+	if infoETag == "" {
+		t.Fatal("GET /info missing ETag")
+	}
+
+	infoReq, err := http.NewRequest(http.MethodGet, baseURL()+"/info", nil)
+	if err != nil {
+		t.Fatalf("build /info request: %v", err)
+	}
+	infoReq.Header.Set("Authorization", "Bearer "+apiKey)
+	infoReq.Header.Set("If-None-Match", infoETag)
+	info304, err := newClient().Do(infoReq)
+	if err != nil {
+		t.Fatalf("GET /info If-None-Match: %v", err)
+	}
+	requireStatus(t, info304, http.StatusNotModified)
+	info304.Body.Close()
+
+	embBody := map[string]any{"input": uniqueInput("etag")}
+	first := postIntegrationJSON(t, "/v1/embeddings", embBody, apiKey)
+	requireStatus(t, first, http.StatusOK)
+	embETag := first.Header.Get("ETag")
+	first.Body.Close()
+	if embETag == "" {
+		t.Fatal("POST /v1/embeddings missing ETag")
+	}
+	rawBody, _ := json.Marshal(embBody)
+	condReq, err := http.NewRequest(http.MethodPost, baseURL()+"/v1/embeddings", bytes.NewReader(rawBody))
+	if err != nil {
+		t.Fatalf("build conditional embeddings request: %v", err)
+	}
+	condReq.Header.Set("Content-Type", "application/json")
+	condReq.Header.Set("Authorization", "Bearer "+apiKey)
+	condReq.Header.Set("If-None-Match", embETag)
+	emb304, err := newClient().Do(condReq)
+	if err != nil {
+		t.Fatalf("POST /v1/embeddings If-None-Match: %v", err)
+	}
+	requireStatus(t, emb304, http.StatusNotModified)
+	emb304.Body.Close()
+
+	oversizedUser := postIntegrationJSON(t, "/v1/embeddings", map[string]any{
+		"input": "hello",
+		"user":  strings.Repeat("u", 257),
+	}, apiKey)
+	requireStatus(t, oversizedUser, http.StatusRequestEntityTooLarge)
+	oversizedUserBody := decodeJSON(t, oversizedUser)
+	oversizedUser.Body.Close()
+	if errObj, _ := oversizedUserBody["error"].(map[string]any); errObj["code"] != "input_too_long" || errObj["param"] != "user" {
+		t.Fatalf("unexpected oversized user envelope: %+v", oversizedUserBody)
+	}
+
+	badDimType := postIntegrationRaw(t, "/v1/embeddings", []byte(`{"input":"hello","dimensions":"1024"}`), apiKey)
+	requireStatus(t, badDimType, http.StatusBadRequest)
+	badDimBody := decodeJSON(t, badDimType)
+	badDimType.Body.Close()
+	if errObj, _ := badDimBody["error"].(map[string]any); errObj["code"] != "dimensions_invalid" || errObj["param"] != "dimensions" {
+		t.Fatalf("unexpected dimensions type error envelope: %+v", badDimBody)
+	}
+
+	v1Batch := postIntegrationJSON(t, "/v1/batch", map[string]any{
+		"batches": [][]string{{uniqueInput("b1"), uniqueInput("b2")}, {uniqueInput("b3")}},
+	}, apiKey)
+	requireStatus(t, v1Batch, http.StatusOK)
+	v1BatchBody := decodeJSON(t, v1Batch)
+	v1Batch.Body.Close()
+	if groups, ok := v1BatchBody["batches"].([]any); !ok || len(groups) != 2 {
+		t.Fatalf("unexpected /v1/batch response: %+v", v1BatchBody)
+	}
+
+	legacyBatch := postIntegrationJSON(t, "/embeddings/batch", map[string]any{
+		"inputs": []string{uniqueInput("legacy")},
+	}, apiKey)
+	requireStatus(t, legacyBatch, http.StatusOK)
+	legacyBody := decodeJSON(t, legacyBatch)
+	legacyBatch.Body.Close()
+	if embs, ok := legacyBody["embeddings"].([]any); !ok || len(embs) != 1 {
+		t.Fatalf("unexpected /embeddings/batch response: %+v", legacyBody)
+	}
+
+	tracesResp := getIntegrationAuth(t, "/v1/traces", apiKey)
+	requireStatus(t, tracesResp, http.StatusOK)
+	var traces []map[string]any
+	if err := json.NewDecoder(tracesResp.Body).Decode(&traces); err != nil {
+		tracesResp.Body.Close()
+		t.Fatalf("decode /v1/traces: %v", err)
+	}
+	tracesResp.Body.Close()
+	for _, entry := range traces {
+		path, _ := entry["path"].(string)
+		switch path {
+		case "/live", "/ready", "/health", "/v1/healthcheck", "/metrics", "/v1/traces":
+			t.Fatalf("probe/metrics path %q leaked into /v1/traces", path)
+		}
+	}
 }

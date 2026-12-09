@@ -1,30 +1,30 @@
 #!/usr/bin/env python3
-"""fd v2 contract verifier for M041.
+"""fd v2 contract verifier.
 
-Runs 45 black-box checks against a running fd service and writes a markdown
-artifact with pass/fail details. Uses only the Python standard library.
+Runs black-box checks against a running fd service and optionally writes a
+markdown artifact via --out. Uses only the Python standard library.
 """
 
 from __future__ import annotations
 
+import argparse
 import base64
 import json
 import os
-import statistics
 import sys
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-BASE_URL = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("FD_BASE_URL", "http://localhost:8000")
+BASE_URL = os.environ.get("FD_BASE_URL", "http://localhost:8000")
 # Protected routes fail closed, so every check except the public probes needs the
 # bearer key. Read it from the environment rather than a flag: putting the secret
 # in argv would publish it in the process list and in shell history.
 API_KEY = os.environ.get("FD_API_KEY", "").strip()
-OUT = Path("benchmark-results/fd-v2-validation-m041.md")
+OUT: Path | None = None
 MODEL = "deepvk/USER-bge-m3"
 
 
@@ -118,7 +118,15 @@ def run_checks() -> dict[str, Any]:
     ready = request("GET", "/ready")
     expect_status("T002", "GET /ready returns 200 after warmup", ready, 200)
     health = request("GET", "/health")
-    add("T003", "GET /health exposes runtime", health.status == 200 and "runtime" in health.json(), f"status={health.status}", health.latency_ms)
+    health_payload = health.json() if health.status == 200 else {}
+    deps = health_payload.get("dependencies", {}) if isinstance(health_payload, dict) else {}
+    health_ok = (
+        health.status == 200
+        and "runtime" in health_payload
+        and deps.get("tei", {}).get("reachable") is True
+        and deps.get("valkey", {}).get("reachable") is True
+    )
+    add("T003", "GET /health exposes runtime and reachable TEI/Valkey", health_ok, f"status={health.status}", health.latency_ms)
     healthcheck = request("GET", "/v1/healthcheck")
     add("T004", "GET /v1/healthcheck exposes runtime", healthcheck.status == 200 and "runtime" in healthcheck.json(), f"status={healthcheck.status}", healthcheck.latency_ms)
     version = request("GET", "/version")
@@ -173,7 +181,14 @@ def run_checks() -> dict[str, Any]:
     info_again = request("GET", "/info", headers={"If-None-Match": header(info, "ETag")})
     expect_status("T026", "Info If-None-Match returns 304", info_again, 304)
     cors = request("OPTIONS", "/v1/embeddings", headers={"Origin": "https://example.test", "Access-Control-Request-Method": "POST"})
-    add("T027", "CORS preflight returns 204 with headers", cors.status == 204 and header(cors, "Access-Control-Allow-Methods") == "GET,POST,OPTIONS", f"status={cors.status}", cors.latency_ms)
+    cors_ok = (
+        cors.status == 204
+        and header(cors, "Access-Control-Allow-Methods") == "GET,POST,OPTIONS"
+        and header(cors, "Server").startswith("fd/")
+        and header(cors, "X-Request-Id") != ""
+        and header(cors, "X-Content-Type-Options") == "nosniff"
+    )
+    add("T027", "CORS preflight returns 204 with standard headers", cors_ok, f"status={cors.status}", cors.latency_ms)
 
     # Error paths.
     expect_error("T028", "Malformed JSON returns invalid_json", request("POST", "/v1/embeddings", headers={"Content-Type": "application/json"}, body=None), 400, "invalid_json")
@@ -215,16 +230,21 @@ def run_checks() -> dict[str, Any]:
     batch_latencies = [request("POST", "/v1/embeddings", embedding_body(batch_key)).latency_ms for _ in range(10)]
     batch_p95 = percentile(batch_latencies, 95)
     add("T045", "Cache-hot 10 input p95 < 200ms", prewarm_batch.status == 200 and batch_p95 < 200, f"p95={batch_p95:.3f}ms", batch_p95)
+    expect_error("T046", "Oversized user (>256B) returns input_too_long", request("POST", "/v1/embeddings", embedding_body("x", user="u" * 257)), 413, "input_too_long")
+    skipped_paths = {"/live", "/ready", "/health", "/v1/healthcheck", "/metrics", "/v1/traces"}
+    trace_entries = traces_after.json() if traces_after.status == 200 else []
+    leaked_probes = [e.get("path") for e in trace_entries if isinstance(e, dict) and e.get("path") in skipped_paths]
+    add("T047", "Traces exclude health/metrics/trace probes", traces_after.status == 200 and not leaked_probes, f"leaked={leaked_probes}", traces_after.latency_ms)
 
     return {"single_p95_ms": p95, "batch10_p95_ms": batch_p95}
 
 
-def write_artifact(perf: dict[str, Any]) -> None:
-    OUT.parent.mkdir(parents=True, exist_ok=True)
+def write_artifact(out_path: Path, perf: dict[str, Any]) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     passed = sum(1 for r in RESULTS if r.passed)
     failed = len(RESULTS) - passed
     lines = [
-        "# fd v2 contract validation — M041",
+        "# fd v2 contract validation",
         "",
         f"Base URL: `{BASE_URL}`",
         f"Summary: {passed}/{len(RESULTS)} passed, {failed} failed",
@@ -239,10 +259,18 @@ def write_artifact(perf: dict[str, Any]) -> None:
         detail = r.detail.replace("\n", " ").replace("|", "\\|")
         lines.append(f"| {r.id} | {verdict} | {r.description} | {detail} | {latency} |")
     lines += ["", "## JSON", "", "```json", json.dumps([r.__dict__ for r in RESULTS], indent=2, default=str), "```", ""]
-    OUT.write_text("\n".join(lines), encoding="utf-8")
+    out_path.write_text("\n".join(lines), encoding="utf-8")
 
 
 def main() -> int:
+    global BASE_URL, OUT
+    parser = argparse.ArgumentParser(description="Run black-box fd v2 contract checks.")
+    parser.add_argument("base_url", nargs="?", default=BASE_URL, help="Target fd service base URL")
+    parser.add_argument("--out", type=Path, default=None, help="Optional markdown report output path")
+    args = parser.parse_args()
+    BASE_URL = args.base_url.rstrip("/")
+    OUT = args.out
+
     if not API_KEY:
         print(
             "FD_API_KEY is not set: protected routes fail closed, so most checks would\n"
@@ -252,9 +280,10 @@ def main() -> int:
         )
         return 2
     perf = run_checks()
-    write_artifact(perf)
+    if OUT is not None:
+        write_artifact(OUT, perf)
+        print(f"wrote {OUT}")
     failed = [r for r in RESULTS if not r.passed]
-    print(f"wrote {OUT}")
     print(f"passed={len(RESULTS)-len(failed)} failed={len(failed)} total={len(RESULTS)}")
     if failed:
         for item in failed:
