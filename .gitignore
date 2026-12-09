@@ -73,3 +73,4 @@ tmp/
 
 # Compound Engineering local config
 .compound-engineering/
+.context/compound-engineering/

@@ -1,0 +1,40 @@
+# Coding Standards
+
+Defect classes authors must avoid and reviewers must check in diffs. Rules enforced by `golangci-lint`, `go vet`, or `govulncheck` are omitted; add a rule here only when a real defect escaped automated checks.
+
+## HTTP, Lifecycle, and Deadlines
+
+- **Cover body reads in server write deadlines.** Because Go starts `WriteTimeout` as soon as request headers are read, server write deadlines must cover the full read deadline plus the handler budget and response margin, not the handler budget alone.
+- **Apply uniform body limits and validation across every inference and queue route.** Every endpoint that accepts caller payloads—including batch and async queue routes—must bound request body size, validate input shape before enqueueing or calling the backend, and return errors in the canonical OpenAI-style error envelope.
+- **Route fatal server errors through graceful shutdown and propagate process cancellation to background workers.** Listener failures must enter the same shutdown path as OS signals rather than calling `os.Exit` from a goroutine; background batchers, coalescers, and queue workers must honor process cancellation and drain accepted work cleanly.
+- **Keep `GOMAXPROCS` runtime-derived.** Do not override `GOMAXPROCS` with host CPU count; rely on the Go runtime's container-aware default.
+
+## Async Queue, Batching, and Concurrency
+
+- **Publish pending state before enqueueing work.** When handing jobs to an asynchronous worker backed by a shared result store, reserve and publish the pending entry before pushing to the queue channel (and release it if enqueueing fails) so a fast worker cannot complete before the entry exists or be overwritten by a late pending write.
+- **Bound retained async results upfront by both entry count and payload size.** In-memory result stores must reserve capacity before accepting work and reject overflow rather than evicting accepted results early or growing without bound; bound stored error text sizes as well.
+- **Verify backend vector counts and dimensions before marking work complete.** Never fill short responses with nil vectors or drop requested dimensions or encoding formats; fail the batch cleanly when backend output count or dimensions disagree with the request.
+- **Enforce backend input caps and real wait windows in micro-batchers.** Coalescers and batch workers must count individual inputs rather than request envelopes so large requests start a new batch instead of overflowing the backend's per-call cap, and time-windowed collectors must wait for their configured window instead of flushing immediately on an empty non-blocking read.
+- **Jitter retry backoffs and local cache TTLs.** Retry intervals and positive in-memory TTLs must include jitter so concurrent callers or bulk-populated entries do not wake or expire in lockstep.
+
+## Caching and Observability
+
+- **Isolate cache keys by dimension and namespace, and batch L2 reads.** Multi-input endpoints must resolve L2 lookups in batched calls per chunk rather than issuing one Redis round trip per input. Any change that alters vector identity (model, revision, tokenizer, chunking, or wire encoding) must isolate its cache namespace or document a flush.
+- **Bound in-memory caches deterministically and run observers outside locks.** Local caches must enforce deterministic eviction under explicit entry and byte limits, and must invoke eviction or metrics callbacks only after releasing the cache lock.
+- **Wire every registered metric to a production caller.** Do not register a Prometheus collector that is only exercised in unit tests; verify it is updated on the real serving path.
+
+## Security and Sensitive Data
+
+- **Fail closed on protected routes and compare secrets over equal-length digests.** Missing or empty API keys must reject protected requests rather than disabling authentication. Hash bearer tokens to fixed-length digests before constant-time comparison so configured key length cannot be inferred from timing.
+- **Keep authenticated responses private and include defensive headers.** Cacheable authenticated routes must emit `Cache-Control: private` (never `public`) so shared caches cannot serve responses across callers, and responses must carry defensive headers such as `X-Content-Type-Options: nosniff`.
+- **Never ignore cryptographic randomness errors.** Check the error from `crypto/rand` when minting request or correlation IDs and fail loudly rather than returning predictable or all-zero IDs.
+- **Keep secrets, raw caller texts, and model binaries out of logs, CLI arguments, reports, and git.** Pass API keys through environment variables rather than command-line flags; evaluation and benchmark reports must never record raw input text; never commit model binary artifacts.
+
+## Evaluation Tooling and CI Workflows
+
+- **Guard evaluation metrics against empty inputs, zero denominators, and unstable ties.** Retrieval evaluation scripts must handle empty datasets safely, break ranking ties deterministically, and keep reports free of raw inputs.
+- **Pin GitHub Actions by commit SHA, use least-privilege permissions, and avoid path filters on required checks.** Required PR workflows must report on every pull request—including docs, tooling, and config-only changes—rather than leaving them blocked on a missing check.
+
+## Maintaining this file
+
+A defect class belongs in `CODING_STANDARDS.md` only when it appeared in a fixed review finding, a fix commit, a codebase-wide cleanup, or a solution record, and no linter, type check, or CI gate already covers it. State each rule as a durable condition without naming volatile numbers or symbols, grouped by area. Retire a rule once an automated check enforces it or the guarded surface is removed.
