@@ -2,7 +2,9 @@ package handlers
 
 import (
 	"fmt"
+	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -155,7 +157,9 @@ func NewHelpHandler(opts HelpOptions) gin.HandlerFunc {
 	info := buildinfo.New(opts.BuildInfo)
 	return func(c *gin.Context) {
 		resp := buildHelpResponse(info, opts)
-		c.Header("Vary", "Accept")
+		if !slices.Contains(c.Writer.Header().Values("Vary"), "Accept") {
+			c.Writer.Header().Add("Vary", "Accept")
+		}
 		if prefersPlainText(c) {
 			c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(renderHelpText(resp)))
 			return
@@ -234,7 +238,7 @@ func buildHelpResponse(info buildinfo.Info, opts HelpOptions) HelpResponse {
 			EmbeddingsMaxInputs:      MaxEmbeddingsBatchSize,
 			EmbeddingsMaxTotalChars:  MaxTotalInputChars,
 			EmbeddingsMaxUserBytes:   MaxUserIDChars,
-			EmbeddingsTEIChunkSize:   defaultModelMaxBatchSize,
+			EmbeddingsTEIChunkSize:   batchTEISubBatchSize,
 			V1BatchMaxGroups:         maxV1BatchGroups,
 			V1BatchMaxInputsPerGroup: maxV1BatchInputs,
 			LegacyBatchMaxInputs:     maxLegacyBatchInputs,
@@ -426,11 +430,11 @@ func helpEndpoints(queueEnabled bool) []HelpEndpoint {
 func helpHeaders() []HelpHeader {
 	return []HelpHeader{
 		{Name: "Authorization", Direction: "request", Scope: "Protected routes", Description: "Bearer token matching FD_API_KEY (fail-closed)."},
-		{Name: "If-None-Match", Direction: "request", Scope: "/v1/embeddings, /info", Description: "Matches prior ETag to short-circuit with 304 Not Modified before cache/TEI work."},
+		{Name: "If-None-Match", Direction: "request", Scope: "/v1/embeddings, /info", Description: "Matches prior ETag for 304 Not Modified (/v1/embeddings short-circuits before cache/TEI work; /info compares response-body ETag)."},
 		{Name: "X-Request-Id", Direction: "both", Scope: "All responses", Description: "Echoes caller correlation ID or generates a random UUID."},
 		{Name: "Server / X-Content-Type-Options", Direction: helpDirResponse, Scope: "All responses", Description: "Reports fd/<version> and nosniff (including OPTIONS preflights)."},
 		{Name: "X-Model-Id / X-Dimensions / X-Cache", Direction: helpDirResponse, Scope: helpPathEmbeddings, Description: "Authoritative model ID, output dimensions (512|1024), and cache status (HIT|MISS)."},
-		{Name: "ETag / Cache-Control", Direction: helpDirResponse, Scope: "/v1/embeddings, /info", Description: "Deterministic request-derived ETag with Cache-Control: private, max-age=86400."},
+		{Name: "ETag / Cache-Control", Direction: helpDirResponse, Scope: "/v1/embeddings, /info", Description: "Request-derived ETag on /v1/embeddings and response-body ETag on /info, with Cache-Control: private, max-age=86400."},
 		{Name: "X-RateLimit-Limit/Remaining/Reset", Direction: helpDirResponse, Scope: "Rate-limited routes", Description: "Token-bucket quota state when FD_RATE_LIMIT_ENABLED=true."},
 		{Name: "Retry-After", Direction: helpDirResponse, Scope: "429, 503", Description: "Recommended backoff seconds on rate limit, overload, queue saturation, or shutdown."},
 		{Name: "Allow", Direction: helpDirResponse, Scope: "405", Description: "Supported HTTP methods for the matched route."},
@@ -507,29 +511,43 @@ func prefersPlainText(c *gin.Context) bool {
 
 func mediaTypeQuality(acceptHeader, target string) float64 {
 	best := -1.0
-	for _, part := range strings.Split(acceptHeader, ",") {
-		fields := strings.Split(strings.TrimSpace(part), ";")
-		if len(fields) == 0 {
+	for part := range strings.SplitSeq(acceptHeader, ",") {
+		mediaPart, params, hasParams := strings.Cut(part, ";")
+		if !strings.EqualFold(strings.TrimSpace(mediaPart), target) {
 			continue
 		}
-		media := strings.ToLower(strings.TrimSpace(fields[0]))
-		if media != target {
-			continue
-		}
-		q := 1.0
-		for _, param := range fields[1:] {
-			kv := strings.SplitN(strings.TrimSpace(param), "=", 2)
-			if len(kv) == 2 && strings.EqualFold(strings.TrimSpace(kv[0]), "q") {
-				if parsed, err := strconv.ParseFloat(strings.TrimSpace(kv[1]), 64); err == nil {
-					q = parsed
-				}
-			}
-		}
-		if q > best {
+		q, valid := parseAcceptQuality(params, hasParams)
+		if valid && q > best {
 			best = q
 		}
 	}
 	return best
+}
+
+func parseAcceptQuality(params string, hasParams bool) (float64, bool) {
+	q := 1.0
+	for hasParams {
+		var param string
+		param, params, hasParams = strings.Cut(params, ";")
+		k, v, ok := strings.Cut(param, "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(k), "q") {
+			continue
+		}
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < 0 || parsed > 1 {
+			return 0, false
+		}
+		q = parsed
+	}
+	return q, true
+}
+
+func formatIntList(values []int) string {
+	parts := make([]string, len(values))
+	for i, v := range values {
+		parts[i] = strconv.Itoa(v)
+	}
+	return strings.Join(parts, ", ")
 }
 
 func renderHelpText(resp HelpResponse) string {
@@ -539,7 +557,7 @@ func renderHelpText(resp HelpResponse) string {
 	fmt.Fprintf(&b, "RUNTIME\n")
 	fmt.Fprintf(&b, "  model:           %s (backend: %s)\n", resp.Runtime.Model, resp.Runtime.Backend)
 	fmt.Fprintf(&b, "  status:          ready=%v warmup_done=%v shutting_down=%v\n", resp.Runtime.Ready, resp.Runtime.WarmupDone, resp.Runtime.ShuttingDown)
-	fmt.Fprintf(&b, "  dimensions:      512, 1024 (default %d)\n", resp.Runtime.DefaultDimensions)
+	fmt.Fprintf(&b, "  dimensions:      %s (default %d)\n", formatIntList(resp.Runtime.Dimensions), resp.Runtime.DefaultDimensions)
 	fmt.Fprintf(&b, "  formats:         %s (default %s)\n", strings.Join(resp.Runtime.EncodingFormats, ", "), resp.Runtime.DefaultEncodingFormat)
 	fmt.Fprintf(&b, "  max_input:       %d tokens (TEI auto-truncates longer inputs)\n", resp.Runtime.MaxInputTokens)
 	if resp.Runtime.CacheNamespace != "" {

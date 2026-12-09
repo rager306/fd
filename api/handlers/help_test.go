@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -19,6 +20,10 @@ func TestHelpHandlerJSONDefaultAndLiveMetadata(t *testing.T) {
 	state.MarkWarmupDone()
 
 	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Header("Vary", "Origin")
+		c.Next()
+	})
 	r.GET("/help", NewHelpHandler(HelpOptions{
 		BuildInfo: buildinfo.Info{Version: "2.1.0", Model: "deepvk/USER-bge-m3"},
 		Runtime: &RuntimeHealth{
@@ -47,8 +52,9 @@ func TestHelpHandlerJSONDefaultAndLiveMetadata(t *testing.T) {
 	if ct := w.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
 		t.Fatalf("Content-Type = %q, want application/json", ct)
 	}
-	if vary := w.Header().Get("Vary"); vary != "Accept" {
-		t.Fatalf("Vary = %q, want Accept", vary)
+	varyValues := w.Header().Values("Vary")
+	if !slices.Contains(varyValues, "Origin") || !slices.Contains(varyValues, "Accept") {
+		t.Fatalf("Vary = %v, want both Origin and Accept", varyValues)
 	}
 
 	var resp HelpResponse
@@ -109,6 +115,10 @@ func assertHelpLimits(t *testing.T, got HelpLimits) {
 func TestHelpHandlerContentNegotiationAndDisabledQueueState(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Header("Vary", "Origin")
+		c.Next()
+	})
 	r.GET("/help", NewHelpHandler(HelpOptions{
 		BuildInfo:    buildinfo.Info{Version: "dev", Model: "deepvk/USER-bge-m3"},
 		QueueEnabled: false,
@@ -123,10 +133,15 @@ func TestHelpHandlerContentNegotiationAndDisabledQueueState(t *testing.T) {
 		{name: "query_text", target: "/help?format=text", accept: "application/json", wantText: true},
 		{name: "query_json_overrides_accept", target: "/help?format=json", accept: "text/plain", wantText: false},
 		{name: "accept_plain_text", target: "/help", accept: "text/plain", wantText: true},
+		{name: "accept_plain_with_charset", target: "/help", accept: "text/plain; charset=utf-8", wantText: true},
 		{name: "accept_plain_preferred_by_q", target: "/help", accept: "application/json;q=0.5, text/plain;q=0.9", wantText: true},
 		{name: "accept_json_preferred_by_q", target: "/help", accept: "application/json;q=0.9, text/plain;q=0.5", wantText: false},
 		{name: "accept_wildcard_defaults_json", target: "/help", accept: "*/*", wantText: false},
 		{name: "accept_plain_q_zero_defaults_json", target: "/help", accept: "text/plain;q=0", wantText: false},
+		{name: "accept_plain_q_invalid_defaults_json", target: "/help", accept: "text/plain;q=abc", wantText: false},
+		{name: "accept_plain_q_nan_defaults_json", target: "/help", accept: "text/plain;q=NaN", wantText: false},
+		{name: "accept_plain_q_inf_defaults_json", target: "/help", accept: "application/json;q=1, text/plain;q=Inf", wantText: false},
+		{name: "accept_plain_q_gt_one_defaults_json", target: "/help", accept: "application/json;q=1, text/plain;q=2.0", wantText: false},
 	}
 
 	for _, tc := range cases {
