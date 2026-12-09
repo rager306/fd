@@ -17,7 +17,7 @@ const (
 	publicReadyPath     = "/ready"
 	publicHealthPath    = "/health"
 	publicV1Healthcheck = "/v1/healthcheck"
-	publicMetrics       = "/metrics"
+	metricsPath         = "/metrics"
 	publicDocs          = "/docs"
 	publicOpenAPI       = "/openapi.json"
 )

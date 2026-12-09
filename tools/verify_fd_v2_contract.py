@@ -246,8 +246,8 @@ def main() -> int:
     if not API_KEY:
         print(
             "FD_API_KEY is not set: protected routes fail closed, so most checks would\n"
-            "report 401. Export the running service key first, for example:\n"
-            "  export FD_API_KEY=$(docker exec fd_api printenv FD_API_KEY)",
+            "report 401. Load the service key from .env first, for example:\n"
+            "  set -a && source .env && set +a",
             file=sys.stderr,
         )
         return 2

@@ -48,84 +48,6 @@ func (f warmupModelFunc) Embed(ctx context.Context, texts []string) ([][]float32
 	return f(ctx, texts)
 }
 
-func TestStartModelWarmupMarksStateReady(t *testing.T) {
-	state := lifecycle.NewState()
-	model := warmupModelFunc(func(_ context.Context, _ []string) ([][]float32, error) {
-		return [][]float32{{1}}, nil
-	})
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-
-	startModelWarmup(logger, state, model, time.Second)
-	waitForCondition(t, state.IsReady)
-}
-
-func TestStartModelWarmupStoresError(t *testing.T) {
-	state := lifecycle.NewState()
-	boom := errors.New("boom")
-	model := warmupModelFunc(func(_ context.Context, _ []string) ([][]float32, error) {
-		return nil, boom
-	})
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-
-	startModelWarmup(logger, state, model, time.Second)
-	waitForCondition(t, func() bool {
-		return errors.Is(state.LastError(), boom)
-	})
-	if state.IsReady() {
-		t.Fatal("state should not be ready after warmup failure")
-	}
-}
-
-func TestStartModelWarmupRetriesAndMarksReady(t *testing.T) {
-	state := lifecycle.NewState()
-	boom := errors.New("boom")
-	var attempts atomic.Int32
-	model := warmupModelFunc(func(_ context.Context, _ []string) ([][]float32, error) {
-		if attempts.Add(1) == 1 {
-			return nil, boom
-		}
-		return [][]float32{{1}}, nil
-	})
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-
-	startModelWarmupWithPolicy(logger, state, model, time.Second, warmupRetryPolicy{
-		maxAttempts: 3,
-		backoff:     func(int) time.Duration { return 0 },
-	})
-
-	waitForCondition(t, state.IsReady)
-	if attempts.Load() != 2 {
-		t.Fatalf("attempts = %d, want 2", attempts.Load())
-	}
-	if err := state.LastError(); err != nil {
-		t.Fatalf("LastError after successful retry = %v, want nil", err)
-	}
-}
-
-func TestStartModelWarmupRecordsTerminalErrorAfterMaxAttempts(t *testing.T) {
-	state := lifecycle.NewState()
-	boom := errors.New("boom")
-	var attempts atomic.Int32
-	model := warmupModelFunc(func(_ context.Context, _ []string) ([][]float32, error) {
-		attempts.Add(1)
-		return nil, boom
-	})
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-
-	startModelWarmupWithPolicy(logger, state, model, time.Second, warmupRetryPolicy{
-		maxAttempts: 3,
-		backoff:     func(int) time.Duration { return 0 },
-	})
-
-	waitForCondition(t, func() bool { return attempts.Load() == 3 })
-	if !errors.Is(state.LastError(), boom) {
-		t.Fatalf("LastError = %v, want boom", state.LastError())
-	}
-	if state.IsReady() {
-		t.Fatal("state should not be ready after terminal warmup failure")
-	}
-}
-
 func TestReportHTTPServerErrorIgnoresWrappedServerClosed(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	shutdownCh := make(chan os.Signal, 1)
@@ -376,11 +298,11 @@ func TestEmbeddingRuntimeConfigHealthReturnsSafeTEIMetadata(t *testing.T) {
 
 func TestWarmupRetryPolicyFromEnvDefaultsTo5(t *testing.T) {
 	policy := warmupRetryPolicyFromEnv()
-	if policy.maxAttempts != 5 {
-		t.Fatalf("maxAttempts = %d, want 5", policy.maxAttempts)
+	if policy.MaxAttempts != 5 {
+		t.Fatalf("MaxAttempts = %d, want 5", policy.MaxAttempts)
 	}
-	if policy.backoff(1) != 5*time.Second {
-		t.Fatalf("backoff(1) = %s, want 5s", policy.backoff(1))
+	if policy.Backoff(1) != 5*time.Second {
+		t.Fatalf("Backoff(1) = %s, want 5s", policy.Backoff(1))
 	}
 }
 
@@ -772,6 +694,173 @@ func TestValkeyEnvHelpersPreferPrimaryAndFallBackToLegacyRedis(t *testing.T) {
 		}
 		if got := valkeyPoolSizeFromEnv(); got != 80 {
 			t.Fatalf("pool = %d, want 80", got)
+		}
+	})
+}
+
+func TestParseCLIArgs(t *testing.T) {
+	opts, err := parseCLIArgs(nil)
+	if err != nil {
+		t.Fatalf("empty args returned error: %v", err)
+	}
+	if opts.healthcheck || opts.healthcheckURL != "" {
+		t.Fatalf("unexpected default opts: %+v", opts)
+	}
+
+	opts, err = parseCLIArgs([]string{"-healthcheck", "-healthcheck-url", "http://127.0.0.1:9000/health"})
+	if err != nil {
+		t.Fatalf("healthcheck flags returned error: %v", err)
+	}
+	if !opts.healthcheck || opts.healthcheckURL != "http://127.0.0.1:9000/health" {
+		t.Fatalf("parsed opts = %+v", opts)
+	}
+
+	if _, err := parseCLIArgs([]string{"-unknown-flag"}); err == nil {
+		t.Fatal("expected error for unknown flag")
+	}
+	if _, err := parseCLIArgs([]string{"positional"}); err == nil {
+		t.Fatal("expected error for positional argument")
+	}
+	if _, err := parseCLIArgs([]string{"-healthcheck-url", "http://127.0.0.1:8000/health"}); err == nil {
+		t.Fatal("expected error when -healthcheck-url is passed without -healthcheck")
+	}
+}
+
+func TestResolveListenAddrHandlesIPv4AndIPv6(t *testing.T) {
+	cases := []struct {
+		bindHost string
+		port     string
+		want     string
+	}{
+		{"0.0.0.0", "8000", "0.0.0.0:8000"},
+		{"::1", "9090", "[::1]:9090"},
+		{"[::1]", "9090", "[::1]:9090"},
+		{"::", "8000", "[::]:8000"},
+	}
+	for _, tc := range cases {
+		if got := resolveListenAddr(tc.bindHost, tc.port); got != tc.want {
+			t.Fatalf("resolveListenAddr(%q, %q) = %q, want %q", tc.bindHost, tc.port, got, tc.want)
+		}
+	}
+}
+
+func TestResolveHealthcheckURL(t *testing.T) {
+	t.Run("default_port_and_wildcard_bind_host", func(t *testing.T) {
+		t.Setenv("PORT", "")
+		t.Setenv("BIND_HOST", "0.0.0.0")
+		got, err := resolveHealthcheckURL("")
+		if err != nil {
+			t.Fatalf("resolveHealthcheckURL: %v", err)
+		}
+		if got != "http://127.0.0.1:8000/health" {
+			t.Fatalf("url = %q, want http://127.0.0.1:8000/health", got)
+		}
+	})
+
+	t.Run("ipv6_wildcard_and_bracketed_loopback", func(t *testing.T) {
+		t.Setenv("PORT", "9090")
+		t.Setenv("BIND_HOST", "::")
+		got, err := resolveHealthcheckURL("")
+		if err != nil || got != "http://[::1]:9090/health" {
+			t.Fatalf("ipv6 wildcard = (%q, %v), want http://[::1]:9090/health", got, err)
+		}
+		t.Setenv("BIND_HOST", "[::1]")
+		got, err = resolveHealthcheckURL("")
+		if err != nil || got != "http://[::1]:9090/health" {
+			t.Fatalf("bracketed ipv6 = (%q, %v), want http://[::1]:9090/health", got, err)
+		}
+	})
+
+	t.Run("invalid_port_and_bind_host", func(t *testing.T) {
+		t.Setenv("PORT", "70000")
+		if _, err := resolveHealthcheckURL(""); err == nil {
+			t.Fatal("expected error for out-of-range PORT")
+		}
+		t.Setenv("PORT", "8000")
+		t.Setenv("BIND_HOST", "127.0.0.1/evil")
+		if _, err := resolveHealthcheckURL(""); err == nil {
+			t.Fatal("expected error for malformed BIND_HOST")
+		}
+	})
+
+	t.Run("explicit_override_valid_and_invalid", func(t *testing.T) {
+		got, err := resolveHealthcheckURL("http://127.0.0.1:8123/health")
+		if err != nil || got != "http://127.0.0.1:8123/health" {
+			t.Fatalf("override = (%q, %v)", got, err)
+		}
+		for _, bad := range []string{
+			"file:///etc/passwd",
+			"http://:8000/health",
+			"http://user:pass@127.0.0.1:8000/health",
+		} {
+			if _, err := resolveHealthcheckURL(bad); err == nil {
+				t.Fatalf("expected error for invalid probe url %q", bad)
+			}
+		}
+	})
+}
+
+func TestRunHealthcheckStatusAndTimeout(t *testing.T) {
+	t.Run("ok_200_drains_and_closes_body", func(t *testing.T) {
+		body := &trackingHealthBody{reader: bytes.NewReader([]byte(`{"status":"ok"}`))}
+		client := &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+			}),
+		}
+		if err := runHealthcheck(context.Background(), "http://127.0.0.1:8000/health", client); err != nil {
+			t.Fatalf("runHealthcheck 200 failed: %v", err)
+		}
+		if !body.readClosed {
+			t.Fatal("expected healthcheck response body to be closed")
+		}
+		if body.bytesRead != int64(len(`{"status":"ok"}`)) {
+			t.Fatalf("bytesRead = %d, want full body drained", body.bytesRead)
+		}
+	})
+
+	t.Run("503_returns_error_without_body_leak", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("internal-secret-body"))
+		}))
+		defer srv.Close()
+
+		err := runHealthcheck(context.Background(), srv.URL, nil)
+		if err == nil {
+			t.Fatal("expected error for 503 response")
+		}
+		if strings.Contains(err.Error(), "internal-secret-body") {
+			t.Fatalf("error leaked response body: %v", err)
+		}
+	})
+
+	t.Run("redirect_not_followed", func(t *testing.T) {
+		targetHit := false
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			targetHit = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer target.Close()
+
+		redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL, http.StatusFound)
+		}))
+		defer redirector.Close()
+
+		if err := runHealthcheck(context.Background(), redirector.URL, nil); err == nil {
+			t.Fatal("expected 302 redirect to fail healthcheck")
+		}
+		if targetHit {
+			t.Fatal("healthcheck should not follow redirects")
+		}
+	})
+
+	t.Run("canceled_context_fails_fast", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := runHealthcheck(ctx, "http://127.0.0.1:1/health", nil); err == nil {
+			t.Fatal("expected canceled context to fail")
 		}
 	})
 }

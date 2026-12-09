@@ -4,13 +4,17 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -171,11 +175,13 @@ func reportHTTPServerError(logger *slog.Logger, addr string, listen func() error
 // ReadHeaderTimeout stays at 10s: request bodies are small (S01 caps at 10MB),
 // and slow header writers must not hold a connection open (gosec G112).
 const (
-	defaultHTTPReadTimeout       = 35 * time.Second
-	defaultHTTPWriteTimeout      = 165 * time.Second
-	defaultHTTPIdleTimeout       = 75 * time.Second
-	defaultHTTPReadHeaderTimeout = 10 * time.Second
-	maxTEIHealthDrainBytes       = 64 << 10
+	defaultHTTPReadTimeout        = 35 * time.Second
+	defaultHTTPWriteTimeout       = 165 * time.Second
+	defaultHTTPIdleTimeout        = 75 * time.Second
+	defaultHTTPReadHeaderTimeout  = 10 * time.Second
+	defaultHealthcheckTimeout     = 2 * time.Second
+	maxTEIHealthDrainBytes        = 64 << 10
+	maxLocalHealthcheckDrainBytes = 64 << 10
 )
 
 // positiveDurationFromEnv returns a positive Go duration from the environment,
@@ -201,99 +207,24 @@ func newHTTPServer(addr string, handler http.Handler) *http.Server {
 	}
 }
 
-type warmupRetryPolicy struct {
-	maxAttempts int
-	backoff     func(attempt int) time.Duration
-}
-
-func defaultWarmupRetryPolicy() warmupRetryPolicy {
-	return warmupRetryPolicy{
-		maxAttempts: 3,
-		backoff: func(attempt int) time.Duration {
-			return 2 * time.Second << max(attempt-1, 0)
-		},
-	}
-}
-
 // warmupRetryPolicyFromEnv builds the startup warmup retry policy from
-// environment. This expands the startup window over the legacy
-// defaultWarmupRetryPolicy so fd-api survives a slow TEI startup (CPU BERT
-// load ~15-20s) without operator intervention. Backoff is a fixed interval
-// rather than exponential: the legacy doubling backoff (2s,4s,8s) blew past
-// the TEI load window and looked like a hang in logs.
+// environment so fd-api survives a slow TEI startup (CPU BERT load ~15-20s)
+// without operator intervention.
 //
 // Env knobs (all safe to leave unset):
 //
 //	FD_WARMUP_START_MAX_ATTEMPTS  default 5   (>=1, clamped)
 //	FD_WARMUP_START_BACKOFF_SEC   default 5   (>=0, 0 disables backoff)
-func warmupRetryPolicyFromEnv() warmupRetryPolicy {
+func warmupRetryPolicyFromEnv() lifecycle.WarmupRetryPolicy {
 	maxAttempts := envutil.Int("FD_WARMUP_START_MAX_ATTEMPTS", 5)
 	if maxAttempts < 1 {
 		maxAttempts = 1
 	}
 	backoffSeconds := envutil.Int("FD_WARMUP_START_BACKOFF_SEC", 5)
 	backoff := time.Duration(backoffSeconds) * time.Second
-	return warmupRetryPolicy{
-		maxAttempts: maxAttempts,
-		backoff:     func(int) time.Duration { return backoff },
-	}
-}
-
-func startModelWarmup(logger *slog.Logger, state *lifecycle.State, model embed.Embedder, timeout time.Duration) {
-	startModelWarmupWithPolicy(logger, state, model, timeout, defaultWarmupRetryPolicy())
-}
-
-func startModelWarmupWithPolicy(logger *slog.Logger, state *lifecycle.State, model embed.Embedder, timeout time.Duration, policy warmupRetryPolicy) {
-	if policy.maxAttempts < 1 {
-		policy.maxAttempts = 1
-	}
-	if policy.backoff == nil {
-		policy.backoff = func(int) time.Duration { return 0 }
-	}
-
-	go func() {
-		started := time.Now()
-		logger.Info("model warmup started", "timeout", timeout.String(), "max_attempts", policy.maxAttempts)
-		var lastErr error
-		for attempt := 1; attempt <= policy.maxAttempts; attempt++ {
-			attemptStarted := time.Now()
-			ctx, cancel := context.WithTimeout(context.Background(), timeout)
-			err := lifecycle.PreWarm(ctx, model)
-			cancel()
-			if err == nil {
-				state.MarkWarmupDone()
-				logger.Info("model warmup done", "attempt", attempt, "latency_ms", time.Since(started).Milliseconds())
-				return
-			}
-
-			lastErr = err
-			state.SetLastError(err)
-			logger.Warn("model warmup attempt failed", "attempt", attempt, "max_attempts", policy.maxAttempts, "error", err, "latency_ms", time.Since(attemptStarted).Milliseconds())
-			if attempt == policy.maxAttempts {
-				break
-			}
-			if err := sleepWarmupBackoff(context.Background(), policy.backoff(attempt)); err != nil {
-				lastErr = err
-				state.SetLastError(err)
-				break
-			}
-		}
-
-		logger.Error("model warmup failed", "error", lastErr, "attempts", policy.maxAttempts, "latency_ms", time.Since(started).Milliseconds())
-	}()
-}
-
-func sleepWarmupBackoff(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return nil
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	return lifecycle.WarmupRetryPolicy{
+		MaxAttempts: maxAttempts,
+		Backoff:     func(int) time.Duration { return backoff },
 	}
 }
 
@@ -672,7 +603,10 @@ func run() error {
 		maxInFlightCapacity: maxInFlightCapacity,
 		logger:              logger,
 	})
-	warmupHandler := handlers.NewWarmupHandler(lifecycleState, embeddingClient, defaultWarmupTimeout)
+	warmupCtx, warmupCancel := context.WithCancel(context.Background())
+	defer warmupCancel()
+	warmupCtrl := lifecycle.NewWarmupController(warmupCtx, lifecycleState, embeddingClient, defaultWarmupTimeout, logger)
+	warmupHandler := handlers.NewWarmupHandlerWithController(warmupCtrl)
 	userRateLimit := middleware.UserRateLimitFromEnv()
 	queueEnabled := envutil.BoolOrDefault("FD_QUEUE_ENABLED", false)
 	var queueCfg queueRoutesConfig
@@ -713,7 +647,7 @@ func run() error {
 	})
 	defer stopQueue()
 
-	addr := bindHost + ":" + port
+	addr := resolveListenAddr(bindHost, port)
 	srv := newHTTPServer(addr, r)
 
 	sigCh := make(chan os.Signal, 1)
@@ -723,28 +657,27 @@ func run() error {
 
 	warmupPolicy := warmupRetryPolicyFromEnv()
 	logger.Info("model warmup policy",
-		"max_attempts", warmupPolicy.maxAttempts,
-		"backoff", warmupPolicy.backoff(1).String(),
+		"max_attempts", warmupPolicy.MaxAttempts,
+		"backoff", warmupPolicy.Backoff(1).String(),
 	)
-	startModelWarmupWithPolicy(logger, lifecycleState, embeddingClient, defaultWarmupTimeout, warmupPolicy)
+	warmupCtrl.StartStartup(warmupCtx, warmupPolicy)
 
-	// M051-h1xr44 S01/T03: background warmup recovery. Survives the
-	// startup-time race when fd_api starts before TEI finishes BERT load
-	// (~15-20s on CPU) by retrying PreWarm periodically until IsWarmupDone.
-	// Cancelled on signal so the goroutine exits deterministically.
-	recoveryCtx, recoveryCancel := context.WithCancel(context.Background())
-	defer recoveryCancel()
+	// Background warmup recovery coordinated with startup and manual POST /warmup
+	// behind warmupCtrl; cancelled immediately on shutdown signal before HTTP drain.
 	recoveryInterval := time.Duration(envutil.Int("FD_WARMUP_RECOVERY_INTERVAL_SEC", 30)) * time.Second
 	recoveryEnabled := envutil.BoolOrDefault("FD_WARMUP_RECOVERY_ENABLED", true)
 	logger.Info("warmup recovery config",
 		"enabled", recoveryEnabled,
 		"interval", recoveryInterval.String(),
 	)
-	lifecycle.StartWarmupRecovery(recoveryCtx, logger, lifecycleState, embeddingClient, defaultWarmupTimeout, recoveryInterval, recoveryEnabled)
+	warmupCtrl.StartRecovery(warmupCtx, recoveryInterval, recoveryEnabled)
 
-	if err := lifecycle.AwaitSignalAndShutdown(
+	sig := <-sigCh
+	lifecycleState.BeginShutdown()
+	warmupCancel()
+	if err := lifecycle.GracefulShutdown(
 		context.Background(),
-		sigCh,
+		sig.String(),
 		srv,
 		lifecycleState,
 		logger,
@@ -756,9 +689,131 @@ func run() error {
 	return nil
 }
 
-// main runs the service and exits non-zero on any fatal startup or shutdown
-// error. Cleanup lives in run's defers, which run on the normal return path.
+func resolveListenAddr(bindHost, port string) string {
+	host := strings.Trim(strings.TrimSpace(bindHost), "[]")
+	return net.JoinHostPort(host, strings.TrimSpace(port))
+}
+
+type cliOptions struct {
+	healthcheck    bool
+	healthcheckURL string
+}
+
+func parseCLIArgs(args []string) (cliOptions, error) {
+	fs := flag.NewFlagSet("fd-api", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	var opts cliOptions
+	fs.BoolVar(&opts.healthcheck, "healthcheck", false, "probe the running server /health endpoint and exit 0 on HTTP 200")
+	fs.StringVar(&opts.healthcheckURL, "healthcheck-url", "", "override the URL probed by -healthcheck")
+	if err := fs.Parse(args); err != nil {
+		return cliOptions{}, err
+	}
+	if fs.NArg() > 0 {
+		return cliOptions{}, fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	if strings.TrimSpace(opts.healthcheckURL) != "" && !opts.healthcheck {
+		return cliOptions{}, errors.New("-healthcheck-url requires -healthcheck")
+	}
+	return opts, nil
+}
+
+func resolveHealthcheckURL(override string) (string, error) {
+	if trimmed := strings.TrimSpace(override); trimmed != "" {
+		return validateProbeURL(trimmed)
+	}
+
+	portStr := strings.TrimSpace(getEnv("PORT", "8000"))
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", fmt.Errorf("invalid PORT %q for healthcheck", portStr)
+	}
+
+	host := strings.Trim(strings.TrimSpace(getEnv("BIND_HOST", "127.0.0.1")), "[]")
+	if strings.ContainsAny(host, "/@?#") {
+		return "", fmt.Errorf("invalid BIND_HOST %q for healthcheck", host)
+	}
+	switch host {
+	case "", "0.0.0.0":
+		host = "127.0.0.1"
+	case "::":
+		host = "::1"
+	}
+	return validateProbeURL("http://" + net.JoinHostPort(host, strconv.Itoa(port)) + "/health")
+}
+
+func validateProbeURL(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid healthcheck url: %w", err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Opaque != "" {
+		return "", fmt.Errorf("healthcheck url must use http or https with a host and no credentials")
+	}
+	return u.String(), nil
+}
+
+func runHealthcheck(ctx context.Context, rawURL string, client *http.Client) error {
+	targetURL, err := validateProbeURL(rawURL)
+	if err != nil {
+		return err
+	}
+	if client == nil {
+		client = &http.Client{
+			Timeout: defaultHealthcheckTimeout,
+			Transport: &http.Transport{
+				Proxy:             nil,
+				DisableKeepAlives: true,
+			},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, defaultHealthcheckTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, http.NoBody)
+	if err != nil {
+		return fmt.Errorf("build healthcheck request: %w", err)
+	}
+	resp, err := client.Do(req) //nolint:gosec // G107: scheme/host validated by validateProbeURL for local container healthcheck
+	if err != nil {
+		return fmt.Errorf("healthcheck request failed: %w", err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxLocalHealthcheckDrainBytes))
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("healthcheck returned status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// main runs the service (or -healthcheck probe) and exits non-zero on any fatal
+// startup, healthcheck, or shutdown error. Cleanup lives in run's defers, which
+// run on the normal return path.
 func main() {
+	opts, err := parseCLIArgs(os.Args[1:])
+	if err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	if opts.healthcheck {
+		targetURL, resolveErr := resolveHealthcheckURL(opts.healthcheckURL)
+		if resolveErr != nil {
+			_, _ = fmt.Fprintln(os.Stderr, resolveErr)
+			os.Exit(1)
+		}
+		if probeErr := runHealthcheck(context.Background(), targetURL, nil); probeErr != nil {
+			_, _ = fmt.Fprintln(os.Stderr, probeErr)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(); err != nil {
 		os.Exit(1)
 	}
