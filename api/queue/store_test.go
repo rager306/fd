@@ -99,3 +99,51 @@ func TestResultStoreCopiesAndValidatesResults(t *testing.T) {
 		t.Fatal("completion created unreserved entry")
 	}
 }
+
+func TestResultStoreFailedItemReleasesReservedVectorBytes(t *testing.T) {
+	// Budget fits exactly one 128x1024 item (524,288 bytes) plus one small failed error.
+	const oneBatchBytes = 128 * 1024 * 4
+	s := NewResultStoreWithLimits(oneBatchBytes+256, 10)
+	t.Cleanup(func() { _ = s.Close() })
+
+	id1 := "0000000000000001"
+	id2 := "0000000000000002"
+	id3 := "0000000000000003"
+	if !s.ReservePending(id1, 1, 128, 1024) {
+		t.Fatal("first reservation failed")
+	}
+	if s.ReservePending(id2, 2, 128, 1024) {
+		t.Fatal("second full reservation should exceed budget while first is pending")
+	}
+
+	// Failing id1 releases its 512 KiB vector reservation down to len("boom")=4 bytes.
+	s.CompleteExisting(id1, &Result{Status: StatusFailed, Err: errors.New("boom")})
+	if !s.ReservePending(id2, 2, 128, 1024) {
+		t.Fatal("failed reservation did not release phantom vector bytes")
+	}
+
+	// Invalid completed result branch also transitions to StatusFailed and releases bytes.
+	s.CompleteExisting(id2, &Result{Status: StatusCompleted, Dims: 512, Embeddings: nil})
+	if !s.ReservePending(id3, 3, 128, 1024) {
+		t.Fatal("invalid-result StatusFailed branch did not release vector bytes")
+	}
+
+	// Lazy expiry in Get must unlink expiryElem so subsequent evictLocked cannot double-subtract.
+	s.mu.Lock()
+	s.data[id1].ts = time.Now().Add(-2 * defaultResultTTL)
+	s.mu.Unlock()
+	if _, ok := s.Get(id1); ok {
+		t.Fatal("expired failed entry should not be returned by Get")
+	}
+	s.evict()
+	s.mu.Lock()
+	used := s.usedBytes
+	expiryLen := s.expiryOrder.Len()
+	s.mu.Unlock()
+	if used < 0 {
+		t.Fatalf("usedBytes underflowed to %d", used)
+	}
+	if expiryLen != 1 {
+		t.Fatalf("expiryOrder.Len() = %d, want 1 (only id2)", expiryLen)
+	}
+}
