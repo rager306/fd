@@ -598,6 +598,7 @@ func run() error {
 	r.NoMethod(handlers.MethodNotAllowedMiddleware())
 
 	embedHandler := handlers.NewEmbeddingsHandler(embeddingClient, tiered, modelID, logger)
+	embedHandler.SetCacheNamespace(valkeyOptions.Namespace.String())
 	batchHandler := handlers.NewBatchHandler(embeddingClient, tiered, modelID, logger)
 	v1BatchHandler := handlers.NewV1BatchHandler(embeddingClient, tiered, logger)
 	cacheHandler := handlers.NewCacheHandler(tiered)

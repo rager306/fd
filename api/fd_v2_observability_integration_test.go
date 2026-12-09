@@ -107,6 +107,36 @@ func TestFdV2ObservabilityHeaders(t *testing.T) {
 			t.Fatalf("Connection = %q, want keep-alive", got)
 		}
 	})
+	t.Run("T-HDR-10 embeddings 304 keeps model and dimensions headers", func(t *testing.T) {
+		first := serveObservabilityRequest(r, http.MethodPost, "/v1/embeddings", `{"model":"test","input":"hello","dimensions":512}`, "")
+		if first.Code != http.StatusOK {
+			t.Fatalf("first status = %d, want 200", first.Code)
+		}
+		etag := first.Header().Get(handlers.HeaderETag)
+		if etag == "" {
+			t.Fatal("first ETag is empty")
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"test","input":"hello","dimensions":512}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(handlers.HeaderIfNoneMatch, etag)
+		second := httptest.NewRecorder()
+		r.ServeHTTP(second, req)
+		if second.Code != http.StatusNotModified {
+			t.Fatalf("second status = %d, want 304", second.Code)
+		}
+		if second.Body.Len() != 0 {
+			t.Fatalf("304 body len = %d, want 0", second.Body.Len())
+		}
+		if got := second.Header().Get(middleware.HeaderModelID); got != lifecycleTestModel {
+			t.Fatalf("X-Model-Id = %q, want %q", got, lifecycleTestModel)
+		}
+		if got := second.Header().Get(middleware.HeaderDimensions); got != "512" {
+			t.Fatalf("X-Dimensions = %q, want 512", got)
+		}
+		if got := second.Header().Get(handlers.HeaderETag); got != etag {
+			t.Fatalf("ETag = %q, want %q", got, etag)
+		}
+	})
 }
 
 func TestFdV2ObservabilityHealthPayload(t *testing.T) {
@@ -151,6 +181,7 @@ func newObservabilityTestRouter(state *lifecycle.State) *gin.Engine {
 	r.Use(handlers.RecoveryMiddleware(logger))
 	r.Use(middleware.HeadersMiddleware(info, lifecycleTestModel))
 	r.Use(metrics.Middleware())
+	r.Use(middleware.CacheHeaders())
 	r.GET("/live", handlers.NewLiveHandler())
 	r.GET("/ready", handlers.NewReadyHandler(state))
 	r.GET("/version", handlers.NewVersionHandler(info))
