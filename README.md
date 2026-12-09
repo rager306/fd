@@ -131,7 +131,7 @@ L1 is an exact LRU with independent entry-count and payload-byte budgets. Each e
 
 Authentication uses `Authorization: Bearer <FD_API_KEY>` and compares SHA-256 digests in constant time. When `FD_API_KEY` is empty, protected routes reject every request with `401 unauthorized`; they never fall open. `OPTIONS` bypasses auth so CORS preflight completes.
 
-Public routes: `GET /live`, `/ready`, `/health`, `/v1/healthcheck`, `/docs` and `/docs/*`, `/openapi.json`. Everything else is protected, including `/version`, `/info`, `/warmup`, `/metrics`, `/v1/traces`, `/v1/cache/*`, `/v1/embeddings`, both batch endpoints, and `/v1/queue`.
+Public routes: `GET /live`, `/ready`, `/health`, `/v1/healthcheck`, `/help`, `/docs` and `/docs/*`, `/openapi.json`. Everything else is protected, including `/version`, `/info`, `/warmup`, `/metrics`, `/v1/traces`, `/v1/cache/*`, `/v1/embeddings`, both batch endpoints, and `/v1/queue`.
 
 ### Endpoints
 
@@ -149,6 +149,7 @@ Public routes: `GET /live`, `/ready`, `/health`, `/v1/healthcheck`, `/docs` and 
 | `POST` | `/v1/cache/delete` | Delete one input or an array; evicts canonical L1 plus both `:d1024` and legacy `:d512` L2 keys. |
 | `POST` | `/v1/queue` | Async submission; `202`, or `503` with `Retry-After: 5` when full. |
 | `GET` | `/v1/queue/:id` | Poll: `202` pending, `200` done, `500` failed, `404` unknown or expired. |
+| `GET` | `/help` | Public self-describing guide (JSON default; `?format=text` or `Accept: text/plain` for terminal view). |
 | `GET` | `/openapi.json`, `/docs` | OpenAPI 3.1 document and Swagger UI. |
 
 Unknown paths return `404 not_found`. A known path with the wrong method returns `405 method_not_allowed` plus an `Allow` header.

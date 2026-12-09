@@ -87,11 +87,11 @@ func TestRateLimitFromEnv(t *testing.T) {
 
 func TestRateLimitEnvHelpersFallback(t *testing.T) {
 	t.Setenv("FD_RATE_LIMIT_ENABLED", "off")
-	if rateLimitEnabledFromEnv() {
-		t.Fatal("rateLimitEnabledFromEnv = true, want false")
+	if RateLimitEnabledFromEnv() {
+		t.Fatal("RateLimitEnabledFromEnv = true, want false")
 	}
 	t.Setenv("FD_RATE_LIMIT_ENABLED", "true")
-	if !rateLimitEnabledFromEnv() {
-		t.Fatal("rateLimitEnabledFromEnv = false, want true")
+	if !RateLimitEnabledFromEnv() {
+		t.Fatal("RateLimitEnabledFromEnv = false, want true")
 	}
 }

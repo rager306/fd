@@ -58,6 +58,11 @@ func NewTraceStoreFromEnv() *TraceStore {
 	return NewTraceStore(defaultTraceCapacity, tracesEnabledFromEnv())
 }
 
+// Enabled reports whether trace recording is active on this store.
+func (s *TraceStore) Enabled() bool {
+	return s != nil && s.enabled
+}
+
 // Middleware records completed requests into the trace ring, excluding
 // high-frequency health/metrics probes so they do not evict inference traces.
 func (s *TraceStore) Middleware(modelID string) gin.HandlerFunc {

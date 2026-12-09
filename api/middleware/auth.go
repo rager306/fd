@@ -19,6 +19,7 @@ const (
 	publicV1Healthcheck = "/v1/healthcheck"
 	metricsPath         = "/metrics"
 	publicDocs          = "/docs"
+	publicHelp          = "/help"
 	publicOpenAPI       = "/openapi.json"
 )
 
@@ -74,6 +75,7 @@ func isAuthPublicPath(path string) bool {
 		path == publicHealthPath ||
 		path == publicV1Healthcheck ||
 		path == publicOpenAPI ||
+		path == publicHelp ||
 		path == publicDocs ||
 		strings.HasPrefix(path, publicDocs+"/")
 }

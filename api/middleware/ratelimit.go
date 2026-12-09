@@ -55,12 +55,12 @@ func NewRateLimiter(rpm int) *RateLimiter {
 
 // IPRateLimitFromEnv returns per-IP rate limiting middleware from env.
 func IPRateLimitFromEnv() gin.HandlerFunc {
-	return IPRateLimit(rateLimitEnabledFromEnv(), envutil.PositiveInt("FD_RATE_LIMIT_IP_RPM", defaultIPRateLimitRPM))
+	return IPRateLimit(RateLimitEnabledFromEnv(), envutil.PositiveInt("FD_RATE_LIMIT_IP_RPM", defaultIPRateLimitRPM))
 }
 
 // UserRateLimitFromEnv returns per-user rate limiting middleware from env.
 func UserRateLimitFromEnv() gin.HandlerFunc {
-	return UserRateLimit(rateLimitEnabledFromEnv(), envutil.PositiveInt("FD_RATE_LIMIT_USER_RPM", defaultUserRateLimitRPM))
+	return UserRateLimit(RateLimitEnabledFromEnv(), envutil.PositiveInt("FD_RATE_LIMIT_USER_RPM", defaultUserRateLimitRPM))
 }
 
 // IPRateLimit limits requests per client IP when enabled.
@@ -201,6 +201,7 @@ func userFromValidatedRequest(c *gin.Context) string {
 	return *req.User
 }
 
-func rateLimitEnabledFromEnv() bool {
+// RateLimitEnabledFromEnv reports whether FD_RATE_LIMIT_ENABLED is active.
+func RateLimitEnabledFromEnv() bool {
 	return strings.EqualFold(os.Getenv("FD_RATE_LIMIT_ENABLED"), "true")
 }
