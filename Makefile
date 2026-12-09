@@ -2,16 +2,18 @@ GO ?= go
 GO_TAGS ?= go_json
 GOLANGCI_LINT_VERSION ?= v2.12.2
 GOLANGCI_LINT ?= $(if $(shell golangci-lint version 2>/dev/null | grep -F "$(patsubst v%,%,$(GOLANGCI_LINT_VERSION))"),golangci-lint,$(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION))
-GOVULNCHECK ?= $(if $(shell command -v govulncheck 2>/dev/null),govulncheck,$(GO) run golang.org/x/vuln/cmd/govulncheck@latest)
+GOVULNCHECK_VERSION ?= v1.10.0
+GOVULNCHECK ?= $(if $(shell command -v govulncheck 2>/dev/null),govulncheck,$(GO) run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION))
 
-.PHONY: help fmt fmt-fix vet lint test test-full vuln check bench docker-build
+.PHONY: help fmt fmt-fix vet vet-integration lint test test-full vuln check bench docker-build
 
 help:
 	@echo "Targets:"
 	@echo "  make check        Run all local CI gates (fmt, vet, lint, test, vuln)"
 	@echo "  make fmt          Verify Go formatting without modifying files"
 	@echo "  make fmt-fix      Format Go files under api/ in place"
-	@echo "  make vet          Run go vet -tags=$(GO_TAGS)"
+	@echo "  make vet              Run go vet -tags=$(GO_TAGS)"
+	@echo "  make vet-integration  Vet and compile tests/integration without running it"
 	@echo "  make lint         Run golangci-lint v2 with --build-tags=$(GO_TAGS)"
 	@echo "  make test         Run unit tests (-short -race -count=1 -tags=$(GO_TAGS))"
 	@echo "  make test-full    Run full Go test suite (-race -count=1 -tags=$(GO_TAGS))"
@@ -33,6 +35,9 @@ fmt-fix:
 vet:
 	cd api && $(GO) vet -tags=$(GO_TAGS) ./...
 
+vet-integration:
+	cd tests/integration && $(GO) vet ./... && $(GO) test -c . -o /dev/null
+
 lint:
 	cd api && $(GOLANGCI_LINT) run --build-tags=$(GO_TAGS) --config ../.golangci.yml ./...
 
@@ -45,7 +50,7 @@ test-full:
 vuln:
 	cd api && $(GOVULNCHECK) -tags=$(GO_TAGS) ./...
 
-check: fmt vet lint test vuln
+check: fmt vet vet-integration lint test vuln
 
 bench:
 	cd api && $(GO) test -tags=$(GO_TAGS) -run='^$$' -bench='.' -benchmem -count=3 ./...
