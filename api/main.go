@@ -250,57 +250,11 @@ func startModelWarmup(logger *slog.Logger, state *lifecycle.State, model embed.E
 }
 
 func startModelWarmupWithPolicy(logger *slog.Logger, state *lifecycle.State, model embed.Embedder, timeout time.Duration, policy warmupRetryPolicy) {
-	if policy.maxAttempts < 1 {
-		policy.maxAttempts = 1
-	}
-	if policy.backoff == nil {
-		policy.backoff = func(int) time.Duration { return 0 }
-	}
-
-	go func() {
-		started := time.Now()
-		logger.Info("model warmup started", "timeout", timeout.String(), "max_attempts", policy.maxAttempts)
-		var lastErr error
-		for attempt := 1; attempt <= policy.maxAttempts; attempt++ {
-			attemptStarted := time.Now()
-			ctx, cancel := context.WithTimeout(context.Background(), timeout)
-			err := lifecycle.PreWarm(ctx, model)
-			cancel()
-			if err == nil {
-				state.MarkWarmupDone()
-				logger.Info("model warmup done", "attempt", attempt, "latency_ms", time.Since(started).Milliseconds())
-				return
-			}
-
-			lastErr = err
-			state.SetLastError(err)
-			logger.Warn("model warmup attempt failed", "attempt", attempt, "max_attempts", policy.maxAttempts, "error", err, "latency_ms", time.Since(attemptStarted).Milliseconds())
-			if attempt == policy.maxAttempts {
-				break
-			}
-			if err := sleepWarmupBackoff(context.Background(), policy.backoff(attempt)); err != nil {
-				lastErr = err
-				state.SetLastError(err)
-				break
-			}
-		}
-
-		logger.Error("model warmup failed", "error", lastErr, "attempts", policy.maxAttempts, "latency_ms", time.Since(started).Milliseconds())
-	}()
-}
-
-func sleepWarmupBackoff(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return nil
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	ctrl := lifecycle.NewWarmupController(context.Background(), state, model, timeout, logger)
+	ctrl.StartStartup(context.Background(), lifecycle.WarmupRetryPolicy{
+		MaxAttempts: policy.maxAttempts,
+		Backoff:     policy.backoff,
+	})
 }
 
 // healthParams groups the inputs needed to build the deep /health handler.
@@ -678,7 +632,10 @@ func run() error {
 		maxInFlightCapacity: maxInFlightCapacity,
 		logger:              logger,
 	})
-	warmupHandler := handlers.NewWarmupHandler(lifecycleState, embeddingClient, defaultWarmupTimeout)
+	warmupCtx, warmupCancel := context.WithCancel(context.Background())
+	defer warmupCancel()
+	warmupCtrl := lifecycle.NewWarmupController(warmupCtx, lifecycleState, embeddingClient, defaultWarmupTimeout, logger)
+	warmupHandler := handlers.NewWarmupHandlerWithController(warmupCtrl)
 	userRateLimit := middleware.UserRateLimitFromEnv()
 	queueEnabled := envutil.BoolOrDefault("FD_QUEUE_ENABLED", false)
 	var queueCfg queueRoutesConfig
@@ -732,25 +689,26 @@ func run() error {
 		"max_attempts", warmupPolicy.maxAttempts,
 		"backoff", warmupPolicy.backoff(1).String(),
 	)
-	startModelWarmupWithPolicy(logger, lifecycleState, embeddingClient, defaultWarmupTimeout, warmupPolicy)
+	warmupCtrl.StartStartup(warmupCtx, lifecycle.WarmupRetryPolicy{
+		MaxAttempts: warmupPolicy.maxAttempts,
+		Backoff:     warmupPolicy.backoff,
+	})
 
-	// M051-h1xr44 S01/T03: background warmup recovery. Survives the
-	// startup-time race when fd_api starts before TEI finishes BERT load
-	// (~15-20s on CPU) by retrying PreWarm periodically until IsWarmupDone.
-	// Cancelled on signal so the goroutine exits deterministically.
-	recoveryCtx, recoveryCancel := context.WithCancel(context.Background())
-	defer recoveryCancel()
+	// Background warmup recovery coordinated with startup and manual POST /warmup
+	// behind warmupCtrl; cancelled immediately on shutdown signal before HTTP drain.
 	recoveryInterval := time.Duration(envutil.Int("FD_WARMUP_RECOVERY_INTERVAL_SEC", 30)) * time.Second
 	recoveryEnabled := envutil.BoolOrDefault("FD_WARMUP_RECOVERY_ENABLED", true)
 	logger.Info("warmup recovery config",
 		"enabled", recoveryEnabled,
 		"interval", recoveryInterval.String(),
 	)
-	lifecycle.StartWarmupRecovery(recoveryCtx, logger, lifecycleState, embeddingClient, defaultWarmupTimeout, recoveryInterval, recoveryEnabled)
+	warmupCtrl.StartRecovery(warmupCtx, recoveryInterval, recoveryEnabled)
 
-	if err := lifecycle.AwaitSignalAndShutdown(
+	sig := <-sigCh
+	warmupCancel()
+	if err := lifecycle.GracefulShutdown(
 		context.Background(),
-		sigCh,
+		sig.String(),
 		srv,
 		lifecycleState,
 		logger,

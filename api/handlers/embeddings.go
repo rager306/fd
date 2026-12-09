@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strconv"
 	"time"
 
 	"fd-api/embed"
@@ -71,7 +70,7 @@ func (h *EmbeddingsHandler) SetCacheNamespace(namespace string) {
 // All error envelopes go through handlers.WriteError (R-P0-18) so the
 // wire shape is OpenAI-compatible and machine-readable.
 func (h *EmbeddingsHandler) CreateEmbedding(c *gin.Context) {
-	req, ok := h.requestFromContextOrBody(c)
+	req, ok := ValidatedEmbeddingsRequest(c)
 	if !ok {
 		return
 	}
@@ -101,66 +100,6 @@ func (h *EmbeddingsHandler) CreateEmbedding(c *gin.Context) {
 		state.MarkInferenceSuccess()
 	}
 	c.JSON(http.StatusOK, buildEmbeddingsResponse(embeddings, dims, encodingFormat, h.modelID, promptTokens))
-}
-
-func (h *EmbeddingsHandler) requestFromContextOrBody(c *gin.Context) (*embed.EmbeddingsRequest, bool) {
-	// Prefer the validated request from middleware; fall back to inline
-	// binding so the handler can be mounted standalone in tests or
-	// alt entry points without the validation chain. Inline validation
-	// is intentionally minimal — production paths must wire
-	// middleware.ValidateEmbeddingsRequest.
-	if v, ok := c.Get(ContextKeyValidatedRequest); ok {
-		if req, ok := v.(*embed.EmbeddingsRequest); ok {
-			return req, true
-		}
-	}
-
-	var inline embed.EmbeddingsRequest
-	if err := c.ShouldBindJSON(&inline); err != nil {
-		WriteError(c, CodeInvalidJSON, "", "invalid JSON: "+err.Error())
-		return nil, false
-	}
-	if !validateInlineEmbeddingRequest(c, &inline) {
-		return nil, false
-	}
-	return &inline, true
-}
-
-func validateInlineEmbeddingRequest(c *gin.Context, req *embed.EmbeddingsRequest) bool {
-	if len(req.Input) == 0 {
-		WriteError(c, CodeInputRequired, "input", "input is required (non-empty array of strings)")
-		return false
-	}
-	if len(req.Input) > 128 {
-		WriteError(c, CodeBatchTooLarge, "input",
-			"batch size "+strconv.Itoa(len(req.Input))+" exceeds max 128; split into smaller batches")
-		return false
-	}
-	if req.Dimensions != nil {
-		d := *req.Dimensions
-		if d != 512 && d != 1024 {
-			WriteError(c, CodeDimensionsInvalid, "dimensions",
-				"dimensions must be 1024 or 512, got "+strconv.Itoa(d))
-			return false
-		}
-	}
-	if req.EncodingFormat != nil {
-		ef := *req.EncodingFormat
-		if ef != "float" && ef != "base64" {
-			WriteError(c, CodeEncodingInvalid, "encoding_format",
-				"encoding_format must be float or base64, got \""+ef+"\"")
-			return false
-		}
-	}
-	if req.Priority != nil && *req.Priority != "" {
-		p := *req.Priority
-		if p != "low" && p != "normal" && p != "high" {
-			WriteError(c, CodePriorityInvalid, "priority",
-				"priority must be low, normal, or high, got \""+p+"\"")
-			return false
-		}
-	}
-	return true
 }
 
 func embeddingDefaults(req *embed.EmbeddingsRequest) (dims int, encodingFormat string) {

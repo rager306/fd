@@ -120,6 +120,50 @@ func TestWarmupTriggerStoresError(t *testing.T) {
 	})
 }
 
+func TestWarmupHandlerWithSharedControllerReflectsStartupAndCancelsOnBaseCtx(t *testing.T) {
+	state := lifecycle.NewState()
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	model := &warmupTestModel{embedFunc: func(ctx context.Context, _ []string) ([][]float32, error) {
+		close(started)
+		<-ctx.Done()
+		close(canceled)
+		return nil, ctx.Err()
+	}}
+
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	ctrl := lifecycle.NewWarmupController(baseCtx, state, model, 5*time.Second, nil)
+	handler := NewWarmupHandlerWithController(ctrl)
+	r := warmupRouter(handler)
+
+	ctrl.StartStartup(baseCtx, lifecycle.WarmupRetryPolicy{MaxAttempts: 1})
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("startup warmup did not start")
+	}
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/warmup", http.NoBody))
+	body := decodeWarmupResponse(t, w)
+	if body.Status != warmupStatusWarmingUp || body.Progress != 0.5 {
+		t.Fatalf("GET /warmup during startup = %+v, want warming_up / 0.5", body)
+	}
+
+	// POST /warmup while startup is running must not spawn a second concurrent PreWarm.
+	postResp := postWarmup(t, r)
+	if postResp.Progress != 0.5 {
+		t.Fatalf("POST /warmup progress = %f, want 0.5", postResp.Progress)
+	}
+
+	baseCancel()
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("shared controller warmup was not cancelled on baseCtx cancel")
+	}
+}
+
 func serveWarmup(t *testing.T, state *lifecycle.State, model embed.Embedder, method string) *httptest.ResponseRecorder {
 	t.Helper()
 	r := warmupRouter(NewWarmupHandler(state, model, time.Second))

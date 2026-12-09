@@ -7,8 +7,20 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Added
+
+- Added root `Makefile` with single-command local CI gate (`make check` running `fmt`, `vet`, `lint`, `test`, and `vuln` with `-tags=go_json`, plus `test-full`, `bench`, and `docker-build`) and aligned `AGENTS.md` with GitNexus and `make check`.
+- Added in-binary `-healthcheck` (and `-healthcheck-url`) CLI mode in `api/main.go` with bounded 2s timeout, no-redirect transport, and `PORT`/`BIND_HOST` resolution.
+
+### Changed
+
+- Hardened `api/Dockerfile` to a shell-less non-root `FROM scratch` runtime image (`USER 65532:65532` with CA certificates, `HEALTHCHECK CMD ["/api", "-healthcheck"]`, ~14 MB vs ~72 MB), switched `docker-compose.yaml` `api` healthcheck to `["CMD", "/api", "-healthcheck"]` (preserving `127.0.0.1` loopback port bindings), and updated `.env` secret-loading instructions in `tools/verify_fd_v2_contract.py` and `CONTRIBUTING.md`.
+- Cleaned up residual Valkey/auth naming (`api/cache/valkey_binary_test.go`, removed empty `api/handlers/constants.go`, renamed `publicMetrics` to `metricsPath`, and corrected middleware ordering comments).
+
 ### Fixed
 
+- Consolidated `/v1/embeddings` and `/v1/queue` request body-limit (`10 MiB`), JSON bind error mapping (`*http.MaxBytesError`, `*json.UnmarshalTypeError`), and payload validation (`1.2M` total-char cap, batch size, dimensions, encoding format, priority) into `api/handlers/embeddings_validation.go` shared by middleware and standalone handler paths.
+- Coordinated startup retry warmup, periodic recovery warmup, and manual `POST /warmup` through a single-flight, shutdown-cancellable `lifecycle.WarmupController` that cancels in-flight warmup immediately on `SIGTERM`/`SIGINT` before HTTP drain and prevents late failures from clobbering a ready state.
 - Fixed `CoalescingEmbedder` head-of-line blocking, `Close()` send-on-closed-channel panic, and per-batch timer leaks by switching to an idempotent `closeOnce`/`stopCh`/`runDone` shutdown protocol, bounded asynchronous batch dispatch, in-batch text deduplication, backend count validation, and `fd_coalesce_{batches_total,batch_size,dedup_saved_total}` Prometheus metrics.
 - Replaced hand-built OpenAPI 3.1 map assembly with an embedded `api/openapi/openapi.json` document covering all 19 server routes (adding `/embeddings/batch`, `/v1/cache/flush`, `/v1/cache/delete`, `/v1/queue`, and `/v1/queue/{id}`), `200`/`202` on `POST /warmup`, `text/html` on `GET /docs`, `If-None-Match`/`304`, and explicit `"security": []` overrides on the 6 public endpoints, guarded by an automated Gin/auth parity test.
 - Bound the `api` service port in `docker-compose.yaml` to loopback (`127.0.0.1:8000:8000`) so all three Compose-published endpoints (`api:8000`, `tei:30080`, `valkey:6379`) stay reachable only from the local host.

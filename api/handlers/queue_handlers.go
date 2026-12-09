@@ -52,7 +52,7 @@ func (h *QueueHandler) observeSubmit(result string) {
 // enqueues the inputs. On queue saturation returns 503 with a Retry-After
 // hint so producers back off under burst load.
 func (h *QueueHandler) Submit(c *gin.Context) {
-	req, ok := validatedEmbeddingsRequest(c)
+	req, ok := ValidatedEmbeddingsRequest(c)
 	if !ok {
 		return
 	}
@@ -99,27 +99,6 @@ func (h *QueueHandler) Submit(c *gin.Context) {
 		c.Header("Retry-After", queueRetryAfterSeconds)
 		WriteError(c, CodeModelOverloaded, "", "queue is saturated; retry shortly")
 	}
-}
-
-// validatedEmbeddingsRequest returns the request validated by
-// middleware.ValidateEmbeddingsRequest, falling back to inline binding and
-// validation so the handler stays usable standalone (tests, alt entry points).
-func validatedEmbeddingsRequest(c *gin.Context) (*embed.EmbeddingsRequest, bool) {
-	if v, ok := c.Get(ContextKeyValidatedRequest); ok {
-		if req, ok := v.(*embed.EmbeddingsRequest); ok {
-			return req, true
-		}
-	}
-
-	var inline embed.EmbeddingsRequest
-	if err := c.ShouldBindJSON(&inline); err != nil {
-		WriteError(c, CodeInvalidJSON, "", "invalid JSON: "+err.Error())
-		return nil, false
-	}
-	if !validateInlineEmbeddingRequest(c, &inline) {
-		return nil, false
-	}
-	return &inline, true
 }
 
 // Poll handles GET /v1/queue/:id. Returns pending (202), completed (200
