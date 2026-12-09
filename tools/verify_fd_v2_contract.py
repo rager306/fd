@@ -235,6 +235,17 @@ def run_checks() -> dict[str, Any]:
     trace_entries = traces_after.json() if traces_after.status == 200 else []
     leaked_probes = [e.get("path") for e in trace_entries if isinstance(e, dict) and e.get("path") in skipped_paths]
     add("T047", "Traces exclude health/metrics/trace probes", traces_after.status == 200 and not leaked_probes, f"leaked={leaked_probes}", traces_after.latency_ms)
+    help_json = request("GET", "/help", headers={"Authorization": ""})
+    help_text = request("GET", "/help?format=text", headers={"Authorization": ""})
+    help_ok = (
+        help_json.status == 200
+        and isinstance(help_json.json().get("endpoints"), list)
+        and len(help_json.json().get("endpoints", [])) >= 18
+        and help_text.status == 200
+        and "text/plain" in header(help_text, "Content-Type")
+        and b"QUICK START" in help_text.body
+    )
+    add("T048", "GET /help returns JSON guide and plain-text terminal view without auth", help_ok, f"json={help_json.status}, text={help_text.status}", help_json.latency_ms)
 
     return {"single_p95_ms": p95, "batch10_p95_ms": batch_p95}
 

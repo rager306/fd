@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Added
 
+- Added public `GET /help` self-describing API guide (`api/handlers/help.go`, OpenAPI 3.1 `HelpResponse`, route/auth parity test in `api/openapi_parity_test.go`) returning structured JSON by default or a terminal-friendly plain-text manual via `?format=text` / `Accept: text/plain` (`Vary: Accept`), with live readiness/feature flags, constant-sourced limits, grouped endpoint catalog, headers, error codes, and secret-free `curl` quick-start snippets.
 - Added root `Makefile` with single-command local CI gate (`make check` running `fmt`, `vet`, `lint`, `test`, and `vuln` with `-tags=go_json`, plus `test-full`, `bench`, and `docker-build`) and aligned `AGENTS.md` with GitNexus and `make check`.
 - Added in-binary `-healthcheck` (and `-healthcheck-url`) CLI mode in `api/main.go` with bounded 2s timeout, proxy-free transport, no-redirect client, and IPv4/IPv6 `PORT`/`BIND_HOST` resolution.
 

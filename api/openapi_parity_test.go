@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -29,7 +30,7 @@ func normalizeGinPathToOpenAPI(path string) string {
 
 func TestOpenAPIRouteAndSecurityParity(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	r, stopQueue := newParityRouter()
+	r, stopQueue := newParityRouter(true)
 	defer stopQueue()
 
 	liveRoutes := make(map[string]string)
@@ -53,7 +54,7 @@ func TestOpenAPIRouteAndSecurityParity(t *testing.T) {
 	assertOpenAPIAuthParity(t, r.Routes(), liveRoutes, specOps)
 }
 
-func newParityRouter() (r *gin.Engine, stop func()) {
+func newParityRouter(queueEnabled bool) (r *gin.Engine, stop func()) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	state := lifecycle.NewState()
 	info := buildinfo.New(buildinfo.Info{Version: "2.0.0", Model: lifecycleTestModel})
@@ -77,7 +78,7 @@ func newParityRouter() (r *gin.Engine, stop func()) {
 		batchHandler:        handlers.NewBatchHandler(emb, tiered, lifecycleTestModel, logger),
 		userRateLimit:       middleware.UserRateLimitFromEnv(),
 		maxInFlightCapacity: 0,
-		queueEnabled:        true,
+		queueEnabled:        queueEnabled,
 		queueConfig: queueRoutesConfig{
 			queueLimits: queueLimits{
 				queueCap:         8,
@@ -152,6 +153,64 @@ func assertOpenAPIAuthParity(t *testing.T, routes gin.RoutesInfo, liveRoutes map
 		}
 		if w.Code != http.StatusOK && hasEmptySec {
 			t.Errorf("protected route %q must not declare empty security: [] in openapi.json", key)
+		}
+	}
+}
+
+func TestHelpEndpointCoversAllLiveRoutesAndAuth(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r, stopQueue := newParityRouter(true)
+	defer stopQueue()
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/help", http.NoBody))
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /help status = %d, want 200", w.Code)
+	}
+	var help handlers.HelpResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &help); err != nil {
+		t.Fatalf("unmarshal /help: %v", err)
+	}
+
+	helpOps := make(map[string]handlers.HelpEndpoint, len(help.Endpoints))
+	for _, ep := range help.Endpoints {
+		key := strings.ToUpper(ep.Method) + " " + ep.Path
+		helpOps[key] = ep
+	}
+
+	authProbe := gin.New()
+	authProbe.Use(middleware.APIKeyAuth("help-parity-secret"))
+	for _, rt := range r.Routes() {
+		authProbe.Handle(rt.Method, rt.Path, func(c *gin.Context) { c.Status(http.StatusOK) })
+	}
+
+	liveOps := make(map[string]bool)
+	for _, rt := range r.Routes() {
+		key := strings.ToUpper(rt.Method) + " " + rt.Path
+		liveOps[key] = true
+		ep, ok := helpOps[key]
+		if !ok {
+			t.Errorf("live route %q is missing from GET /help", key)
+			continue
+		}
+		if !ep.Enabled {
+			t.Errorf("live route %q should report enabled=true in GET /help", key)
+		}
+
+		samplePath := strings.ReplaceAll(rt.Path, ":id", "sample-id")
+		pw := httptest.NewRecorder()
+		authProbe.ServeHTTP(pw, httptest.NewRequest(rt.Method, samplePath, http.NoBody))
+		wantAuth := "bearer"
+		if pw.Code == http.StatusOK {
+			wantAuth = "public"
+		}
+		if ep.Auth != wantAuth {
+			t.Errorf("route %q auth in GET /help = %q, want %q", key, ep.Auth, wantAuth)
+		}
+	}
+	for key := range helpOps {
+		if !liveOps[key] {
+			t.Errorf("GET /help documents unregistered route %q", key)
 		}
 	}
 }

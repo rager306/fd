@@ -402,6 +402,9 @@ type serviceRoutesConfig struct {
 	userRateLimit       gin.HandlerFunc
 	maxInFlightCapacity int64
 	queueEnabled        bool
+	coalescingEnabled   bool
+	rateLimitingEnabled bool
+	valkeyConfigured    bool
 	queueConfig         queueRoutesConfig
 }
 
@@ -410,6 +413,17 @@ func mountServiceRoutes(r *gin.Engine, cfg serviceRoutesConfig) func() {
 	r.GET("/ready", handlers.NewReadyHandler(cfg.lifecycleState))
 	r.GET("/version", handlers.NewVersionHandler(cfg.buildInfo))
 	r.GET("/info", handlers.NewInfoHandler(cfg.buildInfo, cfg.runtimeHealth, cfg.lifecycleState))
+	r.GET("/help", handlers.NewHelpHandler(handlers.HelpOptions{
+		BuildInfo:           cfg.buildInfo,
+		Runtime:             cfg.runtimeHealth,
+		State:               cfg.lifecycleState,
+		QueueEnabled:        cfg.queueEnabled,
+		CoalescingEnabled:   cfg.coalescingEnabled,
+		RateLimitingEnabled: cfg.rateLimitingEnabled,
+		TracesEnabled:       cfg.traces.Enabled(),
+		MaxInFlightCapacity: cfg.maxInFlightCapacity,
+		ValkeyConfigured:    cfg.valkeyConfigured,
+	}))
 	r.GET("/openapi.json", handlers.NewOpenAPIHandler())
 	r.GET("/docs", handlers.NewDocsHandler())
 	r.GET("/metrics", cfg.metrics.Handler())
@@ -529,7 +543,8 @@ func run() error {
 	// so concurrent /v1/embeddings requests under burst share a single TEI
 	// call within FD_COALESCE_WINDOW_MS. Default 0 = disabled (pass-through).
 	embeddingClient := embed.Embedder(teiClient)
-	if envutil.BoolOrDefault("FD_COALESCE_ENABLED", false) {
+	coalescingEnabled := envutil.BoolOrDefault("FD_COALESCE_ENABLED", false)
+	if coalescingEnabled {
 		coWindow := envutil.MillisDurationOrDefault("FD_COALESCE_WINDOW_MS", 5*time.Millisecond)
 		co := embed.NewCoalescingEmbedderWithObservers(embeddingClient, coWindow, embed.CoalesceObservers{
 			OnBatchFlush: func(_, rawInputs, uniqueInputs int) {
@@ -652,6 +667,9 @@ func run() error {
 		userRateLimit:       userRateLimit,
 		maxInFlightCapacity: maxInFlightCapacity,
 		queueEnabled:        queueEnabled,
+		coalescingEnabled:   coalescingEnabled,
+		rateLimitingEnabled: middleware.RateLimitEnabledFromEnv(),
+		valkeyConfigured:    valkeyCache != nil,
 		queueConfig:         queueCfg,
 	})
 	defer stopQueue()

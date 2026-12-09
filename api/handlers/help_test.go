@@ -1,0 +1,171 @@
+package handlers
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"fd-api/buildinfo"
+	"fd-api/lifecycle"
+
+	"github.com/gin-gonic/gin"
+)
+
+func TestHelpHandlerJSONDefaultAndLiveMetadata(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	state := lifecycle.NewState()
+	state.MarkWarmupDone()
+
+	r := gin.New()
+	r.GET("/help", NewHelpHandler(HelpOptions{
+		BuildInfo: buildinfo.Info{Version: "2.1.0", Model: "deepvk/USER-bge-m3"},
+		Runtime: &RuntimeHealth{
+			Backend:        "tei",
+			Model:          "deepvk/USER-bge-m3",
+			Dimensions:     1024,
+			CacheNamespace: "v2:test",
+		},
+		State:               state,
+		QueueEnabled:        true,
+		CoalescingEnabled:   true,
+		RateLimitingEnabled: true,
+		TracesEnabled:       true,
+		MaxInFlightCapacity: 64,
+		ValkeyConfigured:    true,
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/help", http.NoBody)
+	req.Header.Set("Accept", "*/*")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	if ct := w.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("Content-Type = %q, want application/json", ct)
+	}
+	if vary := w.Header().Get("Vary"); vary != "Accept" {
+		t.Fatalf("Vary = %q, want Accept", vary)
+	}
+
+	var resp HelpResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal HelpResponse: %v", err)
+	}
+	assertHelpRuntimeAndFeatures(t, resp)
+	assertHelpLimits(t, resp.Limits)
+	if len(resp.Endpoints) == 0 || len(resp.Headers) == 0 || len(resp.Errors) == 0 || len(resp.QuickStart) == 0 {
+		t.Fatalf("expected non-empty sections in HelpResponse")
+	}
+}
+
+func assertHelpRuntimeAndFeatures(t *testing.T, resp HelpResponse) {
+	t.Helper()
+	if resp.Service != "fd-api" || resp.Version != "2.1.0" {
+		t.Fatalf("service/version = %q/%q, want fd-api/2.1.0", resp.Service, resp.Version)
+	}
+	if !resp.Runtime.Ready || !resp.Runtime.WarmupDone || resp.Runtime.ShuttingDown {
+		t.Fatalf("unexpected runtime state: %+v", resp.Runtime)
+	}
+	if resp.Runtime.CacheNamespace != "v2:test" || resp.Runtime.Model != helpDefaultModelID {
+		t.Fatalf("unexpected runtime metadata: %+v", resp.Runtime)
+	}
+	wantFeatures := HelpFeatures{
+		QueueEnabled:        true,
+		CoalescingEnabled:   true,
+		RateLimitingEnabled: true,
+		TracesEnabled:       true,
+		MaxInFlight:         64,
+		L1CacheEnabled:      true,
+		L2ValkeyConfigured:  true,
+	}
+	if resp.Features != wantFeatures {
+		t.Fatalf("features = %+v, want %+v", resp.Features, wantFeatures)
+	}
+}
+
+func assertHelpLimits(t *testing.T, got HelpLimits) {
+	t.Helper()
+	want := HelpLimits{
+		MaxRequestBodyBytes:      MaxRequestBodyBytes,
+		EmbeddingsMaxInputs:      MaxEmbeddingsBatchSize,
+		EmbeddingsMaxTotalChars:  MaxTotalInputChars,
+		EmbeddingsMaxUserBytes:   MaxUserIDChars,
+		EmbeddingsTEIChunkSize:   defaultModelMaxBatchSize,
+		V1BatchMaxGroups:         maxV1BatchGroups,
+		V1BatchMaxInputsPerGroup: maxV1BatchInputs,
+		LegacyBatchMaxInputs:     maxLegacyBatchInputs,
+		BatchMaxCharsPerInput:    maxBatchInputChars,
+		CacheDeleteMaxInputs:     MaxEmbeddingsBatchSize,
+	}
+	if got != want {
+		t.Fatalf("limits = %+v, want %+v", got, want)
+	}
+}
+
+func TestHelpHandlerContentNegotiationAndDisabledQueueState(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/help", NewHelpHandler(HelpOptions{
+		BuildInfo:    buildinfo.Info{Version: "dev", Model: "deepvk/USER-bge-m3"},
+		QueueEnabled: false,
+	}))
+
+	cases := []struct {
+		name     string
+		target   string
+		accept   string
+		wantText bool
+	}{
+		{name: "query_text", target: "/help?format=text", accept: "application/json", wantText: true},
+		{name: "query_json_overrides_accept", target: "/help?format=json", accept: "text/plain", wantText: false},
+		{name: "accept_plain_text", target: "/help", accept: "text/plain", wantText: true},
+		{name: "accept_plain_preferred_by_q", target: "/help", accept: "application/json;q=0.5, text/plain;q=0.9", wantText: true},
+		{name: "accept_json_preferred_by_q", target: "/help", accept: "application/json;q=0.9, text/plain;q=0.5", wantText: false},
+		{name: "accept_wildcard_defaults_json", target: "/help", accept: "*/*", wantText: false},
+		{name: "accept_plain_q_zero_defaults_json", target: "/help", accept: "text/plain;q=0", wantText: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.target, http.NoBody)
+			if tc.accept != "" {
+				req.Header.Set("Accept", tc.accept)
+			}
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", w.Code)
+			}
+			ct := w.Header().Get("Content-Type")
+			if tc.wantText {
+				if !strings.Contains(ct, "text/plain") {
+					t.Fatalf("Content-Type = %q, want text/plain", ct)
+				}
+				body := w.Body.String()
+				for _, needle := range []string{"RUNTIME", "ENDPOINTS", "LIMITS", "QUICK START", "[disabled]", "$FD_API_KEY", "/v1/embeddings"} {
+					if !strings.Contains(body, needle) {
+						t.Fatalf("text help missing %q", needle)
+					}
+				}
+				return
+			}
+			if !strings.Contains(ct, "application/json") {
+				t.Fatalf("Content-Type = %q, want application/json", ct)
+			}
+			var resp HelpResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("unmarshal HelpResponse: %v", err)
+			}
+			for _, ep := range resp.Endpoints {
+				if strings.HasPrefix(ep.Path, "/v1/queue") && ep.Enabled {
+					t.Fatalf("queue route %s should report enabled=false when QueueEnabled=false", ep.Path)
+				}
+			}
+		})
+	}
+}

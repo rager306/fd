@@ -157,6 +157,38 @@
         }
       }
     },
+    "/help": {
+      "get": {
+        "summary": "Help",
+        "description": "Self-describing API guide with live runtime state, limits, route catalog, headers, error codes, and curl quick-start examples (JSON default; ?format=text or Accept: text/plain for terminal view)",
+        "security": [],
+        "parameters": [
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "enum": ["json", "text"] }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HelpResponse"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/version": {
       "get": {
         "summary": "Version",
@@ -730,6 +762,39 @@
           "latency_ms": { "type": "number" },
           "namespace": { "type": "string" },
           "error": { "type": "string" }
+        }
+      },
+      "HelpResponse": {
+        "type": "object",
+        "required": ["service", "version", "summary", "docs", "runtime", "authentication", "features", "limits", "endpoints", "headers", "errors", "quick_start"],
+        "properties": {
+          "service": { "type": "string" },
+          "version": { "type": "string" },
+          "summary": { "type": "string" },
+          "docs": { "type": "object", "additionalProperties": { "type": "string" } },
+          "runtime": { "type": "object", "additionalProperties": true },
+          "authentication": { "type": "object", "additionalProperties": true },
+          "features": { "type": "object", "additionalProperties": true },
+          "limits": { "type": "object", "additionalProperties": true },
+          "endpoints": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["category", "method", "path", "auth", "enabled", "summary"],
+              "properties": {
+                "category": { "type": "string" },
+                "method": { "type": "string" },
+                "path": { "type": "string" },
+                "auth": { "type": "string", "enum": ["public", "bearer"] },
+                "enabled": { "type": "boolean" },
+                "summary": { "type": "string" },
+                "notes": { "type": "string" }
+              }
+            }
+          },
+          "headers": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+          "errors": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+          "quick_start": { "type": "array", "items": { "type": "object", "additionalProperties": true } }
         }
       },
       "TraceEntry": {

@@ -200,6 +200,31 @@ func TestPublicRuntimeDiagnostics(t *testing.T) {
 	if _, ok := health["in_flight_capacity"].(float64); !ok {
 		t.Fatalf("expected health.in_flight_capacity number, got %T", health["in_flight_capacity"])
 	}
+
+	helpResp := getIntegration(t, "/help")
+	defer helpResp.Body.Close()
+	requireStatus(t, helpResp, http.StatusOK)
+	help := decodeJSON(t, helpResp)
+	if help["service"] != "fd-api" {
+		t.Fatalf("expected help.service=fd-api, got %v", help["service"])
+	}
+	if endpoints, ok := help["endpoints"].([]any); !ok || len(endpoints) < 18 {
+		t.Fatalf("expected >=18 help endpoints, got %T len=%d", help["endpoints"], len(endpoints))
+	}
+
+	helpTextResp := getIntegration(t, "/help?format=text")
+	defer helpTextResp.Body.Close()
+	requireStatus(t, helpTextResp, http.StatusOK)
+	if ct := helpTextResp.Header.Get("Content-Type"); !strings.Contains(ct, "text/plain") {
+		t.Fatalf("expected text/plain on /help?format=text, got %q", ct)
+	}
+	helpTextBytes, err := io.ReadAll(helpTextResp.Body)
+	if err != nil {
+		t.Fatalf("read /help?format=text: %v", err)
+	}
+	if !strings.Contains(string(helpTextBytes), "/v1/embeddings") || !strings.Contains(string(helpTextBytes), "QUICK START") {
+		t.Fatalf("unexpected /help?format=text body")
+	}
 }
 
 func TestPublicCORSPreflightIncludesStandardHeaders(t *testing.T) {
