@@ -473,8 +473,8 @@ func (c *RedisCache) FlushNamespace(ctx context.Context) (int64, error) {
 	iter := c.client.Scan(ctx, 0, c.namespacePattern(), 500).Iterator()
 	var keys []string
 	var deleted int64
-	for iter.Next(ctx) {
-		keys = append(keys, iter.Val())
+	for key := range iter.Vals(ctx) {
+		keys = append(keys, key)
 		if len(keys) >= 500 {
 			n, err := c.deleteKeys(ctx, keys)
 			deleted += n
@@ -520,7 +520,7 @@ func (c *RedisCache) Ping(ctx context.Context) error {
 func (c *RedisCache) Size(ctx context.Context) (int, error) {
 	var count int
 	iter := c.client.Scan(ctx, 0, c.namespacePattern(), 500).Iterator()
-	for iter.Next(ctx) {
+	for range iter.Vals(ctx) {
 		count++
 	}
 	if err := iter.Err(); err != nil {

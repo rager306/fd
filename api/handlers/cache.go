@@ -3,8 +3,10 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -76,6 +78,11 @@ func (h *CacheHandler) Flush(c *gin.Context) {
 func (h *CacheHandler) Delete(c *gin.Context) {
 	var req cacheDeleteRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			WriteError(c, CodePayloadTooLarge, "", "request body exceeds max "+strconv.FormatInt(maxBytesErr.Limit, 10)+" bytes")
+			return
+		}
 		WriteError(c, CodeInvalidJSON, "", "invalid JSON: "+err.Error())
 		return
 	}

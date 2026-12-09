@@ -693,3 +693,44 @@ func TestEmbeddingsHandlerKeeps30sDeadlineIndependentOfWriteTimeout(t *testing.T
 		t.Fatalf("/v1/embeddings remaining deadline = %s, want ~30s independent of 165s WriteTimeout", obs.remaining)
 	}
 }
+
+func TestMountCacheRoutesEnforcesBodyLimitOnDelete(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	mountCacheRoutes(r, handlers.NewCacheHandler(nil))
+
+	const oversizeBodyLimit = 10*1024*1024 + 1024
+
+	t.Run("declared_oversize", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/v1/cache/delete", strings.NewReader(`{"input":"hello"}`))
+		req.ContentLength = oversizeBodyLimit
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413; body=%s", w.Code, w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), handlers.CodePayloadTooLarge) {
+			t.Fatalf("body missing %q: %s", handlers.CodePayloadTooLarge, w.Body.String())
+		}
+	})
+
+	t.Run("chunked_oversize", func(t *testing.T) {
+		body := io.MultiReader(
+			strings.NewReader(`{"input":"`),
+			io.LimitReader(bytes.NewReader(bytes.Repeat([]byte("a"), oversizeBodyLimit)), oversizeBodyLimit),
+			strings.NewReader(`"}`),
+		)
+		req := httptest.NewRequest(http.MethodPost, "/v1/cache/delete", body)
+		req.ContentLength = -1
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413; body=%s", w.Code, w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), handlers.CodePayloadTooLarge) {
+			t.Fatalf("body missing %q: %s", handlers.CodePayloadTooLarge, w.Body.String())
+		}
+	})
+}

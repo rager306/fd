@@ -20,6 +20,7 @@ const (
 	paramInput          = "input"
 	testV1BatchPath     = "/v1/batch"
 	testLegacyBatchPath = "/embeddings/batch"
+	testCacheDeletePath = "/v1/cache/delete"
 	testNonObjectJSON   = `[1,2,3]`
 )
 
@@ -457,6 +458,53 @@ func TestBatchHandlersChunkedOversizeAndBindErrorEnvelopes(t *testing.T) {
 	for _, tc := range malformedCases {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			assertCode(t, w, handlers.CodeInvalidJSON, http.StatusBadRequest, "")
+		})
+	}
+}
+
+func TestCacheDeleteChunkedOversizeAndBindErrorEnvelopes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	cacheHandler := handlers.NewCacheHandler(nil)
+	r.POST(testCacheDeletePath, LimitRequestBody(), cacheHandler.Delete)
+
+	t.Run("declared_oversize", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, testCacheDeletePath, strings.NewReader(`{"input":"ok"}`))
+		req.ContentLength = maxRequestBodyBytes + 1
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		assertCode(t, w, handlers.CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "")
+	})
+
+	t.Run("chunked_oversize", func(t *testing.T) {
+		body := &repeatingByteReader{
+			prefix:   []byte(`{"input":"`),
+			fillByte: 'a',
+			fillRem:  maxRequestBodyBytes + 1024,
+			suffix:   []byte(`"}`),
+		}
+		req := httptest.NewRequest(http.MethodPost, testCacheDeletePath, body)
+		req.ContentLength = -1
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		assertCode(t, w, handlers.CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "")
+	})
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "non_object", body: testNonObjectJSON},
+		{name: "wrong_type_dimensions", body: `{"input":"ok","dimensions":"bad"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, testCacheDeletePath, strings.NewReader(tc.body))
 			req.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
 			r.ServeHTTP(w, req)
