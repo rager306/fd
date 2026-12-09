@@ -27,7 +27,7 @@ services:
     container_name: fd_api
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       - TEI_URL=http://tei:80
       - REDIS_HOST=redis:6379
