@@ -124,8 +124,12 @@ raise "embedding request failed after 3 attempts"
 
 | Tier | Technology | Typical latency | Notes |
 |------|------------|-----------------|-------|
-| L1 | sync.Map (in-process) | ~50 ns | Per-process, not shared across API instances |
-| L2 | Redis binary | ~0.5–3 ms | Shared; survives API restarts; `embed:cache:<version>:` prefix |
+| L1 | Exact in-process LRU (`[32]byte` SHA-256 digest → immutable `1024`-d `[]float32`) | ~150 ns | Per-process, not shared across API instances; entry and payload-byte budgets (`32 + 4*1024 = 4128` bytes per canonical entry), TTL with ±10% jitter |
+| L2 | Redis binary | ~0.5–3 ms | Shared; survives API restarts; `embed:cache:<version>:` prefix, canonical `:d1024` entries (`[dim:uint16][float32*1024]`) |
+
+Both `dimensions: 1024` and `dimensions: 512` requests are served from the same canonical 1024-dimensional entry in L1 and L2 (512-dimensional reads return the leading 512 elements without re-calling TEI). Multi-input requests across `/v1/embeddings`, `/embeddings/batch`, and flattened `/v1/batch` groups perform one whole-request L1/L2 cache peek (using bounded Redis `MGET` chunks of at most 128 keys), deduplicate remaining misses, sort unique misses stably by byte length into TEI chunks of at most 32 texts, and backfill each completed chunk with one pipelined Redis `SET` batch.
+
+`POST /v1/cache/delete` invalidates the canonical L1 entry and deletes both `:d1024` and legacy `:d512` Redis keys regardless of the `dimensions` value passed in the request, so deleting a text invalidates both 512- and 1024-dimensional views. Existing `REDIS_CACHE_NO_EXPIRE=true` deployments upgrading from pre-canonical caches should run `POST /v1/cache/flush` once to reclaim any unreferenced legacy `:d512` keys.
 
 Cache lookups are transparent to the consumer API contract: a `POST /v1/embeddings` response after a cache hit is byte-for-byte identical to a response after a cache miss. The embedding values do not change based on cache state.
 

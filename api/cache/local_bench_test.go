@@ -3,20 +3,26 @@ package cache
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
+
+var benchmarkTieredHits map[int][]float32
 
 func BenchmarkLocalCacheGetHit(b *testing.B) {
 	c := NewLocalCache(1000, 0)
 	b.Cleanup(func() { _ = c.Close() })
 	ctx := context.Background()
-	c.Set(ctx, "hot", make([]byte, 512), time.Minute)
+	hotKey := TextDigest("hot")
+	c.Set(ctx, hotKey, make([]float32, 1024), time.Minute)
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, ok := c.Get(ctx, "hot"); !ok {
+		if _, ok := c.Get(ctx, hotKey); !ok {
 			b.Fatal("unexpected cache miss")
 		}
 	}
@@ -26,15 +32,78 @@ func BenchmarkLocalCacheSet(b *testing.B) {
 	c := NewLocalCache(1000, 0)
 	b.Cleanup(func() { _ = c.Close() })
 	ctx := context.Background()
-	keys := make([]string, 256)
+	keys := make([][32]byte, 256)
 	for i := range keys {
-		keys[i] = fmt.Sprintf("key-%d", i)
+		keys[i] = TextDigest(fmt.Sprintf("key-%d", i))
 	}
-	value := make([]byte, 512)
+	value := make([]float32, 1024)
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		c.Set(ctx, keys[i%len(keys)], value, time.Minute)
 	}
+}
+
+func benchmarkTieredCacheGetManyIfPresentL1Hit(b *testing.B, inputs []string) {
+	b.Helper()
+	local := NewLocalCache(len(inputs)*2, 0)
+	b.Cleanup(func() { _ = local.Close() })
+	// Attach a closed Redis client with MinIdleConns=0 only so pre-edit
+	// TieredCache.Set does not nil-panic during setup without spawning background
+	// dial retries; the timed loop is 100% L1 hits and never touches Redis.
+	redisStub := &RedisCache{
+		client:      redis.NewClient(&redis.Options{Addr: "127.0.0.1:0", MinIdleConns: 0, MaxRetries: -1}),
+		prefix:      "tiered-bench:",
+		namespace:   "v2",
+		ttl:         time.Hour,
+		keyFastPath: true,
+	}
+	_ = redisStub.Close()
+	b.Cleanup(func() { _ = redisStub.Close() })
+	tc := NewTieredCacheWithLogger(local, redisStub, time.Hour, newDiscardLogger())
+
+	ctx := context.Background()
+	setupCtx, cancelSetup := context.WithCancel(ctx)
+	cancelSetup()
+	vec := make([]float32, 1024)
+	for i := range vec {
+		vec[i] = float32(i) * 0.001
+	}
+	for _, text := range inputs {
+		tc.Set(setupCtx, text, 1024, vec)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		hits := tc.GetManyIfPresent(ctx, inputs, 1024)
+		if len(hits) != len(inputs) {
+			b.Fatalf("hits = %d, want %d", len(hits), len(inputs))
+		}
+		benchmarkTieredHits = hits
+	}
+	b.StopTimer()
+
+	local.mu.Lock()
+	residentBytes := local.bytes
+	local.mu.Unlock()
+	b.ReportMetric(float64(residentBytes)/float64(len(inputs)), "resident-B/entry")
+}
+
+func BenchmarkTieredCacheGetManyIfPresent_L1HitShort(b *testing.B) {
+	inputs := make([]string, 128)
+	for i := range inputs {
+		inputs[i] = fmt.Sprintf("short-cache-query-%03d-sample-txt", i)
+	}
+	benchmarkTieredCacheGetManyIfPresentL1Hit(b, inputs)
+}
+
+func BenchmarkTieredCacheGetManyIfPresent_L1HitLegalArticle8KB(b *testing.B) {
+	inputs := make([]string, 32)
+	for i := range inputs {
+		prefix := fmt.Sprintf("article-%03d:", i)
+		inputs[i] = prefix + strings.Repeat("a", 8192-len(prefix))
+	}
+	benchmarkTieredCacheGetManyIfPresentL1Hit(b, inputs)
 }

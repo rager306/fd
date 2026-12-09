@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -20,15 +21,16 @@ const (
 	cacheMiss   = "MISS"
 )
 
-// EmbeddingCache is the cache surface used by the embeddings handler.
-// GetIfPresent is used to peek without triggering a model load, so a
-// fully-cached batch can skip the TEI call entirely. Set backfills the
-// cache after a model call so future requests for the same text can
-// use GetIfPresent. GetOrLoad remains for tests/back-compat.
+// EmbeddingCache is the cache surface used by the embeddings and batch handlers.
+// GetIfPresent and GetManyIfPresent peek without triggering a model load, so a
+// fully-cached batch can skip the TEI call entirely. Set and SetMany backfill
+// the cache after a model call so future requests for the same text can hit
+// cache. GetOrLoad remains for tests/back-compat.
 type EmbeddingCache interface {
 	GetIfPresent(ctx context.Context, key string, dim int) ([]float32, bool)
 	GetManyIfPresent(ctx context.Context, keys []string, dim int) map[int][]float32
 	Set(ctx context.Context, key string, dim int, emb []float32)
+	SetMany(ctx context.Context, keys []string, dim int, embs [][]float32)
 	GetOrLoad(ctx context.Context, key string, dim int, loader func(context.Context) ([]float32, error)) ([]float32, error)
 }
 
@@ -158,87 +160,31 @@ func embeddingDefaults(req *embed.EmbeddingsRequest) (dims int, encodingFormat s
 }
 
 func (h *EmbeddingsHandler) embeddingsFromCacheOrModel(ctx context.Context, texts []string, dims int, c *gin.Context) (embeddings [][]float32, promptTokens int, cacheStatus string, ok bool) {
-	// TEI sub-batch chunking: TEI max_client_batch_size=32 (verified via
-	// /info 2026-06-13). When caller sends >32 inputs, split into chunks
-	// of 32 and make ONE sequential TEI call per chunk. This avoids the
-	// previous work-amplification bug where per-item cache lookups each
-	// triggered a full-chunk TEI call.
-	const teiSubBatchSize = 32
-
-	embeddings = make([][]float32, len(texts))
-	cacheStatus = cacheHit
-	for chunkStart := 0; chunkStart < len(texts); chunkStart += teiSubBatchSize {
-		chunkEnd := min(chunkStart+teiSubBatchSize, len(texts))
-		chunkTokens, chunkCacheMiss, ok := h.fillEmbeddingChunk(ctx, texts, embeddings, chunkStart, chunkEnd, dims, c)
-		if !ok {
+	vectors, cacheMissed, err := loadBatchEmbeddings(ctx, h.cache, h.teiClient, texts, dims)
+	if err != nil {
+		if errors.Is(err, errBatchEmbeddingCountMismatch) || errors.Is(err, embed.ErrWrongEmbeddingCount) {
+			h.logger.Error("embedding count mismatch", "input_count", len(texts), "error", err)
+			WriteError(c, CodeInternalError, "", "embedding generation failed: model returned wrong count")
 			return nil, 0, "", false
 		}
-		if chunkCacheMiss {
-			cacheStatus = cacheMiss
-		}
-		promptTokens += chunkTokens
-	}
-	return embeddings, promptTokens, cacheStatus, true
-}
-
-func (h *EmbeddingsHandler) fillEmbeddingChunk(ctx context.Context, texts []string, embeddings [][]float32, chunkStart, chunkEnd, dims int, c *gin.Context) (promptTokens int, cacheMissed, ok bool) {
-	chunk := texts[chunkStart:chunkEnd]
-	missIdx, missTexts, promptTokens := h.collectCacheMisses(ctx, chunk, embeddings, chunkStart, dims)
-	if len(missTexts) == 0 {
-		return promptTokens, false, true
-	}
-
-	embs, err := h.teiClient.Embed(ctx, missTexts)
-	// M052-mmf99p Phase 0: record per-call batch fill ratio on every TEI call.
-	if tei, ok := h.teiClient.(interface{ ObserveBatchFill(int) }); ok {
-		tei.ObserveBatchFill(len(missTexts))
-	}
-	if err != nil {
-		h.logger.Error("embedding error", "error", err,
-			"chunk_start", chunkStart, "chunk_end", chunkEnd, "miss_count", len(missTexts))
+		h.logger.Error("embedding error", "error", err, "input_count", len(texts))
 		WriteError(c, CodeInternalError, "", "embedding generation failed")
-		return 0, true, false
-	}
-	if len(embs) != len(missTexts) {
-		h.logger.Error("embedding count mismatch", "expected", len(missTexts), "got", len(embs))
-		WriteError(c, CodeInternalError, "", "embedding generation failed: model returned wrong count")
-		return 0, true, false
+		return nil, 0, "", false
 	}
 
-	promptTokens += h.backfillMisses(ctx, missIdx, missTexts, embs, embeddings, chunkStart, dims)
-	return promptTokens, true, true
-}
-
-func (h *EmbeddingsHandler) collectCacheMisses(ctx context.Context, chunk []string, embeddings [][]float32, chunkStart, dims int) (missIdx []int, missTexts []string, promptTokens int) {
-	missIdx = make([]int, 0, len(chunk))
-	missTexts = make([]string, 0, len(chunk))
-	hits := h.cache.GetManyIfPresent(ctx, chunk, dims)
-	for j, text := range chunk {
-		if emb, ok := hits[j]; ok {
-			embeddings[chunkStart+j] = truncateEmbedding(emb, dims)
-			promptTokens += len(text) / 4
-			continue
-		}
-		missIdx = append(missIdx, j)
-		missTexts = append(missTexts, text)
+	for _, text := range texts {
+		promptTokens += len(text) / 4
 	}
-	return missIdx, missTexts, promptTokens
-}
-
-func (h *EmbeddingsHandler) backfillMisses(ctx context.Context, missIdx []int, missTexts []string, embs, embeddings [][]float32, chunkStart, dims int) (promptTokens int) {
-	for k, j := range missIdx {
-		emb := embs[k]
-		// Store full dim in cache so the next request can short-circuit.
-		h.cache.Set(ctx, missTexts[k], dims, emb)
-		embeddings[chunkStart+j] = truncateEmbedding(emb, dims)
-		promptTokens += len(missTexts[k]) / 4
+	cacheStatus = cacheHit
+	if cacheMissed {
+		cacheStatus = cacheMiss
 	}
-	return promptTokens
+	return vectors, promptTokens, cacheStatus, true
 }
 
 func truncateEmbedding(emb []float32, dims int) []float32 {
 	if dims == 512 && len(emb) >= 512 {
-		return emb[:512]
+		return emb[:512:512]
 	}
 	return emb
 }

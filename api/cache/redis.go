@@ -2,9 +2,7 @@ package cache
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -16,7 +14,12 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-const defaultRedisCacheTTL = 24 * time.Hour
+const (
+	defaultRedisCacheTTL  = 24 * time.Hour
+	canonicalEmbeddingDim = 1024
+	legacyEmbeddingDim    = 512
+	redisMGetChunkSize    = 128
+)
 
 // RedisCacheNamespace controls correctness-affecting Redis key namespace fields.
 // Optional values are hashed before they are included in keys so model/tokenizer
@@ -198,21 +201,26 @@ func (c *RedisCache) expiration() time.Duration {
 	return c.ttl
 }
 
-func (c *RedisCache) key(text string, dim int) string {
+func (c *RedisCache) keyFromDigest(digest [32]byte, dim int) string {
 	// Fast path for the closed dimensions set (1024/512, enforced by
 	// validation): string literals let the compiler fold the whole
 	// concatenation into a single allocation, saving the strconv.Itoa
 	// heap allocation for integers above its 0-99 cache. The key format
 	// is identical to the generic branch, so on/off produces equal keys.
+	hashHex := hexDigest(digest)
 	if c.keyFastPath {
-		if dim == 1024 {
-			return c.prefix + c.namespace + ":" + c.HashText(text) + ":d1024"
+		if dim == canonicalEmbeddingDim {
+			return c.prefix + c.namespace + ":" + hashHex + ":d1024"
 		}
-		if dim == 512 {
-			return c.prefix + c.namespace + ":" + c.HashText(text) + ":d512"
+		if dim == legacyEmbeddingDim {
+			return c.prefix + c.namespace + ":" + hashHex + ":d512"
 		}
 	}
-	return c.prefix + c.namespace + ":" + c.HashText(text) + ":d" + strconv.Itoa(dim)
+	return c.prefix + c.namespace + ":" + hashHex + ":d" + strconv.Itoa(dim)
+}
+
+func (c *RedisCache) key(text string, dim int) string {
+	return c.keyFromDigest(TextDigest(text), dim)
 }
 
 func (c *RedisCache) namespacePattern() string {
@@ -265,22 +273,39 @@ func unmarshalEmbedding(data []byte) (embedding []float32, dim int) {
 	return emb, dim
 }
 
+func unmarshalEmbeddingString(data string) (embedding []float32, dim int) {
+	if len(data) < 2 {
+		return nil, 0
+	}
+	dim = int(uint16(data[0]) | uint16(data[1])<<8)
+	if len(data) < 2+dim*4 {
+		return nil, 0
+	}
+	emb := make([]float32, dim)
+	for i := 0; i < dim; i++ {
+		off := 2 + i*4
+		bits := uint32(data[off]) | uint32(data[off+1])<<8 | uint32(data[off+2])<<16 | uint32(data[off+3])<<24
+		emb[i] = math.Float32frombits(bits)
+	}
+	return emb, dim
+}
+
 // HashText returns the sha256-hex digest of text. Used as the cache key
 // component for the embedding text (the dim and prefix are added by
 // the key() method to form the full Redis key).
 func (c *RedisCache) HashText(text string) string {
-	h := sha256.Sum256([]byte(text))
-	var dst [64]byte
-	hex.Encode(dst[:], h[:])
-	return string(dst[:])
+	return hexDigest(TextDigest(text))
 }
 
-// Get retrieves the cached embedding vector for (text, dim). Returns
-// (nil, false, nil) on miss, the error from Redis on transport failure.
-// The dim is appended to the cache key; a dim mismatch (e.g., the
-// value was stored for a different dim) is treated as a miss.
-func (c *RedisCache) Get(ctx context.Context, text string, dim int) (embedding []float32, found bool, err error) {
-	data, err := c.client.Get(ctx, c.key(text, dim)).Bytes()
+// Get retrieves the canonical 1024-dimension cached embedding vector for text.
+// Returns (nil, false, nil) on miss or non-canonical stored payload, and the
+// error from Redis on transport failure.
+func (c *RedisCache) Get(ctx context.Context, text string, _ int) (embedding []float32, found bool, err error) {
+	return c.getByDigest(ctx, TextDigest(text))
+}
+
+func (c *RedisCache) getByDigest(ctx context.Context, digest [32]byte) (embedding []float32, found bool, err error) {
+	data, err := c.client.Get(ctx, c.keyFromDigest(digest, canonicalEmbeddingDim)).Result()
 	if errors.Is(err, redis.Nil) {
 		return nil, false, nil
 	}
@@ -288,42 +313,71 @@ func (c *RedisCache) Get(ctx context.Context, text string, dim int) (embedding [
 		return nil, false, err
 	}
 
-	emb, gotDim := unmarshalEmbedding(data)
-	if gotDim != dim {
+	emb, gotDim := unmarshalEmbeddingString(data)
+	if gotDim != canonicalEmbeddingDim {
 		return nil, false, nil
 	}
 	return emb, true, nil
 }
 
-// GetMany retrieves cached embeddings for texts using one Redis MGET call.
-// Returned hits are keyed by the input index. Missing keys, malformed values,
-// and dimension mismatches are omitted from the result map.
-func (c *RedisCache) GetMany(ctx context.Context, texts []string, dim int) (map[int][]float32, error) {
+// GetMany retrieves canonical 1024-dimension cached embeddings for texts using
+// bounded Redis MGET chunks of at most 128 keys. Returned hits are keyed by the
+// input index. Missing keys, malformed values, and non-canonical payloads are
+// omitted. If a chunk fails or ctx is canceled, GetMany stops immediately and
+// returns any hits collected from prior chunks alongside the error.
+func (c *RedisCache) GetMany(ctx context.Context, texts []string, _ int) (map[int][]float32, error) {
 	if len(texts) == 0 {
 		return map[int][]float32{}, nil
 	}
-	keys := make([]string, len(texts))
+	digests := make([][32]byte, len(texts))
 	for i, text := range texts {
-		keys[i] = c.key(text, dim)
+		digests[i] = TextDigest(text)
 	}
-	values, err := c.client.MGet(ctx, keys...).Result()
-	if err != nil {
-		return nil, err
-	}
+	return c.getManyByDigests(ctx, digests)
+}
 
-	hits := make(map[int][]float32, len(values))
-	for i, raw := range values {
-		data, ok := redisBulkBytes(raw)
-		if !ok {
-			continue
+func (c *RedisCache) getManyByDigests(ctx context.Context, digests [][32]byte) (map[int][]float32, error) {
+	if len(digests) == 0 {
+		return map[int][]float32{}, nil
+	}
+	hits := make(map[int][]float32, len(digests))
+	chunkKeys := make([]string, 0, min(len(digests), redisMGetChunkSize))
+	for start := 0; start < len(digests); start += redisMGetChunkSize {
+		if err := ctx.Err(); err != nil {
+			return hits, err
 		}
-		emb, gotDim := unmarshalEmbedding(data)
-		if gotDim != dim {
-			continue
+		end := min(start+redisMGetChunkSize, len(digests))
+		chunkKeys = chunkKeys[:0]
+		for _, digest := range digests[start:end] {
+			chunkKeys = append(chunkKeys, c.keyFromDigest(digest, canonicalEmbeddingDim))
 		}
-		hits[i] = emb
+		values, err := c.client.MGet(ctx, chunkKeys...).Result()
+		if err != nil {
+			return hits, err
+		}
+		decodeMGetChunk(hits, start, values)
 	}
 	return hits, nil
+}
+
+func decodeMGetChunk(hits map[int][]float32, baseIndex int, values []any) {
+	for i, raw := range values {
+		var (
+			emb    []float32
+			gotDim int
+		)
+		if s, ok := raw.(string); ok {
+			emb, gotDim = unmarshalEmbeddingString(s)
+		} else if data, ok := redisBulkBytes(raw); ok {
+			emb, gotDim = unmarshalEmbedding(data)
+		} else {
+			continue
+		}
+		if gotDim != canonicalEmbeddingDim {
+			continue
+		}
+		hits[baseIndex+i] = emb
+	}
 }
 
 func redisBulkBytes(raw any) ([]byte, bool) {
@@ -339,26 +393,77 @@ func redisBulkBytes(raw any) ([]byte, bool) {
 	}
 }
 
-// Set stores the embedding vector for (text, dim). If no-expire is
-// configured the value is written without TTL; otherwise the configured
-// TTL is applied. The embedding is encoded via marshalEmbedding before
-// transport.
-func (c *RedisCache) Set(ctx context.Context, text string, embedding []float32, dim int) error {
-	data, err := marshalEmbedding(embedding, dim)
+// Set stores the canonical 1024-dimension embedding vector for text under
+// :d1024. If no-expire is configured the value is written without TTL;
+// otherwise the configured TTL is applied.
+func (c *RedisCache) Set(ctx context.Context, text string, embedding []float32, _ int) error {
+	return c.setByDigest(ctx, TextDigest(text), embedding)
+}
+
+func (c *RedisCache) setByDigest(ctx context.Context, digest [32]byte, embedding []float32) error {
+	if len(embedding) != canonicalEmbeddingDim {
+		return fmt.Errorf("canonical embedding length must be %d, got %d", canonicalEmbeddingDim, len(embedding))
+	}
+	data, err := marshalEmbedding(embedding, canonicalEmbeddingDim)
 	if err != nil {
 		return err
 	}
-	return c.client.Set(ctx, c.key(text, dim), data, c.expiration()).Err()
+	return c.client.Set(ctx, c.keyFromDigest(digest, canonicalEmbeddingDim), data, c.expiration()).Err()
 }
 
-// SetBytes stores pre-marshaled binary embedding.
-func (c *RedisCache) SetBytes(ctx context.Context, text string, data []byte, dim int) error {
-	return c.client.Set(ctx, c.key(text, dim), data, c.expiration()).Err()
+// SetMany stores canonical 1024-dimension embeddings for texts under :d1024 in
+// a single Redis pipeline. Entries whose length is not 1024 are skipped; if no
+// valid entries remain, SetMany returns nil without contacting Redis.
+func (c *RedisCache) SetMany(ctx context.Context, texts []string, embeddings [][]float32) error {
+	n := min(len(texts), len(embeddings))
+	if n == 0 {
+		return nil
+	}
+	digests := make([][32]byte, n)
+	for i := 0; i < n; i++ {
+		digests[i] = TextDigest(texts[i])
+	}
+	return c.setManyByDigests(ctx, digests, embeddings[:n])
 }
 
-// Delete removes the cached embedding for (text, dim). No-op if absent.
-func (c *RedisCache) Delete(ctx context.Context, text string, dim int) error {
-	return c.client.Del(ctx, c.key(text, dim)).Err()
+func (c *RedisCache) setManyByDigests(ctx context.Context, digests [][32]byte, embeddings [][]float32) error {
+	n := min(len(digests), len(embeddings))
+	if n == 0 {
+		return nil
+	}
+	pipe := c.client.Pipeline()
+	ttl := c.expiration()
+	queued := 0
+	for i := 0; i < n; i++ {
+		if len(embeddings[i]) != canonicalEmbeddingDim {
+			continue
+		}
+		data, err := marshalEmbedding(embeddings[i], canonicalEmbeddingDim)
+		if err != nil {
+			continue
+		}
+		pipe.Set(ctx, c.keyFromDigest(digests[i], canonicalEmbeddingDim), data, ttl)
+		queued++
+	}
+	if queued == 0 {
+		return nil
+	}
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// Delete removes both the canonical :d1024 entry and any legacy :d512 entry for
+// text in a single Redis DEL command regardless of the requested dimension.
+func (c *RedisCache) Delete(ctx context.Context, text string, _ int) error {
+	return c.deleteByDigest(ctx, TextDigest(text))
+}
+
+func (c *RedisCache) deleteByDigest(ctx context.Context, digest [32]byte) error {
+	return c.client.Del(
+		ctx,
+		c.keyFromDigest(digest, canonicalEmbeddingDim),
+		c.keyFromDigest(digest, legacyEmbeddingDim),
+	).Err()
 }
 
 // FlushNamespace removes only keys in this RedisCache namespace. It never calls

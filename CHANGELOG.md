@@ -9,6 +9,52 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Changed
 
+- **Canonical 1024-d L1/L2 caching and whole-request batch orchestration.**
+  - `LocalCache` now keys entries by fixed `[32]byte` SHA-256 digests mapped to
+    immutable exact-capacity `1024`-d `[]float32` vectors (`4,128` payload bytes
+    per entry instead of raw text keys + binary blobs), eliminating raw-text
+    retention and per-hit binary decoding. Both `dimensions: 512` and
+    `dimensions: 1024` requests share canonical 1024-d entries in L1 and L2
+    (`:d1024`), and `POST /v1/cache/delete` evicts canonical L1 plus both
+    `:d1024` and legacy `:d512` Redis keys regardless of requested dimensions
+    (`REDIS_CACHE_NO_EXPIRE=true` deployments upgrading from earlier caches
+    should flush the namespace once to reclaim unreferenced legacy `:d512`
+    keys).
+  - `/v1/embeddings`, `/embeddings/batch`, and flattened `/v1/batch` groups now
+    share a single whole-request cache peek (`TieredCache.GetManyIfPresent`
+    with pre-lookup digest deduplication, bounded `<=128`-key Redis `MGET`
+    chunking with fail-fast partial hits, and a 5s L2 transport-error cooldown),
+    stably sort unique misses by byte length into `<=32`-text TEI chunks, and
+    backfill each completed chunk with one pipelined Redis `SET` batch.
+  - `EmbeddingsRequest.UnmarshalJSON` dispatches on the first non-whitespace
+    JSON byte (`"` vs `[`) while keeping `null`/absent validation and Go
+    1.26/1.27 type-error envelopes consistent.
+  - A/B/A Go benchmarks (`-count=6`, `golang:1.27.4`, AMD EPYC; all deltas
+    wider than A/A control spread):
+    - `BenchmarkTieredCacheGetManyIfPresent_L1HitShort` (128 short texts):
+      `995–1,366 µs/op → 105 µs/op` (~10× faster), `543,331 → 24,576 B/op`
+      (-95.5%), `262 → 11 allocs/op` (-95.8%).
+    - `BenchmarkTieredCacheGetManyIfPresent_L1HitLegalArticle8KB` (32 × 8 KiB):
+      `744–761 µs/op → 256 µs/op` (~2.9× faster), `437,342 → 6,412 B/op`
+      (-98.5%), `70 → 10 allocs/op` (-85.7%), `12,296 → 4,128` resident B/entry
+      (-66.4%).
+    - `BenchmarkLocalCacheGetHit` / `BenchmarkLocalCacheSet`: `0 B/op`, `0 allocs/op`,
+      within A/A control spread (`141 ns/op` vs `131–141 ns/op`, `186 ns/op` vs
+      `187–200 ns/op`).
+    - `BenchmarkBatchOrchestration_PartialHit128`: `616–875 µs/op → 408 µs/op`
+      (-34% to -53%), `265,089 → 182,261 B/op` (-31.2%), `153 → 74 allocs/op`
+      (-51.6%); lookups `4 → 1`, TEI calls `4 → 1`, cache writes `28 → 1`,
+      embedded texts `28 → 18`.
+    - `BenchmarkV1Batch_PartialHit20x4`: `8.23–14.97 ms/op → 6.20 ms/op`,
+      `601–605 KB → 521 KB/op` (-13.5%), `456 → 274 allocs/op` (-39.9%);
+      lookups `20 → 1`, TEI calls `20 → 1`, cache writes `30 → 1`.
+    - `BenchmarkEmbeddingsRequestUnmarshalSingle`: `4.28–5.06 µs/op → 3.55 µs/op`,
+      `464 → 240 B/op` (-48.3%), `7 → 4 allocs/op` (-42.9%); array decode
+      unchanged at `336 B/op`, `6 allocs/op`.
+
+- **CI race detector enabled.** `.github/workflows/go-quality.yml` now runs
+  `go test ./... -short -race -count=1`.
+
 - **Go security update.** Raise the module and CI toolchain minimum to Go 1.26.11
   and both Docker builders to Go 1.27.4 to include the net/http fix for
   GO-2026-6859.
@@ -18,6 +64,16 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
   return `503` with `Retry-After`; accepted results are not evicted early.
   Failed-result error text is capped at 1024 bytes. The limits are configurable
   and do not cap process RSS; see the queue section of the README.
+
+### Fixed
+
+- **Strict TEI response validation and error/fill observability.** `TEIClient`
+  now rejects wrong vector counts and non-1024 vector dimensions as
+  non-retriable `model_mismatch` errors, pre-allocates exact 1024-capacity
+  decode slices, drains response bodies capped at 64 KiB before closing, fixes
+  the latent `defer` error-metric evaluation bug so `fd_tei_errors_total`
+  records failures (including `circuit_open`), and records `fd_tei_batch_fill_ratio`
+  once per logical `Embed` call.
 
 ## [1.0.3] - 2026-10-25
 

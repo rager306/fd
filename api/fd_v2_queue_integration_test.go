@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,10 +19,10 @@ import (
 )
 
 // queueTestEmbedder returns the same count of 1024-dim embeddings as inputs.
-type queueTestEmbedder struct{ calls int }
+type queueTestEmbedder struct{ calls atomic.Int64 }
 
 func (e *queueTestEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
-	e.calls++
+	e.calls.Add(1)
 	out := make([][]float32, len(texts))
 	for i := range texts {
 		out[i] = make([]float32, 1024)
@@ -32,7 +33,6 @@ func (e *queueTestEmbedder) Embed(ctx context.Context, texts []string) ([][]floa
 func setupQueueTestServer(t *testing.T, queueCap int) (*gin.Engine, context.CancelFunc) {
 	t.Helper()
 	_ = observability.NewMetrics()
-	_ = queue.NewResultStore()
 	store := queue.NewResultStore()
 	t.Cleanup(func() { _ = store.Close() })
 	items := make(chan queue.Item, queueCap)

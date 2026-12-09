@@ -1,8 +1,10 @@
 package embed
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 )
 
 // ObjectList is the OpenAI-compatible value for the top-level response
@@ -30,9 +32,9 @@ type EmbeddingsRequest struct {
 }
 
 // UnmarshalJSON implements custom JSON unmarshaling to handle both string and []string input.
-// When the input field is absent (raw.Input is nil), r.Input stays nil so the
-// middleware can distinguish "field absent" from "field present but empty"
-// and emit input_required vs accepting the empty value.
+// When the input field is absent or null, r.Input is reset to nil so validation
+// middleware can distinguish absent/null input from a non-empty value and emit
+// input_required.
 func (r *EmbeddingsRequest) UnmarshalJSON(data []byte) error {
 	type rawRequest struct {
 		Model          string          `json:"model"`
@@ -47,26 +49,41 @@ func (r *EmbeddingsRequest) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	r.Model = raw.Model
+	r.Input = nil
 	r.Dimensions = raw.Dimensions
 	r.EncodingFormat = raw.EncodingFormat
 	r.User = raw.User
 	r.Priority = raw.Priority
 
-	// Field absent — leave r.Input as nil; validation middleware emits input_required.
-	if len(raw.Input) == 0 {
+	trimmed := bytes.TrimSpace(raw.Input)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil
 	}
-	// Try []string first
-	if err := json.Unmarshal(raw.Input, &r.Input); err == nil {
+	switch trimmed[0] {
+	case '"':
+		r.Input = make([]string, 1)
+		if err := json.Unmarshal(trimmed, &r.Input[0]); err != nil {
+			r.Input = nil
+			return err
+		}
 		return nil
+	case '[':
+		if err := json.Unmarshal(trimmed, &r.Input); err != nil {
+			r.Input = nil
+			// Clear Field so Go 1.27 jsonv2 element-index paths ("0") and Go 1.26
+			// empty fields produce identical validation error messages.
+			var typeErr *json.UnmarshalTypeError
+			if errors.As(err, &typeErr) {
+				normalized := *typeErr
+				normalized.Field = ""
+				return &normalized
+			}
+			return err
+		}
+		return nil
+	default:
+		return json.Unmarshal(trimmed, &r.Input)
 	}
-	// Fall back to single String
-	var single string
-	if err := json.Unmarshal(raw.Input, &single); err != nil {
-		return err
-	}
-	r.Input = []string{single}
-	return nil
 }
 
 // EmbeddingsResponse is the OpenAI-compatible /v1/embeddings response body.

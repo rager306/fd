@@ -416,7 +416,7 @@ func TestLocalCacheWithSmallSize(t *testing.T) {
 	defer func() { _ = c.Close() }()
 	ctx := context.Background()
 	for i := 0; i < 10; i++ {
-		c.Set(ctx, fmt.Sprintf("k%d", i), []byte{byte(i)}, 30*time.Second)
+		c.Set(ctx, cache.TextDigest(fmt.Sprintf("k%d", i)), []float32{float32(i)}, 30*time.Second)
 	}
 	if s := c.Size(); s > 5 {
 		t.Fatalf("LocalCache size = %d, want <= 5", s)
@@ -428,7 +428,7 @@ func TestLocalCacheWithZeroSize(t *testing.T) {
 	defer func() { _ = c.Close() }()
 	ctx := context.Background()
 	for i := 0; i < 20; i++ {
-		c.Set(ctx, fmt.Sprintf("k%d", i), []byte{byte(i)}, 30*time.Second)
+		c.Set(ctx, cache.TextDigest(fmt.Sprintf("k%d", i)), []float32{float32(i)}, 30*time.Second)
 	}
 	if s := c.Size(); s != 20 {
 		t.Fatalf("LocalCache size=%d with maxSize=0, want 20 (unlimited)", s)

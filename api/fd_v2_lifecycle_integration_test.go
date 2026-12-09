@@ -54,6 +54,13 @@ func (c *lifecycleTestCache) Set(_ context.Context, key string, _ int, emb []flo
 	c.store[key] = copyEmb
 }
 
+func (c *lifecycleTestCache) SetMany(ctx context.Context, keys []string, dim int, embs [][]float32) {
+	n := min(len(keys), len(embs))
+	for i := 0; i < n; i++ {
+		c.Set(ctx, keys[i], dim, embs[i])
+	}
+}
+
 func (c *lifecycleTestCache) GetManyIfPresent(ctx context.Context, keys []string, dim int) map[int][]float32 {
 	hits := make(map[int][]float32, len(keys))
 	for i, key := range keys {
