@@ -33,7 +33,7 @@ body:
     attributes:
       label: Scope check
       options:
-        - label: This is about fd itself, not about TEI, Redis, or the Go toolchain (report those upstream).
+        - label: This is about fd itself, not about TEI, Valkey, or the Go toolchain (report those upstream).
           required: true
         - label: This is not a security issue (those go through SECURITY.md).
           required: true

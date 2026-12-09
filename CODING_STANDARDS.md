@@ -19,7 +19,7 @@ Defect classes authors must avoid and reviewers must check in diffs. Rules enfor
 
 ## Caching and Observability
 
-- **Isolate cache keys by dimension and namespace, and batch L2 reads.** Multi-input endpoints must resolve L2 lookups in batched calls per chunk rather than issuing one Redis round trip per input. Any change that alters vector identity (model, revision, tokenizer, chunking, or wire encoding) must isolate its cache namespace or document a flush.
+- **Isolate cache keys by dimension and namespace, and batch L2 reads.** Multi-input endpoints must resolve L2 lookups in batched calls per chunk rather than issuing one L2 round trip per input. Any change that alters vector identity (model, revision, tokenizer, chunking, or wire encoding) must isolate its cache namespace or document a flush.
 - **Bound in-memory caches deterministically and run observers outside locks.** Local caches must enforce deterministic eviction under explicit entry and byte limits, and must invoke eviction or metrics callbacks only after releasing the cache lock.
 - **Wire every registered metric to a production caller.** Do not register a Prometheus collector that is only exercised in unit tests; verify it is updated on the real serving path.
 

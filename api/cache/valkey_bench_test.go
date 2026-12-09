@@ -5,7 +5,7 @@ import "testing"
 var benchmarkHashTextResult string
 
 func BenchmarkHashText(b *testing.B) {
-	c := &RedisCache{prefix: "bench:"}
+	c := &ValkeyCache{prefix: "bench:"}
 	text := "benchmark test string for hashing performance"
 
 	b.ReportAllocs()
@@ -16,7 +16,7 @@ func BenchmarkHashText(b *testing.B) {
 }
 
 func BenchmarkHashText_Short(b *testing.B) {
-	c := &RedisCache{prefix: "bench:"}
+	c := &ValkeyCache{prefix: "bench:"}
 	text := "hi"
 
 	b.ReportAllocs()

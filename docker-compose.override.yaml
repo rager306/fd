@@ -17,13 +17,13 @@ services:
         required: false
     environment:
       TEI_URL: "http://tei:80"
-      REDIS_HOST: "redis:6379"
+      VALKEY_HOST: "valkey:6379"
       MODEL_ID: "${MODEL_ID:-deepvk/USER-bge-m3}"
       LOG_LEVEL: "${LOG_LEVEL:-info}"
-      REDIS_POOL_SIZE: "${REDIS_POOL_SIZE:-50}"
-      REDIS_CACHE_TTL: "${REDIS_CACHE_TTL:-}"
-      REDIS_CACHE_NO_EXPIRE: "${REDIS_CACHE_NO_EXPIRE:-}"
-      REDIS_CACHE_KEY_FASTPATH: "${REDIS_CACHE_KEY_FASTPATH:-true}"
+      VALKEY_POOL_SIZE: "${VALKEY_POOL_SIZE:-${REDIS_POOL_SIZE:-50}}"
+      VALKEY_CACHE_TTL: "${VALKEY_CACHE_TTL:-${REDIS_CACHE_TTL:-}}"
+      VALKEY_CACHE_NO_EXPIRE: "${VALKEY_CACHE_NO_EXPIRE:-${REDIS_CACHE_NO_EXPIRE:-}}"
+      VALKEY_CACHE_KEY_FASTPATH: "${VALKEY_CACHE_KEY_FASTPATH:-${REDIS_CACHE_KEY_FASTPATH:-true}}"
       EMBEDDING_CACHE_VERSION: "${EMBEDDING_CACHE_VERSION:-}"
       EMBEDDING_MODEL_ID: "${EMBEDDING_MODEL_ID:-}"
       EMBEDDING_MODEL_REVISION: "${EMBEDDING_MODEL_REVISION:-}"
@@ -33,7 +33,7 @@ services:
     depends_on:
       tei:
         condition: service_healthy
-      redis:
+      valkey:
         condition: service_healthy
     deploy:
       resources:
@@ -41,6 +41,6 @@ services:
           cpus: "2"
           memory: 1G
 
-  redis:
+  valkey:
     ports:
       - "127.0.0.1:6379:6379"

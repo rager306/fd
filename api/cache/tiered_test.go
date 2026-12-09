@@ -21,7 +21,7 @@ func floatsToBytes(t *testing.T, emb []float32) []byte {
 	return buf.Bytes()
 }
 
-func TestTieredCacheDeleteRemovesLocalEntryWithoutRedis(t *testing.T) {
+func TestTieredCacheDeleteRemovesLocalEntryWithoutValkey(t *testing.T) {
 	ctx := context.Background()
 	local := NewLocalCache(100, time.Minute)
 	defer func() { require.NoError(t, local.Close()) }()
@@ -37,7 +37,7 @@ func TestTieredCacheDeleteRemovesLocalEntryWithoutRedis(t *testing.T) {
 	}
 }
 
-func TestTieredCacheFlushRemovesLocalEntriesWithoutRedis(t *testing.T) {
+func TestTieredCacheFlushRemovesLocalEntriesWithoutValkey(t *testing.T) {
 	ctx := context.Background()
 	local := NewLocalCache(100, time.Minute)
 	defer func() { require.NoError(t, local.Close()) }()
@@ -81,17 +81,17 @@ func TestTieredCacheGetManyIfPresentUsesLocalHitsByIndex(t *testing.T) {
 	assert.Equal(t, float32(3), hits[2][0])
 }
 
-func TestRedisBulkBytes(t *testing.T) {
+func TestRespBulkBytes(t *testing.T) {
 	data := []byte{1, 2, 3}
-	got, ok := redisBulkBytes(string(data))
+	got, ok := respBulkBytes(string(data))
 	require.True(t, ok)
 	assert.Equal(t, data, got)
-	got, ok = redisBulkBytes(data)
+	got, ok = respBulkBytes(data)
 	require.True(t, ok)
 	assert.Equal(t, data, got)
-	_, ok = redisBulkBytes(nil)
+	_, ok = respBulkBytes(nil)
 	assert.False(t, ok)
-	_, ok = redisBulkBytes(123)
+	_, ok = respBulkBytes(123)
 	assert.False(t, ok)
 }
 
@@ -126,17 +126,17 @@ func TestTieredCache_GetManyIfPresent_DeduplicatesAndCountsOriginalSlots(t *test
 	srv := newFakeRESPServer(t)
 	local := NewLocalCache(100, time.Minute)
 	defer func() { require.NoError(t, local.Close()) }()
-	redisCache, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions("test:", 2))
+	valkeyCache, err := NewValkeyCacheWithOptions(srv.Addr(), DefaultValkeyCacheOptions("test:", 2))
 	require.NoError(t, err)
-	defer func() { require.NoError(t, redisCache.Close()) }()
-	tc := NewTieredCacheWithLogger(local, redisCache, time.Minute, newDiscardLogger())
+	defer func() { require.NoError(t, valkeyCache.Close()) }()
+	tc := NewTieredCacheWithLogger(local, valkeyCache, time.Minute, newDiscardLogger())
 
 	const (
 		dupKeyA  = "dup-a"
 		missKeyB = "miss-b"
 	)
 	vecA := makeTestVector(testCanonicalDim, 7)
-	require.NoError(t, redisCache.Set(ctx, dupKeyA, vecA, 1024))
+	require.NoError(t, valkeyCache.Set(ctx, dupKeyA, vecA, 1024))
 	srv.ResetCommands()
 
 	counts := map[string]int{}
@@ -181,10 +181,10 @@ func TestTieredCache_GetManyIfPresent_BackfillsPartialL2HitsOnChunkError(t *test
 	srv := newFakeRESPServer(t)
 	local := NewLocalCache(500, time.Minute)
 	defer func() { require.NoError(t, local.Close()) }()
-	redisCache, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions("test:", 2))
+	valkeyCache, err := NewValkeyCacheWithOptions(srv.Addr(), DefaultValkeyCacheOptions("test:", 2))
 	require.NoError(t, err)
-	defer func() { require.NoError(t, redisCache.Close()) }()
-	tc := NewTieredCacheWithLogger(local, redisCache, time.Minute, newDiscardLogger())
+	defer func() { require.NoError(t, valkeyCache.Close()) }()
+	tc := NewTieredCacheWithLogger(local, valkeyCache, time.Minute, newDiscardLogger())
 
 	const total = 300
 	texts := make([]string, total)
@@ -192,7 +192,7 @@ func TestTieredCache_GetManyIfPresent_BackfillsPartialL2HitsOnChunkError(t *test
 		texts[i] = fmt.Sprintf("partial-%03d", i)
 		blob, marshalErr := marshalEmbedding(makeTestVector(testCanonicalDim, float32(i)), testCanonicalDim)
 		require.NoError(t, marshalErr)
-		srv.SetRaw(redisCache.key(texts[i], testCanonicalDim), blob)
+		srv.SetRaw(valkeyCache.key(texts[i], testCanonicalDim), blob)
 	}
 	srv.ResetCommands()
 
@@ -216,7 +216,7 @@ func TestTieredCache_GetManyIfPresent_BackfillsPartialL2HitsOnChunkError(t *test
 	assert.Empty(t, srv.Commands())
 }
 
-func TestTieredCache_SetAndSetManyWithoutRedisDoNotPanic(t *testing.T) {
+func TestTieredCache_SetAndSetManyWithoutValkeyDoNotPanic(t *testing.T) {
 	ctx := context.Background()
 	local := NewLocalCache(100, time.Minute)
 	defer func() { require.NoError(t, local.Close()) }()
@@ -248,10 +248,10 @@ func TestTieredCache_SetMany_PipelinesCanonicalWritesAndHonorsCooldown(t *testin
 	srv := newFakeRESPServer(t)
 	local := NewLocalCache(200, time.Minute)
 	defer func() { require.NoError(t, local.Close()) }()
-	redisCache, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions("test:", 1))
+	valkeyCache, err := NewValkeyCacheWithOptions(srv.Addr(), DefaultValkeyCacheOptions("test:", 1))
 	require.NoError(t, err)
-	defer func() { require.NoError(t, redisCache.Close()) }()
-	tc := NewTieredCacheWithLogger(local, redisCache, time.Minute, newDiscardLogger())
+	defer func() { require.NoError(t, valkeyCache.Close()) }()
+	tc := NewTieredCacheWithLogger(local, valkeyCache, time.Minute, newDiscardLogger())
 
 	const count = 32
 	keys := make([]string, count)
@@ -285,7 +285,7 @@ func TestTieredCache_SetMany_PipelinesCanonicalWritesAndHonorsCooldown(t *testin
 	srv.ResetCommands()
 	srv.SetHandler(func(cmd []string) ([]byte, bool) {
 		if cmd[0] == respCmdSet {
-			return []byte("-ERR redis write down\r\n"), true
+			return []byte("-ERR valkey write down\r\n"), true
 		}
 		return nil, false
 	})
@@ -294,7 +294,7 @@ func TestTieredCache_SetMany_PipelinesCanonicalWritesAndHonorsCooldown(t *testin
 	srv.ResetCommands()
 
 	tc.SetMany(ctx, []string{"during-cooldown"}, 1024, [][]float32{makeTestVector(testCanonicalDim, 42)})
-	assert.Empty(t, srv.Commands(), "SetMany must skip Redis during L2 write cooldown")
+	assert.Empty(t, srv.Commands(), "SetMany must skip Valkey during L2 write cooldown")
 	gotCool, ok := tc.GetIfPresent(ctx, "during-cooldown", 512)
 	require.True(t, ok, "SetMany must still populate L1 during L2 write cooldown")
 	assert.Equal(t, float32(42), gotCool[0])
@@ -305,22 +305,22 @@ func TestTieredCache_WriteOnlyL2ErrorDoesNotDisableReads(t *testing.T) {
 	srv := newFakeRESPServer(t)
 	local := NewLocalCache(100, time.Minute)
 	defer func() { require.NoError(t, local.Close()) }()
-	redisCache, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions("test:", 2))
+	valkeyCache, err := NewValkeyCacheWithOptions(srv.Addr(), DefaultValkeyCacheOptions("test:", 2))
 	require.NoError(t, err)
-	defer func() { require.NoError(t, redisCache.Close()) }()
-	tc := NewTieredCacheWithLogger(local, redisCache, time.Minute, newDiscardLogger())
+	defer func() { require.NoError(t, valkeyCache.Close()) }()
+	tc := NewTieredCacheWithLogger(local, valkeyCache, time.Minute, newDiscardLogger())
 
-	require.NoError(t, redisCache.Set(ctx, "warm-l2-only", makeTestVector(testCanonicalDim, 77), 1024))
+	require.NoError(t, valkeyCache.Set(ctx, "warm-l2-only", makeTestVector(testCanonicalDim, 77), 1024))
 
 	srv.SetHandler(func(cmd []string) ([]byte, bool) {
 		if cmd[0] == respCmdSet {
-			return []byte("-MISCONF Redis is configured to save RDB snapshots\r\n"), true
+			return []byte("-MISCONF Valkey is configured to save RDB snapshots\r\n"), true
 		}
 		return nil, false
 	})
 	tc.SetMany(ctx, []string{"write-fail-key"}, 1024, [][]float32{makeTestVector(testCanonicalDim, 1)})
 	assert.True(t, tc.inL2WriteCooldown(), "write error should arm L2 write cooldown")
-	assert.False(t, tc.inL2ReadCooldown(), "write-only Redis error must not disable L2 reads")
+	assert.False(t, tc.inL2ReadCooldown(), "write-only Valkey error must not disable L2 reads")
 
 	srv.ResetCommands()
 	var tiers []string
@@ -330,7 +330,7 @@ func TestTieredCache_WriteOnlyL2ErrorDoesNotDisableReads(t *testing.T) {
 		}
 	})
 	got, ok := tc.GetIfPresent(ctx, "warm-l2-only", 512)
-	require.True(t, ok, "L2 reads must remain active during write-only Redis fault")
+	require.True(t, ok, "L2 reads must remain active during write-only Valkey fault")
 	require.Len(t, got, 512)
 	assert.Equal(t, 512, cap(got))
 	assert.Equal(t, float32(77), got[0])

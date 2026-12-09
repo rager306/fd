@@ -129,7 +129,7 @@ func TestCacheHandlerFlushNotifiesObserver(t *testing.T) {
 		t.Fatalf("success flush status = %d, want 200", w.Code)
 	}
 
-	errH := NewCacheHandler(&fakeCacheInvalidator{err: errors.New("redis down")})
+	errH := NewCacheHandler(&fakeCacheInvalidator{err: errors.New("valkey down")})
 	errH.SetOnFlush(func(succeeded bool) { outcomes = append(outcomes, succeeded) })
 	if w := serveCacheRequest(errH, "/v1/cache/flush", ""); w.Code != http.StatusInternalServerError {
 		t.Fatalf("error flush status = %d, want 500", w.Code)

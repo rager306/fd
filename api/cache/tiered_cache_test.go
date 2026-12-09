@@ -50,10 +50,10 @@ func TestTieredCache_GetOrLoad_SharesCanonicalEmbeddingAcrossDimensions(t *testi
 	srv := newFakeRESPServer(t)
 	local := NewLocalCache(100, time.Minute)
 	defer func() { assert.NoError(t, local.Close()) }()
-	redisCache, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions("test:", 2))
+	valkeyCache, err := NewValkeyCacheWithOptions(srv.Addr(), DefaultValkeyCacheOptions("test:", 2))
 	require.NoError(t, err)
-	defer func() { assert.NoError(t, redisCache.Close()) }()
-	tc := NewTieredCacheWithLogger(local, redisCache, time.Minute, newDiscardLogger())
+	defer func() { assert.NoError(t, valkeyCache.Close()) }()
+	tc := NewTieredCacheWithLogger(local, valkeyCache, time.Minute, newDiscardLogger())
 
 	loads := 0
 	loader := func(callCtx context.Context) ([]float32, error) {
@@ -90,15 +90,15 @@ func TestTieredCache_GetOrLoad_SharesCanonicalEmbeddingAcrossDimensions(t *testi
 	assert.Equal(t, 512, cap(gotHalf))
 	assert.Equal(t, gotFull[:512], gotHalf)
 	assert.Equal(t, 1, loads)
-	assert.Empty(t, srv.Commands(), "512d read after 1024d store should hit L1 with zero Redis traffic")
+	assert.Empty(t, srv.Commands(), "512d read after 1024d store should hit L1 with zero Valkey traffic")
 
-	// Delete with dim=512 evicts canonical L1 plus both :d1024 and legacy :d512 Redis keys.
+	// Delete with dim=512 evicts canonical L1 plus both :d1024 and legacy :d512 Valkey keys.
 	legacyBlob, err := marshalEmbedding(makeTestVector(512, 1), 512)
 	require.NoError(t, err)
-	srv.SetRaw(redisCache.key("reverse text", 512), legacyBlob)
+	srv.SetRaw(valkeyCache.key("reverse text", 512), legacyBlob)
 	require.NoError(t, tc.Delete(ctx, "reverse text", 512))
-	_, still1024 := srv.GetRaw(redisCache.key("reverse text", 1024))
-	_, still512 := srv.GetRaw(redisCache.key("reverse text", 512))
+	_, still1024 := srv.GetRaw(valkeyCache.key("reverse text", 1024))
+	_, still512 := srv.GetRaw(valkeyCache.key("reverse text", 512))
 	assert.False(t, still1024, ":d1024 key should be evicted")
 	assert.False(t, still512, "legacy :d512 key should be evicted")
 	_, ok := tc.GetIfPresent(ctx, "reverse text", 1024)
@@ -110,12 +110,12 @@ func TestTieredCache_GetOrLoad_SingleflightMixedDimensions(t *testing.T) {
 	srv := newFakeRESPServer(t)
 	local := NewLocalCache(100, time.Minute)
 	defer func() { assert.NoError(t, local.Close()) }()
-	redisCache, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions("test:", 2))
+	valkeyCache, err := NewValkeyCacheWithOptions(srv.Addr(), DefaultValkeyCacheOptions("test:", 2))
 	require.NoError(t, err)
-	defer func() { assert.NoError(t, redisCache.Close()) }()
+	defer func() { assert.NoError(t, valkeyCache.Close()) }()
 	var logs syncLogBuffer
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	tc := NewTieredCacheWithLogger(local, redisCache, time.Minute, logger)
+	tc := NewTieredCacheWithLogger(local, valkeyCache, time.Minute, logger)
 
 	loaderEntered := make(chan struct{})
 	releaseLoader := make(chan struct{})
@@ -175,10 +175,10 @@ func TestTieredCache_ReturnedSlicesAreCapClippedAndImmutable(t *testing.T) {
 	srv := newFakeRESPServer(t)
 	local := NewLocalCache(100, time.Minute)
 	defer func() { assert.NoError(t, local.Close()) }()
-	redisCache, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions("test:", 2))
+	valkeyCache, err := NewValkeyCacheWithOptions(srv.Addr(), DefaultValkeyCacheOptions("test:", 2))
 	require.NoError(t, err)
-	defer func() { assert.NoError(t, redisCache.Close()) }()
-	tc := NewTieredCacheWithLogger(local, redisCache, time.Minute, newDiscardLogger())
+	defer func() { assert.NoError(t, valkeyCache.Close()) }()
+	tc := NewTieredCacheWithLogger(local, valkeyCache, time.Minute, newDiscardLogger())
 
 	oversized := make([]float32, testCanonicalDim, 1344)
 	for i := range oversized {
@@ -222,19 +222,19 @@ func TestTieredCache_ReturnedSlicesAreCapClippedAndImmutable(t *testing.T) {
 	assert.Equal(t, float32(513), got1024[512], "append on 512d view must not overwrite index 512")
 }
 
-func TestTieredCache_L2CooldownSkipsRedisAfterTransportError(t *testing.T) {
+func TestTieredCache_L2CooldownSkipsValkeyAfterTransportError(t *testing.T) {
 	ctx := context.Background()
 	srv := newFakeRESPServer(t)
 	local := NewLocalCache(100, time.Minute)
 	defer func() { assert.NoError(t, local.Close()) }()
-	redisCache, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions("test:", 2))
+	valkeyCache, err := NewValkeyCacheWithOptions(srv.Addr(), DefaultValkeyCacheOptions("test:", 2))
 	require.NoError(t, err)
-	defer func() { assert.NoError(t, redisCache.Close()) }()
-	tc := NewTieredCacheWithLogger(local, redisCache, time.Minute, newDiscardLogger())
+	defer func() { assert.NoError(t, valkeyCache.Close()) }()
+	tc := NewTieredCacheWithLogger(local, valkeyCache, time.Minute, newDiscardLogger())
 
 	srv.SetHandler(func(cmd []string) ([]byte, bool) {
 		if cmd[0] == respCmdMGet {
-			return []byte("-ERR redis transport failure\r\n"), true
+			return []byte("-ERR valkey transport failure\r\n"), true
 		}
 		return nil, false
 	})
@@ -264,7 +264,7 @@ func TestTieredCache_L2CooldownSkipsRedisAfterTransportError(t *testing.T) {
 	require.NoError(t, tc.Delete(ctx, "local-during-cooldown", 1024))
 	_, err = tc.Flush(ctx)
 	require.NoError(t, err)
-	_ = tc.RedisSize(ctx)
+	_ = tc.ValkeySize(ctx)
 
 	var seenPing, seenDel, seenScan bool
 	for _, cmd := range srv.Commands() {
@@ -279,17 +279,17 @@ func TestTieredCache_L2CooldownSkipsRedisAfterTransportError(t *testing.T) {
 	}
 	assert.True(t, seenPing, "Ping must bypass L2 cooldown")
 	assert.True(t, seenDel, "Delete must bypass L2 cooldown")
-	assert.True(t, seenScan, "Flush/RedisSize must bypass L2 cooldown")
+	assert.True(t, seenScan, "Flush/ValkeySize must bypass L2 cooldown")
 }
 
 func TestTieredCache_L2CooldownExpiresAndIgnoresContextCancellation(t *testing.T) {
 	srv := newFakeRESPServer(t)
 	local := NewLocalCache(100, time.Minute)
 	defer func() { assert.NoError(t, local.Close()) }()
-	redisCache, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions("test:", 2))
+	valkeyCache, err := NewValkeyCacheWithOptions(srv.Addr(), DefaultValkeyCacheOptions("test:", 2))
 	require.NoError(t, err)
-	defer func() { assert.NoError(t, redisCache.Close()) }()
-	tc := NewTieredCacheWithLogger(local, redisCache, time.Minute, newDiscardLogger())
+	defer func() { assert.NoError(t, valkeyCache.Close()) }()
+	tc := NewTieredCacheWithLogger(local, valkeyCache, time.Minute, newDiscardLogger())
 
 	clock := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
 	tc.now = func() time.Time { return clock }
@@ -341,9 +341,9 @@ func TestTieredCache_GetOrLoad_ShortMockVectorPassesThroughUncached(t *testing.T
 func TestTieredCache_GetOrLoad_ReturnsErrorForShortEmbedding(t *testing.T) {
 	ctx := context.Background()
 	local := NewLocalCache(100, time.Minute)
-	redis := NewRedisCache("127.0.0.1:0", "test:", 1)
-	defer func() { assert.NoError(t, redis.Close()) }()
-	tc := NewTieredCacheWithLogger(local, redis, time.Minute, newDiscardLogger())
+	valkey := NewValkeyCache("127.0.0.1:0", "test:", 1)
+	defer func() { assert.NoError(t, valkey.Close()) }()
+	tc := NewTieredCacheWithLogger(local, valkey, time.Minute, newDiscardLogger())
 
 	_, err := tc.GetOrLoad(ctx, "short text", 512, func(context.Context) ([]float32, error) {
 		return make([]float32, 128), nil
@@ -355,12 +355,12 @@ func TestTieredCache_GetOrLoad_ReturnsErrorForShortEmbedding(t *testing.T) {
 func TestTieredCache_GetOrLoad_EmitsDebugCachePathWithoutRawKey(t *testing.T) {
 	ctx := context.Background()
 	local := NewLocalCache(100, time.Minute)
-	redis := NewRedisCache("127.0.0.1:0", "test:", 1)
-	defer func() { assert.NoError(t, redis.Close()) }()
+	valkey := NewValkeyCache("127.0.0.1:0", "test:", 1)
+	defer func() { assert.NoError(t, valkey.Close()) }()
 
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	tc := NewTieredCacheWithLogger(local, redis, time.Minute, logger)
+	tc := NewTieredCacheWithLogger(local, valkey, time.Minute, logger)
 
 	const rawText = "sensitive benchmark text"
 	loader := func(context.Context) ([]float32, error) {

@@ -60,14 +60,14 @@ func (f DependencyProbeFunc) Check(ctx context.Context) DependencyStatus {
 
 // DependencyChecks groups optional dependency probes reported by /health.
 type DependencyChecks struct {
-	TEI   DependencyProbe
-	Redis DependencyProbe
+	TEI    DependencyProbe
+	Valkey DependencyProbe
 }
 
 // HealthDependencies is the JSON dependency block returned by /health.
 type HealthDependencies struct {
-	TEI   *DependencyStatus `json:"tei,omitempty"`
-	Redis *DependencyStatus `json:"redis,omitempty"`
+	TEI    *DependencyStatus `json:"tei,omitempty"`
+	Valkey *DependencyStatus `json:"valkey,omitempty"`
 }
 
 // HealthOptions controls optional diagnostic fields for /health.
@@ -154,7 +154,7 @@ func writeHealth(c *gin.Context, runtime *RuntimeHealth, state *lifecycle.State,
 }
 
 // Check runs configured dependency probes and returns the dependency block.
-// When both TEI and Redis probes are configured they run concurrently under the
+// When both TEI and Valkey probes are configured they run concurrently under the
 // shared timeout budget.
 func (checks *DependencyChecks) Check(ctx context.Context, timeout time.Duration) *HealthDependencies {
 	if checks == nil {
@@ -167,24 +167,24 @@ func (checks *DependencyChecks) Check(ctx context.Context, timeout time.Duration
 	defer cancel()
 	deps := &HealthDependencies{}
 	switch {
-	case checks.TEI != nil && checks.Redis != nil:
-		var teiStatus, redisStatus DependencyStatus
+	case checks.TEI != nil && checks.Valkey != nil:
+		var teiStatus, valkeyStatus DependencyStatus
 		var wg sync.WaitGroup
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			redisStatus = checks.Redis.Check(ctx)
+			valkeyStatus = checks.Valkey.Check(ctx)
 		}()
 		teiStatus = checks.TEI.Check(ctx)
 		wg.Wait()
 		deps.TEI = &teiStatus
-		deps.Redis = &redisStatus
+		deps.Valkey = &valkeyStatus
 	case checks.TEI != nil:
 		status := checks.TEI.Check(ctx)
 		deps.TEI = &status
-	case checks.Redis != nil:
-		status := checks.Redis.Check(ctx)
-		deps.Redis = &status
+	case checks.Valkey != nil:
+		status := checks.Valkey.Check(ctx)
+		deps.Valkey = &status
 	default:
 		return nil
 	}

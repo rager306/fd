@@ -26,12 +26,18 @@ NATIVE_TOKENIZER_MANIFEST = os.getenv("BENCHMARK_NATIVE_TOKENIZER_MANIFEST", "")
 ONNX_RUNTIME_LIBRARY = os.getenv("BENCHMARK_ONNX_RUNTIME_LIBRARY", "")
 API_RESTART_COMMAND = os.getenv("BENCHMARK_API_RESTART_COMMAND", "docker compose restart api")
 SNAPSHOT_VERSION = 3
-R = redis.Redis(host=os.getenv("BENCHMARK_REDIS_HOST", "localhost"), port=int(os.getenv("BENCHMARK_REDIS_PORT", "6379")), decode_responses=True)
+R = redis.Redis(
+    host=os.getenv("BENCHMARK_VALKEY_HOST") or os.getenv("BENCHMARK_REDIS_HOST") or "localhost",
+    port=int(os.getenv("BENCHMARK_VALKEY_PORT") or os.getenv("BENCHMARK_REDIS_PORT") or "6379"),
+    decode_responses=True,
+)
 
 SAFE_ENV_KEYS = [
     "BENCHMARK_API_URL",
     "BENCHMARK_MODEL",
     "BENCHMARK_DIMENSIONS",
+    "BENCHMARK_VALKEY_HOST",
+    "BENCHMARK_VALKEY_PORT",
     "BENCHMARK_REDIS_HOST",
     "BENCHMARK_REDIS_PORT",
     "BENCHMARK_ENVIRONMENT_BASELINE",
@@ -44,6 +50,15 @@ SAFE_ENV_KEYS = [
     "PORT",
     "MODEL_ID",
     "LOG_LEVEL",
+    "VALKEY_HOST",
+    "VALKEY_PORT",
+    "VALKEY_POOL_SIZE",
+    "VALKEY_CACHE_TTL",
+    "VALKEY_CACHE_NO_EXPIRE",
+    "VALKEY_MAXMEMORY",
+    "VALKEY_MAXMEMORY_POLICY",
+    "VALKEY_RDB_SAVE",
+    "VALKEY_AOF_ENABLED",
     "REDIS_HOST",
     "REDIS_PORT",
     "REDIS_POOL_SIZE",

@@ -6,7 +6,7 @@
 [![Version](https://img.shields.io/badge/version-1.0.3-blue)](./CHANGELOG.md)
 [![Contributor Covenant](https://img.shields.io/badge/Contributor%20Covenant-3.0-4baaaa.svg)](./CODE_OF_CONDUCT.md)
 
-FD is a same-host text embedding service for Russian and legal-domain workloads. It exposes an OpenAI-compatible `POST /v1/embeddings` API, calls Hugging Face Text Embeddings Inference (TEI) for inference, and caches results in two tiers: an in-process L1 and a Redis L2.
+FD is a same-host text embedding service for Russian and legal-domain workloads. It exposes an OpenAI-compatible `POST /v1/embeddings` API, calls Hugging Face Text Embeddings Inference (TEI) for inference, and caches results in two tiers: an in-process L1 and a Valkey L2.
 
 The runtime is **TEI-only** with `deepvk/USER-bge-m3`. Vectors are 1024-dimensional; callers can request `dimensions: 512` to get the first 512 components. ONNX is not part of the current deployment path; the remaining ONNX files are historical research artifacts.
 
@@ -15,7 +15,7 @@ The runtime is **TEI-only** with `deepvk/USER-bge-m3`. Vectors are 1024-dimensio
 | Inference backend | TEI (`ghcr.io/huggingface/text-embeddings-inference:cpu-1.9.4`) |
 | Model | `deepvk/USER-bge-m3` |
 | Dimensions | `1024` default, `512` on request |
-| Cache | L1 exact LRU in process + L2 Redis binary cache |
+| Cache | L1 exact LRU in process + L2 Valkey binary cache (`valkey/valkey:8.1-alpine`) |
 | Cross-request coalescing | Opt-in, `FD_COALESCE_ENABLED` (default `false`) |
 | Async bulk queue | Opt-in, `FD_QUEUE_ENABLED` (default `false`) |
 | Auth | Bearer `FD_API_KEY`, fail-closed |
@@ -109,7 +109,7 @@ fd API (Go, Gin)
   |-- headers, CORS, API-key auth, per-IP rate limit
   |-- route validation and lifecycle gate
   |-- L1 cache (exact LRU: entry and byte budgets, TTL with jitter)
-  |-- L2 cache (Redis, binary blobs, namespace + TTL)
+  |-- L2 cache (Valkey, binary blobs, namespace + TTL)
   |-- optional coalescer (FD_COALESCE_ENABLED)
   |-- optional queue worker (FD_QUEUE_ENABLED)
   v
@@ -120,7 +120,7 @@ Request flow for `POST /v1/embeddings`:
 
 1. Middleware sets `Server` and `X-Request-Id`, applies CORS, authentication, and the per-IP limit; the route then validates shape and limits.
 2. The lifecycle gate rejects warming-up or shutting-down requests and enforces `FD_MAX_IN_FLIGHT` when set.
-3. Inputs are looked up in L1 by `[32]byte` SHA-256 digest of the text, then remaining unique misses are fetched from L2 in bounded Redis `MGET` chunks (at most 128 keys per call) against canonical `:d1024` entries shared by both 512- and 1024-dimensional requests.
+3. Inputs are looked up in L1 by `[32]byte` SHA-256 digest of the text, then remaining unique misses are fetched from L2 in bounded Valkey `MGET` chunks (at most 128 keys per call) against canonical `:d1024` entries shared by both 512- and 1024-dimensional requests.
 4. Remaining unique misses are stably sorted by byte length and sent to TEI in chunks of at most 32 texts with strict vector-count and 1024-dimension validation; the optional coalescer can merge concurrent calls. Each completed chunk backfills immutable 1024-d entries into L1 and flushes one pipelined L2 `SET` batch. The response is shaped in original caller order (slicing to 512 when requested), and `X-Cache` is `HIT` only when every input came from cache.
 
 L1 is an exact LRU with independent entry-count and payload-byte budgets. Each entry maps a 32-byte SHA-256 text digest to an immutable 1024-dimensional `[]float32` slice (`32 + 4 * 1024 = 4128` payload bytes per entry, not Go heap), so raw input text is never held in L1 keys and L1 hits perform zero binary decoding. Each entry lives for `FD_CACHE_LOCAL_TTL` with ±10% jitter. L2 stores canonical 1024-dimensional entries (`:d1024`) with a 2-byte dimension prefix plus `4 * 1024` bytes of little-endian float32; both 512- and 1024-dimensional reads share the same canonical entry. The cache namespace is part of every L2 key. Changing the model, tokenizer, or chunking behavior without changing the namespace can serve incompatible vectors from the old population.
@@ -232,7 +232,7 @@ Rate-limited responses carry `Retry-After` with the seconds until the next token
 
 `POST /v1/batch` takes `{"batches":[["a","b"],["c"]]}` and returns `{"batches":[[[...]],[[...]]]}` in group order. `POST /embeddings/batch` takes `{"inputs":["a"],"dimensions":1024,"encoding_format":"base64"}` and returns `{"embeddings":["..."],"count":1,"dimensions":1024}`; `encoding_format: "float"` returns arrays instead.
 
-`POST /v1/cache/flush` ignores its body and returns the number of L2 keys removed. `POST /v1/cache/delete` accepts `{"input":"text"}` or `{"input":["a","b"]}` (optional `dimensions` 512 or 1024) and evicts the canonical L1 entry plus both `:d1024` and legacy `:d512` L2 keys for each text regardless of the requested dimension; it reports how many inputs it processed, not how many keys existed. Existing `REDIS_CACHE_NO_EXPIRE=true` deployments upgrading from pre-canonical caches should run `/v1/cache/flush` once to reclaim unreferenced legacy `:d512` keys.
+`POST /v1/cache/flush` ignores its body and returns the number of L2 keys removed. `POST /v1/cache/delete` accepts `{"input":"text"}` or `{"input":["a","b"]}` (optional `dimensions` 512 or 1024) and evicts the canonical L1 entry plus both `:d1024` and legacy `:d512` L2 keys for each text regardless of the requested dimension; it reports how many inputs it processed, not how many keys existed. Existing `VALKEY_CACHE_NO_EXPIRE=true` (or legacy `REDIS_CACHE_NO_EXPIRE=true`) deployments upgrading from pre-canonical caches should run `/v1/cache/flush` once to reclaim unreferenced legacy `:d512` keys.
 
 The queue is enabled only with `FD_QUEUE_ENABLED=true`. `POST /v1/queue` accepts the same body as `/v1/embeddings`, enforces readiness/shutdown gating (`503 model_not_loaded` during warmup, `503 shutting_down` during shutdown, independent of `FD_MAX_IN_FLIGHT`) and shares the per-user rate limiter with `/v1/embeddings`, and returns `202` with `X-Request-Id`. `GET /v1/queue/:id` stays ungated so callers can poll existing jobs during shutdown. The queue worker integrates with the shared canonical 1024-d L1/L2 cache: each drain cycle collects up to `FD_QUEUE_BATCH_MAX_SIZE` items and 128 texts (still admitting an oversized single item), completes 100%-cache-hit items immediately without waiting on TEI, sends remaining unique misses in `<=32`-text length-sorted TEI chunks with per-chunk cache backfill, and isolates non-context TEI errors to only the items referencing the failed chunk. Terminal results are retained for five minutes after completion; pending requests reserve capacity until they finish. Results are lost on restart; items still queued at shutdown are marked failed when the worker drains them.
 
@@ -265,17 +265,17 @@ Zero, negative, or unparseable values for any of the three deadlines fall back t
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `REDIS_HOST` | `redis:6379` | L2 Redis address. |
-| `REDIS_POOL_SIZE` | `50` | Redis connection pool size. |
-| `REDIS_CACHE_TTL` | `24h` | L2 TTL; Go duration, must be positive. |
-| `REDIS_CACHE_NO_EXPIRE` | `false` | Disable L2 expiry. Mutually exclusive with a set `REDIS_CACHE_TTL`. |
-| `REDIS_CACHE_KEY_FASTPATH` | `true` | String literals for 1024/512 dims; key format unchanged. |
+| `VALKEY_HOST` | `valkey:6379` | L2 Valkey address (falls back to legacy `REDIS_HOST`). |
+| `VALKEY_POOL_SIZE` | `50` | Valkey connection pool size (falls back to legacy `REDIS_POOL_SIZE`). |
+| `VALKEY_CACHE_TTL` | `24h` | L2 TTL; Go duration, must be positive (falls back to legacy `REDIS_CACHE_TTL`). |
+| `VALKEY_CACHE_NO_EXPIRE` | `false` | Disable L2 expiry. Mutually exclusive with a set `VALKEY_CACHE_TTL` (falls back to legacy `REDIS_CACHE_NO_EXPIRE`). |
+| `VALKEY_CACHE_KEY_FASTPATH` | `true` | String literals for 1024/512 dims; key format unchanged (falls back to legacy `REDIS_CACHE_KEY_FASTPATH`). |
 | `EMBEDDING_CACHE_VERSION` | `v2` | Primary namespace component. |
 | `EMBEDDING_MODEL_ID`, `EMBEDDING_MODEL_REVISION`, `EMBEDDING_TOKENIZER_VERSION`, `EMBEDDING_CHUNKING_VERSION` | empty | Optional namespace components, hashed into the key. |
 | `FD_CACHE_MAX_SIZE` | `200000` | L1 entry budget; `0` disables it. |
 | `FD_CACHE_MAX_BYTES` | `536870912` | L1 payload budget (512 MiB); `0` disables it. |
 | `FD_CACHE_LOCAL_TTL` | `30s` | L1 entry TTL with ±10% jitter. |
-| `REDIS_MAXMEMORY`, `REDIS_MAXMEMORY_POLICY`, `REDIS_RDB_SAVE`, `REDIS_AOF_ENABLED` | `2gb`, `allkeys-lru`, `300 1`, `no` | Compose-only Redis settings. |
+| `VALKEY_MAXMEMORY`, `VALKEY_MAXMEMORY_POLICY`, `VALKEY_RDB_SAVE`, `VALKEY_AOF_ENABLED` | `2gb`, `allkeys-lru`, `300 1`, `no` | Compose-only Valkey settings (fall back to legacy `REDIS_*` names). |
 
 ### Auth, CORS, and capacity
 
@@ -318,7 +318,7 @@ TEI starts from the local snapshot path shown in [Quick Start](#quick-start), no
 
 ### Health, readiness, and warmup recovery
 
-`/health` returns lifecycle state, the runtime block, in-flight counts, and concurrent lightweight TEI and Redis reachability probes with a shared 750ms budget. It does not run inference. `/health` is `503` with `status: degraded` while warming up and `status: down` during shutdown; `last_error` keeps the latest failure visible. `/ready` is `200` only after warmup.
+`/health` returns lifecycle state, the runtime block, in-flight counts, and concurrent lightweight TEI and Valkey reachability probes with a shared 750ms budget. It does not run inference. `/health` is `503` with `status: degraded` while warming up and `status: down` during shutdown; `last_error` keeps the latest failure visible. `/ready` is `200` only after warmup.
 
 The `runtime` block reports `backend`, `model`, `dimensions`, `production_default`, and `cache_namespace`:
 
@@ -333,7 +333,7 @@ curl -s http://localhost:8000/ready
 docker compose logs --follow api | grep -E 'warmup recovery|model warmup'
 ```
 
-### Logs, rebuild, and Redis
+### Logs, rebuild, and Valkey
 
 ```bash
 docker compose logs --tail=100 api
@@ -343,7 +343,7 @@ docker compose build --no-cache api
 docker compose up -d api
 ```
 
-Logs are structured JSON on stdout; request bodies and secrets are never logged. `docker compose up -d --force-recreate api` re-reads `.env`: if the file is missing or `FD_API_KEY` is empty, protected routes start returning `401`, so verify the key after a recreate. Never commit the key. Compose publishes TEI only on `127.0.0.1:30080` and the override publishes Redis only on `127.0.0.1:6379`; L2 survives API restarts in the `redis_data` volume.
+Logs are structured JSON on stdout; request bodies and secrets are never logged. `docker compose up -d --force-recreate api` re-reads `.env`: if the file is missing or `FD_API_KEY` is empty, protected routes start returning `401`, so verify the key after a recreate. Never commit the key. Compose publishes the API only on `127.0.0.1:8000`, TEI only on `127.0.0.1:30080`, and the override publishes Valkey only on `127.0.0.1:6379`; L2 survives API restarts in the `valkey_data` volume.
 
 ### Metrics
 
@@ -355,7 +355,7 @@ Logs are structured JSON on stdout; request bodies and secrets are never logged.
 - TEI: `fd_tei_request_duration_seconds`, `fd_tei_requests_in_flight`, `fd_tei_errors_total{reason="timeout|http_error|circuit_open|model_mismatch|transport"}`, `fd_tei_batch_fill_ratio`.
 - Queue: `fd_queue_depth` (sampled at scrape time from the channel buffer), `fd_queue_drain_total`, `fd_queue_submit_total{result="accepted|rejected"}`, `fd_queue_batch_size` (items per worker batch cycle), `fd_queue_process_duration_seconds`. Active when `FD_QUEUE_ENABLED=true`.
 
-`fd_cache_entries` and `fd_cache_memory_bytes` are cheap O(1) reads at scrape time: L1 reads the in-process count directly, and L2 reads a cached count refreshed asynchronously in a background goroutine (immediate startup scan, 30s interval, 5s per-scan timeout, flush-epoch guarded on `/v1/cache/flush`) so `/metrics` scrapes never execute synchronous Redis `SCAN`. Namespace flushes use non-blocking Redis `UNLINK`.
+`fd_cache_entries` and `fd_cache_memory_bytes` are cheap O(1) reads at scrape time: L1 reads the in-process count directly, and L2 reads a cached count refreshed asynchronously in a background goroutine (immediate startup scan, 30s interval, 5s per-scan timeout, flush-epoch guarded on `/v1/cache/flush`) so `/metrics` scrapes never execute synchronous Valkey `SCAN`. Namespace flushes use non-blocking Valkey `UNLINK`.
 
 ## Troubleshooting
 
@@ -415,7 +415,7 @@ These are local snapshots from committed runs, not production SLOs. They move wi
 | TEI best cold latency | 59.0 ms | `documents/te-perf-root-cause-m042.md` |
 | TEI throughput, controlled run | about 750 req/s | `documents/te-perf-root-cause-m042.md` |
 | Direct TEI cold p50, batch=1 / 8 / 32 | 199 ms / 1.35 s / 5.34 s | `documents/te-perf-root-cause-m042.md` |
-| L2 blob per 1024-dim vector | 4098 bytes | `api/cache/redis.go` |
+| L2 blob per 1024-dim vector | 4098 bytes | `api/cache/valkey.go` |
 
 Cold latency grows steeply with batch size and concurrent load because TEI schedules and queues internally. Cache-hot latency is the number that matters for repeated same-host traffic; do not compare a warm-cache p95 with a cold TEI p95. `benchmark.py` reproduces a snapshot from the host against a local stack.
 
@@ -431,8 +431,8 @@ documents/               investigation and closeout reports
 benchmark-results/       committed local benchmark snapshots
 .github/                 workflows, issue forms, PR template, CODEOWNERS, dependabot
 benchmark.py             host-side latency and cache benchmark
-docker-compose.yaml      tei + api + redis
-docker-compose.override.yaml  local env, Redis port binding, TEI health grace
+docker-compose.yaml      tei + api + valkey
+docker-compose.override.yaml  local env, Valkey port binding, TEI health grace
 .env.example             local environment template
 .golangci.yml            lint configuration
 .coderabbit.yaml         CodeRabbit review configuration
@@ -471,7 +471,7 @@ Only `api/` is compiled into the service. Everything else is tooling, documentat
 - The TEI snapshot path is pinned; changing the model revision needs a compose change and a fresh startup proof.
 - The async queue is in-memory: results do not survive a restart and are retained for about five minutes.
 - `dimensions: 512` truncates the vector; it does not renormalize or project it.
-- Benchmark numbers are environment-specific snapshots. A single Redis namespace is shared by every caller of one deployment; isolation is an operator responsibility.
+- Benchmark numbers are environment-specific snapshots. A single Valkey namespace is shared by every caller of one deployment; isolation is an operator responsibility.
 
 ## Contributing
 

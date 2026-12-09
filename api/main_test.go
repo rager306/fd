@@ -465,7 +465,7 @@ func TestMetricsL2CacheGaugesUseAsyncRefresherWithoutScrapeScan(t *testing.T) {
 	fakeStore.count.Store(12)
 
 	var scanCalls atomic.Int32
-	refresher := cache.NewRedisSizeRefresherWithIntervals(func(_ context.Context) (int, error) {
+	refresher := cache.NewValkeySizeRefresherWithIntervals(func(_ context.Context) (int, error) {
 		scanCalls.Add(1)
 		return int(fakeStore.count.Load()), nil
 	}, time.Hour, time.Second, slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -474,7 +474,7 @@ func TestMetricsL2CacheGaugesUseAsyncRefresherWithoutScrapeScan(t *testing.T) {
 	waitForCondition(t, func() bool { return refresher.CachedSize() == 12 })
 
 	metrics := observability.NewMetrics()
-	metrics.SetRedisCacheSizeObserver(refresher.CachedSize)
+	metrics.SetValkeyCacheSizeObserver(refresher.CachedSize)
 	cacheHandler := handlers.NewCacheHandler(fakeStore)
 	cacheHandler.SetOnFlush(refresher.OnFlush)
 
@@ -489,7 +489,7 @@ func TestMetricsL2CacheGaugesUseAsyncRefresherWithoutScrapeScan(t *testing.T) {
 		t.Fatalf("/metrics status = %d, want 200", w.Code)
 	}
 	if afterScrape := scanCalls.Load(); afterScrape != beforeScrape {
-		t.Fatalf("/metrics scrape triggered Redis SCAN: before=%d after=%d", beforeScrape, afterScrape)
+		t.Fatalf("/metrics scrape triggered Valkey SCAN: before=%d after=%d", beforeScrape, afterScrape)
 	}
 	body := w.Body.String()
 	for _, want := range []string{
@@ -575,14 +575,14 @@ func TestNewHealthHandlerDrainsTEIBodyAndReusesKeepAliveConn(t *testing.T) {
 	defer httpClient.CloseIdleConnections()
 
 	_, healthHandler := newHealthHandler(healthParams{
-		runtimeConfig:  &embeddingRuntimeConfig{Backend: embeddingBackendTEI},
-		lifecycleState: state,
-		modelID:        testMainModelID,
-		teiURL:         teiSrv.URL,
-		redisNamespace: testMainNamespace,
-		httpClient:     httpClient,
-		tiered:         tiered,
-		logger:         logger,
+		runtimeConfig:   &embeddingRuntimeConfig{Backend: embeddingBackendTEI},
+		lifecycleState:  state,
+		modelID:         testMainModelID,
+		teiURL:          teiSrv.URL,
+		valkeyNamespace: testMainNamespace,
+		httpClient:      httpClient,
+		tiered:          tiered,
+		logger:          logger,
 	})
 	r := gin.New()
 	r.GET(testHealthPath, healthHandler)
@@ -611,14 +611,14 @@ func TestNewHealthHandlerDrainsTEIBodyAndReusesKeepAliveConn(t *testing.T) {
 		}),
 	}
 	_, cappedHandler := newHealthHandler(healthParams{
-		runtimeConfig:  &embeddingRuntimeConfig{Backend: embeddingBackendTEI},
-		lifecycleState: state,
-		modelID:        testMainModelID,
-		teiURL:         "http://tei.local",
-		redisNamespace: testMainNamespace,
-		httpClient:     cappedClient,
-		tiered:         tiered,
-		logger:         logger,
+		runtimeConfig:   &embeddingRuntimeConfig{Backend: embeddingBackendTEI},
+		lifecycleState:  state,
+		modelID:         testMainModelID,
+		teiURL:          "http://tei.local",
+		valkeyNamespace: testMainNamespace,
+		httpClient:      cappedClient,
+		tiered:          tiered,
+		logger:          logger,
 	})
 	r2 := gin.New()
 	r2.GET(testHealthPath, cappedHandler)
@@ -731,6 +731,47 @@ func TestMountCacheRoutesEnforcesBodyLimitOnDelete(t *testing.T) {
 		}
 		if !strings.Contains(w.Body.String(), handlers.CodePayloadTooLarge) {
 			t.Fatalf("body missing %q: %s", handlers.CodePayloadTooLarge, w.Body.String())
+		}
+	})
+}
+
+func TestValkeyEnvHelpersPreferPrimaryAndFallBackToLegacyRedis(t *testing.T) {
+	t.Run("default", func(t *testing.T) {
+		t.Setenv("VALKEY_HOST", "")
+		t.Setenv("REDIS_HOST", "")
+		t.Setenv("VALKEY_POOL_SIZE", "")
+		t.Setenv("REDIS_POOL_SIZE", "")
+		if got := valkeyHostFromEnv(); got != defaultValkeyHost {
+			t.Fatalf("host = %q, want %s", got, defaultValkeyHost)
+		}
+		if got := valkeyPoolSizeFromEnv(); got != defaultValkeyPoolSize {
+			t.Fatalf("pool = %d, want %d", got, defaultValkeyPoolSize)
+		}
+	})
+
+	t.Run("legacy_fallback", func(t *testing.T) {
+		t.Setenv("VALKEY_HOST", "")
+		t.Setenv("REDIS_HOST", "127.0.0.1:6379")
+		t.Setenv("VALKEY_POOL_SIZE", "")
+		t.Setenv("REDIS_POOL_SIZE", "25")
+		if got := valkeyHostFromEnv(); got != "127.0.0.1:6379" {
+			t.Fatalf("host = %q, want 127.0.0.1:6379", got)
+		}
+		if got := valkeyPoolSizeFromEnv(); got != 25 {
+			t.Fatalf("pool = %d, want 25", got)
+		}
+	})
+
+	t.Run("primary_wins", func(t *testing.T) {
+		t.Setenv("VALKEY_HOST", defaultValkeyHost)
+		t.Setenv("REDIS_HOST", "redis:6379")
+		t.Setenv("VALKEY_POOL_SIZE", "80")
+		t.Setenv("REDIS_POOL_SIZE", "25")
+		if got := valkeyHostFromEnv(); got != defaultValkeyHost {
+			t.Fatalf("host = %q, want %s", got, defaultValkeyHost)
+		}
+		if got := valkeyPoolSizeFromEnv(); got != 80 {
+			t.Fatalf("pool = %d, want 80", got)
 		}
 	})
 }

@@ -181,7 +181,7 @@ func TestDeepHealthReportsLastErrorCapacityAndDependencies(t *testing.T) {
 			TEI: DependencyProbeFunc(func(_ context.Context) DependencyStatus {
 				return DependencyStatus{Reachable: true, LatencyMS: 3.5}
 			}),
-			Redis: DependencyProbeFunc(func(_ context.Context) DependencyStatus {
+			Valkey: DependencyProbeFunc(func(_ context.Context) DependencyStatus {
 				return DependencyStatus{Reachable: false, LatencyMS: 1.2, Namespace: testCacheNamespace, Error: "dial refused"}
 			}),
 		},
@@ -202,26 +202,26 @@ func TestDeepHealthReportsLastErrorCapacityAndDependencies(t *testing.T) {
 	if body.Dependencies == nil || body.Dependencies.TEI == nil || !body.Dependencies.TEI.Reachable {
 		t.Fatalf("tei dependency = %+v", body.Dependencies)
 	}
-	if body.Dependencies.Redis == nil || body.Dependencies.Redis.Reachable || body.Dependencies.Redis.Namespace != testCacheNamespace || body.Dependencies.Redis.Error == "" {
-		t.Fatalf("redis dependency = %+v", body.Dependencies.Redis)
+	if body.Dependencies.Valkey == nil || body.Dependencies.Valkey.Reachable || body.Dependencies.Valkey.Namespace != testCacheNamespace || body.Dependencies.Valkey.Error == "" {
+		t.Fatalf("valkey dependency = %+v", body.Dependencies.Valkey)
 	}
 }
 
 func TestDependencyChecksRunConcurrently(t *testing.T) {
 	teiEntered := make(chan struct{})
-	redisEntered := make(chan struct{})
+	valkeyEntered := make(chan struct{})
 	checks := &DependencyChecks{
 		TEI: DependencyProbeFunc(func(ctx context.Context) DependencyStatus {
 			close(teiEntered)
 			select {
-			case <-redisEntered:
+			case <-valkeyEntered:
 				return DependencyStatus{Reachable: true, LatencyMS: 1}
 			case <-ctx.Done():
 				return DependencyStatus{Reachable: false, Error: ctx.Err().Error()}
 			}
 		}),
-		Redis: DependencyProbeFunc(func(ctx context.Context) DependencyStatus {
-			close(redisEntered)
+		Valkey: DependencyProbeFunc(func(ctx context.Context) DependencyStatus {
+			close(valkeyEntered)
 			select {
 			case <-teiEntered:
 				return DependencyStatus{Reachable: true, LatencyMS: 1}
@@ -232,34 +232,34 @@ func TestDependencyChecksRunConcurrently(t *testing.T) {
 	}
 
 	deps := checks.Check(context.Background(), 500*time.Millisecond)
-	if deps == nil || deps.TEI == nil || deps.Redis == nil {
-		t.Fatalf("deps = %+v, want both TEI and Redis populated", deps)
+	if deps == nil || deps.TEI == nil || deps.Valkey == nil {
+		t.Fatalf("deps = %+v, want both TEI and Valkey populated", deps)
 	}
-	if !deps.TEI.Reachable || !deps.Redis.Reachable {
-		t.Fatalf("expected concurrent rendezvous to succeed, got tei=%+v redis=%+v", deps.TEI, deps.Redis)
+	if !deps.TEI.Reachable || !deps.Valkey.Reachable {
+		t.Fatalf("expected concurrent rendezvous to succeed, got tei=%+v valkey=%+v", deps.TEI, deps.Valkey)
 	}
 }
 
-func TestDependencyChecksTimedOutTEIDoesNotBlockFastRedis(t *testing.T) {
+func TestDependencyChecksTimedOutTEIDoesNotBlockFastValkey(t *testing.T) {
 	checks := &DependencyChecks{
 		TEI: DependencyProbeFunc(func(ctx context.Context) DependencyStatus {
 			<-ctx.Done()
 			return DependencyStatus{Reachable: false, Error: ctx.Err().Error()}
 		}),
-		Redis: DependencyProbeFunc(func(_ context.Context) DependencyStatus {
+		Valkey: DependencyProbeFunc(func(_ context.Context) DependencyStatus {
 			return DependencyStatus{Reachable: true, LatencyMS: 1.0}
 		}),
 	}
 
 	deps := checks.Check(context.Background(), 80*time.Millisecond)
-	if deps == nil || deps.TEI == nil || deps.Redis == nil {
-		t.Fatalf("deps = %+v, want both TEI and Redis populated", deps)
+	if deps == nil || deps.TEI == nil || deps.Valkey == nil {
+		t.Fatalf("deps = %+v, want both TEI and Valkey populated", deps)
 	}
 	if deps.TEI.Reachable {
 		t.Fatalf("expected TEI unreachable after timeout, got %+v", deps.TEI)
 	}
-	if !deps.Redis.Reachable {
-		t.Fatalf("expected fast Redis probe to report reachable=true, got %+v", deps.Redis)
+	if !deps.Valkey.Reachable {
+		t.Fatalf("expected fast Valkey probe to report reachable=true, got %+v", deps.Valkey)
 	}
 }
 

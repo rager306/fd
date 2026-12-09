@@ -15,16 +15,16 @@ import (
 )
 
 const (
-	defaultRedisCacheTTL  = 24 * time.Hour
+	defaultValkeyCacheTTL = 24 * time.Hour
 	canonicalEmbeddingDim = 1024
 	legacyEmbeddingDim    = 512
-	redisMGetChunkSize    = 128
+	valkeyMGetChunkSize   = 128
 )
 
-// RedisCacheNamespace controls correctness-affecting Redis key namespace fields.
+// ValkeyCacheNamespace controls correctness-affecting Valkey key namespace fields.
 // Optional values are hashed before they are included in keys so model/tokenizer
-// identifiers do not make keys overly long or leak raw names through Redis scans.
-type RedisCacheNamespace struct {
+// identifiers do not make keys overly long or leak raw names through Valkey scans.
+type ValkeyCacheNamespace struct {
 	CacheVersion     string
 	ModelID          string
 	ModelRevision    string
@@ -32,25 +32,26 @@ type RedisCacheNamespace struct {
 	ChunkingVersion  string
 }
 
-// RedisCacheOptions controls Redis client, key namespace, and retention behavior.
-type RedisCacheOptions struct {
+// ValkeyCacheOptions controls Valkey client, key namespace, and retention behavior.
+type ValkeyCacheOptions struct {
 	Prefix    string
 	PoolSize  int
 	TTL       time.Duration
 	NoExpire  bool
-	Namespace RedisCacheNamespace
+	Namespace ValkeyCacheNamespace
 	// KeyFastPath bypasses strconv.Itoa for the closed dimensions set
 	// (1024/512, enforced by validation) using string literals. The key
 	// format is unchanged; only one heap allocation per key is saved.
-	// Enabled by default, REDIS_CACHE_KEY_FASTPATH=false disables it.
+	// Enabled by default; VALKEY_CACHE_KEY_FASTPATH=false (or legacy
+	// REDIS_CACHE_KEY_FASTPATH=false) disables it.
 	KeyFastPath bool
 }
 
-// RedisCache is the L2 cache backed by a Redis cluster. It speaks the
-// OpenAI-compatible embedding-cache protocol (sha256-keyed binary blobs
-// with a dim prefix) so that L1 (LocalCache) and L2 (Redis) can
+// ValkeyCache is the L2 cache backed by Valkey over the RESP protocol. It
+// speaks the OpenAI-compatible embedding-cache protocol (sha256-keyed binary
+// blobs with a dim prefix) so that L1 (LocalCache) and L2 (Valkey) can
 // exchange values.
-type RedisCache struct {
+type ValkeyCache struct {
 	client      *redis.Client
 	prefix      string
 	ttl         time.Duration
@@ -59,33 +60,43 @@ type RedisCache struct {
 	keyFastPath bool
 }
 
-// DefaultRedisCacheOptions returns sane defaults for a production fd
+// DefaultValkeyCacheOptions returns sane defaults for a production fd
 // deployment: 24h TTL, no no-expire flag, prefix=prefix, poolSize=poolSize.
-// Caller can override individual fields before passing to NewRedisCacheWithOptions.
-func DefaultRedisCacheOptions(prefix string, poolSize int) RedisCacheOptions {
-	return RedisCacheOptions{
+// Caller can override individual fields before passing to NewValkeyCacheWithOptions.
+func DefaultValkeyCacheOptions(prefix string, poolSize int) ValkeyCacheOptions {
+	return ValkeyCacheOptions{
 		Prefix:      prefix,
 		PoolSize:    poolSize,
-		TTL:         defaultRedisCacheTTL,
+		TTL:         defaultValkeyCacheTTL,
 		KeyFastPath: true,
-		Namespace: RedisCacheNamespace{
+		Namespace: ValkeyCacheNamespace{
 			CacheVersion: "v2",
 		},
 	}
 }
 
-// RedisCacheOptionsFromEnv reads EMBEDDING_CACHE_VERSION, EMBEDDING_MODEL_ID,
+func envWithFallback(primary, fallback string) (key, val string) {
+	if v := strings.TrimSpace(os.Getenv(primary)); v != "" {
+		return primary, v
+	}
+	if v := strings.TrimSpace(os.Getenv(fallback)); v != "" {
+		return fallback, v
+	}
+	return primary, ""
+}
+
+// ValkeyCacheOptionsFromEnv reads EMBEDDING_CACHE_VERSION, EMBEDDING_MODEL_ID,
 // EMBEDDING_MODEL_REVISION, EMBEDDING_TOKENIZER_VERSION, EMBEDDING_CHUNKING_VERSION,
-// REDIS_CACHE_NO_EXPIRE, REDIS_CACHE_TTL, REDIS_CACHE_KEY_FASTPATH from the
-// process environment and overlays them onto DefaultRedisCacheOptions.
-// Returns an error if REDIS_CACHE_NO_EXPIRE, REDIS_CACHE_TTL or
-// REDIS_CACHE_KEY_FASTPATH are set but unparseable.
+// VALKEY_CACHE_NO_EXPIRE, VALKEY_CACHE_TTL, and VALKEY_CACHE_KEY_FASTPATH
+// (falling back to the legacy REDIS_CACHE_* equivalents when unset) from the
+// process environment and overlays them onto DefaultValkeyCacheOptions.
+// Returns an error if the no-expire, TTL, or fast-path flags are set but unparseable.
 //
 // The namespace fields are critical for isolating TEI vs ONNX cache keys
 // (per M040/M041 gotcha: cross-backend cache pollution silently produces
 // false-positive equivalence).
-func RedisCacheOptionsFromEnv(prefix string, poolSize int) (RedisCacheOptions, error) {
-	opts := DefaultRedisCacheOptions(prefix, poolSize)
+func ValkeyCacheOptionsFromEnv(prefix string, poolSize int) (ValkeyCacheOptions, error) {
+	opts := DefaultValkeyCacheOptions(prefix, poolSize)
 
 	if v := strings.TrimSpace(os.Getenv("EMBEDDING_CACHE_VERSION")); v != "" {
 		opts.Namespace.CacheVersion = v
@@ -95,32 +106,33 @@ func RedisCacheOptionsFromEnv(prefix string, poolSize int) (RedisCacheOptions, e
 	opts.Namespace.TokenizerVersion = strings.TrimSpace(os.Getenv("EMBEDDING_TOKENIZER_VERSION"))
 	opts.Namespace.ChunkingVersion = strings.TrimSpace(os.Getenv("EMBEDDING_CHUNKING_VERSION"))
 
-	if v := strings.TrimSpace(os.Getenv("REDIS_CACHE_NO_EXPIRE")); v != "" {
-		parsed, err := strconv.ParseBool(v)
+	noExpireKey, noExpireVal := envWithFallback("VALKEY_CACHE_NO_EXPIRE", "REDIS_CACHE_NO_EXPIRE")
+	if noExpireVal != "" {
+		parsed, err := strconv.ParseBool(noExpireVal)
 		if err != nil {
-			return RedisCacheOptions{}, fmt.Errorf("invalid REDIS_CACHE_NO_EXPIRE %q: %w", v, err)
+			return ValkeyCacheOptions{}, fmt.Errorf("invalid %s %q: %w", noExpireKey, noExpireVal, err)
 		}
 		opts.NoExpire = parsed
 	}
 
-	if v := strings.TrimSpace(os.Getenv("REDIS_CACHE_KEY_FASTPATH")); v != "" {
-		parsed, err := strconv.ParseBool(v)
+	if fastPathKey, fastPathVal := envWithFallback("VALKEY_CACHE_KEY_FASTPATH", "REDIS_CACHE_KEY_FASTPATH"); fastPathVal != "" {
+		parsed, err := strconv.ParseBool(fastPathVal)
 		if err != nil {
-			return RedisCacheOptions{}, fmt.Errorf("invalid REDIS_CACHE_KEY_FASTPATH %q: %w", v, err)
+			return ValkeyCacheOptions{}, fmt.Errorf("invalid %s %q: %w", fastPathKey, fastPathVal, err)
 		}
 		opts.KeyFastPath = parsed
 	}
 
-	if v := strings.TrimSpace(os.Getenv("REDIS_CACHE_TTL")); v != "" {
+	if ttlKey, ttlVal := envWithFallback("VALKEY_CACHE_TTL", "REDIS_CACHE_TTL"); ttlVal != "" {
 		if opts.NoExpire {
-			return RedisCacheOptions{}, fmt.Errorf("REDIS_CACHE_TTL and REDIS_CACHE_NO_EXPIRE=true are mutually exclusive")
+			return ValkeyCacheOptions{}, fmt.Errorf("%s and %s=true are mutually exclusive", ttlKey, noExpireKey)
 		}
-		parsed, err := time.ParseDuration(v)
+		parsed, err := time.ParseDuration(ttlVal)
 		if err != nil {
-			return RedisCacheOptions{}, fmt.Errorf("invalid REDIS_CACHE_TTL %q: %w", v, err)
+			return ValkeyCacheOptions{}, fmt.Errorf("invalid %s %q: %w", ttlKey, ttlVal, err)
 		}
 		if parsed <= 0 {
-			return RedisCacheOptions{}, fmt.Errorf("REDIS_CACHE_TTL must be positive, got %s", v)
+			return ValkeyCacheOptions{}, fmt.Errorf("%s must be positive, got %s", ttlKey, ttlVal)
 		}
 		opts.TTL = parsed
 	}
@@ -128,34 +140,34 @@ func RedisCacheOptionsFromEnv(prefix string, poolSize int) (RedisCacheOptions, e
 	return opts, nil
 }
 
-// NewRedisCache connects to Redis at addr with default options. Panics
-// if the connection fails — startup is a programmer error, not a runtime
-// degradation. For env-driven configuration use NewRedisCacheWithOptions
-// + RedisCacheOptionsFromEnv.
-func NewRedisCache(addr, prefix string, poolSize int) *RedisCache {
-	cache, err := NewRedisCacheWithOptions(addr, DefaultRedisCacheOptions(prefix, poolSize))
+// NewValkeyCache connects to Valkey at addr with default options. Panics
+// if the options are invalid — startup is a programmer error, not a runtime
+// degradation. For env-driven configuration use NewValkeyCacheWithOptions
+// + ValkeyCacheOptionsFromEnv.
+func NewValkeyCache(addr, prefix string, poolSize int) *ValkeyCache {
+	cache, err := NewValkeyCacheWithOptions(addr, DefaultValkeyCacheOptions(prefix, poolSize))
 	if err != nil {
 		panic(err)
 	}
 	return cache
 }
 
-// NewRedisCacheWithOptions connects to Redis at addr using the supplied
+// NewValkeyCacheWithOptions connects to Valkey at addr using the supplied
 // opts. Returns an error if Prefix is empty, PoolSize is non-positive,
 // or TTL is non-positive when no-expire is disabled. Caller is responsible
 // for calling Close to release the connection pool.
-func NewRedisCacheWithOptions(addr string, opts RedisCacheOptions) (*RedisCache, error) {
+func NewValkeyCacheWithOptions(addr string, opts ValkeyCacheOptions) (*ValkeyCache, error) {
 	if opts.Prefix == "" {
-		return nil, fmt.Errorf("redis cache prefix must not be empty")
+		return nil, fmt.Errorf("valkey cache prefix must not be empty")
 	}
 	if opts.PoolSize <= 0 {
-		return nil, fmt.Errorf("redis pool size must be positive, got %d", opts.PoolSize)
+		return nil, fmt.Errorf("valkey pool size must be positive, got %d", opts.PoolSize)
 	}
 	if !opts.NoExpire && opts.TTL <= 0 {
-		return nil, fmt.Errorf("redis cache TTL must be positive unless no-expire mode is enabled")
+		return nil, fmt.Errorf("valkey cache TTL must be positive unless no-expire mode is enabled")
 	}
 
-	return &RedisCache{
+	return &ValkeyCache{
 		client: redis.NewClient(&redis.Options{
 			Addr:         addr,
 			PoolSize:     opts.PoolSize,
@@ -173,7 +185,7 @@ func NewRedisCacheWithOptions(addr string, opts RedisCacheOptions) (*RedisCache,
 	}, nil
 }
 
-func (n RedisCacheNamespace) String() string {
+func (n ValkeyCacheNamespace) String() string {
 	cacheVersion := strings.TrimSpace(n.CacheVersion)
 	if cacheVersion == "" {
 		cacheVersion = "v2"
@@ -194,14 +206,14 @@ func (n RedisCacheNamespace) String() string {
 	return strings.Join(parts, ":")
 }
 
-func (c *RedisCache) expiration() time.Duration {
+func (c *ValkeyCache) expiration() time.Duration {
 	if c.noExpire {
 		return 0
 	}
 	return c.ttl
 }
 
-func (c *RedisCache) keyFromDigest(digest [32]byte, dim int) string {
+func (c *ValkeyCache) keyFromDigest(digest [32]byte, dim int) string {
 	// Fast path for the closed dimensions set (1024/512, enforced by
 	// validation): string literals let the compiler fold the whole
 	// concatenation into a single allocation, saving the strconv.Itoa
@@ -219,11 +231,11 @@ func (c *RedisCache) keyFromDigest(digest [32]byte, dim int) string {
 	return c.prefix + c.namespace + ":" + hashHex + ":d" + strconv.Itoa(dim)
 }
 
-func (c *RedisCache) key(text string, dim int) string {
+func (c *ValkeyCache) key(text string, dim int) string {
 	return c.keyFromDigest(TextDigest(text), dim)
 }
 
-func (c *RedisCache) namespacePattern() string {
+func (c *ValkeyCache) namespacePattern() string {
 	return c.prefix + c.namespace + ":*"
 }
 
@@ -292,19 +304,19 @@ func unmarshalEmbeddingString(data string) (embedding []float32, dim int) {
 
 // HashText returns the sha256-hex digest of text. Used as the cache key
 // component for the embedding text (the dim and prefix are added by
-// the key() method to form the full Redis key).
-func (c *RedisCache) HashText(text string) string {
+// the key() method to form the full Valkey key).
+func (c *ValkeyCache) HashText(text string) string {
 	return hexDigest(TextDigest(text))
 }
 
 // Get retrieves the canonical 1024-dimension cached embedding vector for text.
 // Returns (nil, false, nil) on miss or non-canonical stored payload, and the
-// error from Redis on transport failure.
-func (c *RedisCache) Get(ctx context.Context, text string, _ int) (embedding []float32, found bool, err error) {
+// error from Valkey on transport failure.
+func (c *ValkeyCache) Get(ctx context.Context, text string, _ int) (embedding []float32, found bool, err error) {
 	return c.getByDigest(ctx, TextDigest(text))
 }
 
-func (c *RedisCache) getByDigest(ctx context.Context, digest [32]byte) (embedding []float32, found bool, err error) {
+func (c *ValkeyCache) getByDigest(ctx context.Context, digest [32]byte) (embedding []float32, found bool, err error) {
 	data, err := c.client.Get(ctx, c.keyFromDigest(digest, canonicalEmbeddingDim)).Result()
 	if errors.Is(err, redis.Nil) {
 		return nil, false, nil
@@ -321,11 +333,11 @@ func (c *RedisCache) getByDigest(ctx context.Context, digest [32]byte) (embeddin
 }
 
 // GetMany retrieves canonical 1024-dimension cached embeddings for texts using
-// bounded Redis MGET chunks of at most 128 keys. Returned hits are keyed by the
+// bounded Valkey MGET chunks of at most 128 keys. Returned hits are keyed by the
 // input index. Missing keys, malformed values, and non-canonical payloads are
 // omitted. If a chunk fails or ctx is canceled, GetMany stops immediately and
 // returns any hits collected from prior chunks alongside the error.
-func (c *RedisCache) GetMany(ctx context.Context, texts []string, _ int) (map[int][]float32, error) {
+func (c *ValkeyCache) GetMany(ctx context.Context, texts []string, _ int) (map[int][]float32, error) {
 	if len(texts) == 0 {
 		return map[int][]float32{}, nil
 	}
@@ -336,17 +348,17 @@ func (c *RedisCache) GetMany(ctx context.Context, texts []string, _ int) (map[in
 	return c.getManyByDigests(ctx, digests)
 }
 
-func (c *RedisCache) getManyByDigests(ctx context.Context, digests [][32]byte) (map[int][]float32, error) {
+func (c *ValkeyCache) getManyByDigests(ctx context.Context, digests [][32]byte) (map[int][]float32, error) {
 	if len(digests) == 0 {
 		return map[int][]float32{}, nil
 	}
 	hits := make(map[int][]float32, len(digests))
-	chunkKeys := make([]string, 0, min(len(digests), redisMGetChunkSize))
-	for start := 0; start < len(digests); start += redisMGetChunkSize {
+	chunkKeys := make([]string, 0, min(len(digests), valkeyMGetChunkSize))
+	for start := 0; start < len(digests); start += valkeyMGetChunkSize {
 		if err := ctx.Err(); err != nil {
 			return hits, err
 		}
-		end := min(start+redisMGetChunkSize, len(digests))
+		end := min(start+valkeyMGetChunkSize, len(digests))
 		chunkKeys = chunkKeys[:0]
 		for _, digest := range digests[start:end] {
 			chunkKeys = append(chunkKeys, c.keyFromDigest(digest, canonicalEmbeddingDim))
@@ -368,7 +380,7 @@ func decodeMGetChunk(hits map[int][]float32, baseIndex int, values []any) {
 		)
 		if s, ok := raw.(string); ok {
 			emb, gotDim = unmarshalEmbeddingString(s)
-		} else if data, ok := redisBulkBytes(raw); ok {
+		} else if data, ok := respBulkBytes(raw); ok {
 			emb, gotDim = unmarshalEmbedding(data)
 		} else {
 			continue
@@ -380,7 +392,7 @@ func decodeMGetChunk(hits map[int][]float32, baseIndex int, values []any) {
 	}
 }
 
-func redisBulkBytes(raw any) ([]byte, bool) {
+func respBulkBytes(raw any) ([]byte, bool) {
 	switch v := raw.(type) {
 	case nil:
 		return nil, false
@@ -396,11 +408,11 @@ func redisBulkBytes(raw any) ([]byte, bool) {
 // Set stores the canonical 1024-dimension embedding vector for text under
 // :d1024. If no-expire is configured the value is written without TTL;
 // otherwise the configured TTL is applied.
-func (c *RedisCache) Set(ctx context.Context, text string, embedding []float32, _ int) error {
+func (c *ValkeyCache) Set(ctx context.Context, text string, embedding []float32, _ int) error {
 	return c.setByDigest(ctx, TextDigest(text), embedding)
 }
 
-func (c *RedisCache) setByDigest(ctx context.Context, digest [32]byte, embedding []float32) error {
+func (c *ValkeyCache) setByDigest(ctx context.Context, digest [32]byte, embedding []float32) error {
 	if len(embedding) != canonicalEmbeddingDim {
 		return fmt.Errorf("canonical embedding length must be %d, got %d", canonicalEmbeddingDim, len(embedding))
 	}
@@ -412,9 +424,9 @@ func (c *RedisCache) setByDigest(ctx context.Context, digest [32]byte, embedding
 }
 
 // SetMany stores canonical 1024-dimension embeddings for texts under :d1024 in
-// a single Redis pipeline. Entries whose length is not 1024 are skipped; if no
-// valid entries remain, SetMany returns nil without contacting Redis.
-func (c *RedisCache) SetMany(ctx context.Context, texts []string, embeddings [][]float32) error {
+// a single Valkey pipeline. Entries whose length is not 1024 are skipped; if no
+// valid entries remain, SetMany returns nil without contacting Valkey.
+func (c *ValkeyCache) SetMany(ctx context.Context, texts []string, embeddings [][]float32) error {
 	n := min(len(texts), len(embeddings))
 	if n == 0 {
 		return nil
@@ -426,7 +438,7 @@ func (c *RedisCache) SetMany(ctx context.Context, texts []string, embeddings [][
 	return c.setManyByDigests(ctx, digests, embeddings[:n])
 }
 
-func (c *RedisCache) setManyByDigests(ctx context.Context, digests [][32]byte, embeddings [][]float32) error {
+func (c *ValkeyCache) setManyByDigests(ctx context.Context, digests [][32]byte, embeddings [][]float32) error {
 	n := min(len(digests), len(embeddings))
 	if n == 0 {
 		return nil
@@ -453,12 +465,12 @@ func (c *RedisCache) setManyByDigests(ctx context.Context, digests [][32]byte, e
 }
 
 // Delete removes both the canonical :d1024 entry and any legacy :d512 entry for
-// text in a single Redis DEL command regardless of the requested dimension.
-func (c *RedisCache) Delete(ctx context.Context, text string, _ int) error {
+// text in a single Valkey DEL command regardless of the requested dimension.
+func (c *ValkeyCache) Delete(ctx context.Context, text string, _ int) error {
 	return c.deleteByDigest(ctx, TextDigest(text))
 }
 
-func (c *RedisCache) deleteByDigest(ctx context.Context, digest [32]byte) error {
+func (c *ValkeyCache) deleteByDigest(ctx context.Context, digest [32]byte) error {
 	return c.client.Del(
 		ctx,
 		c.keyFromDigest(digest, canonicalEmbeddingDim),
@@ -466,10 +478,10 @@ func (c *RedisCache) deleteByDigest(ctx context.Context, digest [32]byte) error 
 	).Err()
 }
 
-// FlushNamespace removes only keys in this RedisCache namespace using
-// non-blocking UNLINK batches. It never calls FLUSHDB, so unrelated Redis data
+// FlushNamespace removes only keys in this ValkeyCache namespace using
+// non-blocking UNLINK batches. It never calls FLUSHDB, so unrelated Valkey data
 // and other embedding namespaces are preserved.
-func (c *RedisCache) FlushNamespace(ctx context.Context) (int64, error) {
+func (c *ValkeyCache) FlushNamespace(ctx context.Context) (int64, error) {
 	iter := c.client.Scan(ctx, 0, c.namespacePattern(), 500).Iterator()
 	var keys []string
 	var deleted int64
@@ -497,27 +509,27 @@ func (c *RedisCache) FlushNamespace(ctx context.Context) (int64, error) {
 	return deleted, nil
 }
 
-func (c *RedisCache) deleteKeys(ctx context.Context, keys []string) (int64, error) {
+func (c *ValkeyCache) deleteKeys(ctx context.Context, keys []string) (int64, error) {
 	if len(keys) == 0 {
 		return 0, nil
 	}
 	return c.client.Unlink(ctx, keys...).Result()
 }
 
-// Ping checks Redis liveness. Used by fd's startup preflight (after the
+// Ping checks Valkey liveness. Used by fd's startup preflight (after the
 // constructor) and by TieredCache.Ping.
-func (c *RedisCache) Ping(ctx context.Context) error {
+func (c *ValkeyCache) Ping(ctx context.Context) error {
 	return c.client.Ping(ctx).Err()
 }
 
 // Size returns the approximate number of keys in this cache namespace.
 // Uses SCAN with the namespace pattern (prefix + namespace + ":*") so it
-// counts only keys owned by this RedisCache instance, not unrelated data
-// in the same Redis DB. Cost is O(N) over the namespace; callers should
+// counts only keys owned by this ValkeyCache instance, not unrelated data
+// in the same Valkey DB. Cost is O(N) over the namespace; callers should
 // invoke at scrape cadence (typically every 10-30s) rather than per request.
 // Returns 0 and a non-nil error if the scan fails partway; partial counts
 // are not returned to keep the metric boolean (0 on error).
-func (c *RedisCache) Size(ctx context.Context) (int, error) {
+func (c *ValkeyCache) Size(ctx context.Context) (int, error) {
 	var count int
 	iter := c.client.Scan(ctx, 0, c.namespacePattern(), 500).Iterator()
 	for range iter.Vals(ctx) {
@@ -529,7 +541,7 @@ func (c *RedisCache) Size(ctx context.Context) (int, error) {
 	return count, nil
 }
 
-// Close releases the Redis connection pool. Safe to call multiple times.
-func (c *RedisCache) Close() error {
+// Close releases the Valkey connection pool. Safe to call multiple times.
+func (c *ValkeyCache) Close() error {
 	return c.client.Close()
 }

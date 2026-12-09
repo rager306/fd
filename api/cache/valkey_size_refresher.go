@@ -8,14 +8,14 @@ import (
 )
 
 const (
-	defaultRedisSizeRefreshInterval = 30 * time.Second
-	defaultRedisSizeScanTimeout     = 5 * time.Second
+	defaultValkeySizeRefreshInterval = 30 * time.Second
+	defaultValkeySizeScanTimeout     = 5 * time.Second
 )
 
-// RedisSizeRefresher maintains a cached L2 Redis namespace key count in a
+// ValkeySizeRefresher maintains a cached L2 Valkey namespace key count in a
 // single background goroutine so /metrics scrapes read the count in O(1)
-// without executing synchronous Redis SCAN commands.
-type RedisSizeRefresher struct {
+// without executing synchronous Valkey SCAN commands.
+type ValkeySizeRefresher struct {
 	sizeFn      func(context.Context) (int, error)
 	interval    time.Duration
 	scanTimeout time.Duration
@@ -31,33 +31,33 @@ type RedisSizeRefresher struct {
 	stopOnce  sync.Once
 }
 
-// NewRedisSizeRefresher starts a background refresher using the default 30s
+// NewValkeySizeRefresher starts a background refresher using the default 30s
 // refresh interval and 5s per-scan timeout.
-func NewRedisSizeRefresher(sizeFn func(context.Context) (int, error), logger *slog.Logger) *RedisSizeRefresher {
-	return NewRedisSizeRefresherWithIntervals(sizeFn, defaultRedisSizeRefreshInterval, defaultRedisSizeScanTimeout, logger)
+func NewValkeySizeRefresher(sizeFn func(context.Context) (int, error), logger *slog.Logger) *ValkeySizeRefresher {
+	return NewValkeySizeRefresherWithIntervals(sizeFn, defaultValkeySizeRefreshInterval, defaultValkeySizeScanTimeout, logger)
 }
 
-// NewRedisSizeRefresherWithIntervals starts a background refresher with
+// NewValkeySizeRefresherWithIntervals starts a background refresher with
 // explicit refresh and per-scan timeout durations. Non-positive durations fall
 // back to the package defaults.
-func NewRedisSizeRefresherWithIntervals(
+func NewValkeySizeRefresherWithIntervals(
 	sizeFn func(context.Context) (int, error),
 	interval time.Duration,
 	scanTimeout time.Duration,
 	logger *slog.Logger,
-) *RedisSizeRefresher {
+) *ValkeySizeRefresher {
 	if interval <= 0 {
-		interval = defaultRedisSizeRefreshInterval
+		interval = defaultValkeySizeRefreshInterval
 	}
 	if scanTimeout <= 0 {
-		scanTimeout = defaultRedisSizeScanTimeout
+		scanTimeout = defaultValkeySizeScanTimeout
 	}
 	if logger == nil {
-		logger = slog.Default().With("component", "redis_size_refresher")
+		logger = slog.Default().With("component", "valkey_size_refresher")
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &RedisSizeRefresher{
+	r := &ValkeySizeRefresher{
 		sizeFn:      sizeFn,
 		interval:    interval,
 		scanTimeout: scanTimeout,
@@ -74,7 +74,7 @@ func NewRedisSizeRefresherWithIntervals(
 	return r
 }
 
-func (r *RedisSizeRefresher) run(ctx context.Context) {
+func (r *ValkeySizeRefresher) run(ctx context.Context) {
 	defer close(r.doneCh)
 	r.refreshOnce(ctx)
 
@@ -94,7 +94,7 @@ func (r *RedisSizeRefresher) run(ctx context.Context) {
 	}
 }
 
-func (r *RedisSizeRefresher) refreshOnce(ctx context.Context) {
+func (r *ValkeySizeRefresher) refreshOnce(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -109,7 +109,7 @@ func (r *RedisSizeRefresher) refreshOnce(ctx context.Context) {
 	n, err := r.sizeFn(scanCtx)
 	if err != nil {
 		if ctx.Err() == nil {
-			r.logger.Warn("redis size refresh failed", "error", err)
+			r.logger.Warn("valkey size refresh failed", "error", err)
 		}
 		return
 	}
@@ -122,8 +122,8 @@ func (r *RedisSizeRefresher) refreshOnce(ctx context.Context) {
 }
 
 // CachedSize returns the latest known L2 namespace key count in O(1) without
-// triggering a Redis SCAN.
-func (r *RedisSizeRefresher) CachedSize() int {
+// triggering a Valkey SCAN.
+func (r *ValkeySizeRefresher) CachedSize() int {
 	if r == nil {
 		return 0
 	}
@@ -137,7 +137,7 @@ func (r *RedisSizeRefresher) CachedSize() int {
 // flush it immediately zeroes the cached count and increments the flush epoch
 // so any in-flight scan started before the flush cannot overwrite the post-flush
 // state; in all cases it signals an asynchronous recount.
-func (r *RedisSizeRefresher) OnFlush(succeeded bool) {
+func (r *ValkeySizeRefresher) OnFlush(succeeded bool) {
 	if r == nil {
 		return
 	}
@@ -155,7 +155,7 @@ func (r *RedisSizeRefresher) OnFlush(succeeded bool) {
 
 // Stop cancels the background refresh loop and waits for its goroutine to
 // exit. Safe to call multiple times.
-func (r *RedisSizeRefresher) Stop() {
+func (r *ValkeySizeRefresher) Stop() {
 	if r == nil {
 		return
 	}

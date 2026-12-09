@@ -42,7 +42,7 @@ reviews:
         requirements in AGENTS.md.
     - path: "api/**/*.go"
       instructions: |
-        Go 1.26 embedding proxy (Gin, Prometheus, Redis L2 + in-memory L1).
+        Go 1.26 embedding proxy (Gin, Prometheus, Valkey L2 + in-memory L1).
         Enforce CODING_STANDARDS.md and REVIEW.md; check goroutine/context
         lifetime, data races (-race tests for concurrent paths), and caller
         analysis per AGENTS.md.

@@ -49,19 +49,19 @@ func benchmarkTieredCacheGetManyIfPresentL1Hit(b *testing.B, inputs []string) {
 	b.Helper()
 	local := NewLocalCache(len(inputs)*2, 0)
 	b.Cleanup(func() { _ = local.Close() })
-	// Attach a closed Redis client with MinIdleConns=0 only so pre-edit
+	// Attach a closed Valkey client with MinIdleConns=0 only so pre-edit
 	// TieredCache.Set does not nil-panic during setup without spawning background
-	// dial retries; the timed loop is 100% L1 hits and never touches Redis.
-	redisStub := &RedisCache{
+	// dial retries; the timed loop is 100% L1 hits and never touches Valkey.
+	valkeyStub := &ValkeyCache{
 		client:      redis.NewClient(&redis.Options{Addr: "127.0.0.1:0", MinIdleConns: 0, MaxRetries: -1}),
 		prefix:      "tiered-bench:",
 		namespace:   "v2",
 		ttl:         time.Hour,
 		keyFastPath: true,
 	}
-	_ = redisStub.Close()
-	b.Cleanup(func() { _ = redisStub.Close() })
-	tc := NewTieredCacheWithLogger(local, redisStub, time.Hour, newDiscardLogger())
+	_ = valkeyStub.Close()
+	b.Cleanup(func() { _ = valkeyStub.Close() })
+	tc := NewTieredCacheWithLogger(local, valkeyStub, time.Hour, newDiscardLogger())
 
 	ctx := context.Background()
 	setupCtx, cancelSetup := context.WithCancel(ctx)

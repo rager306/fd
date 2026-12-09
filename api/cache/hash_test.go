@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// shortHash feeds cache keys and the Redis namespace string, so its output
+// shortHash feeds cache keys and the Valkey namespace string, so its output
 // format (12 lowercase hex characters) is part of fd's cache identity. A
 // change here silently invalidates every cached embedding.
 func TestShortHashFormatAndStability(t *testing.T) {

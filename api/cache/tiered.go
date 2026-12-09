@@ -20,12 +20,12 @@ const (
 )
 
 // TieredCache provides two-tier canonical cache-aside:
-// L1 (local, [32]byte digest -> immutable 1024-d []float32) -> L2 (Redis :d1024).
+// L1 (local, [32]byte digest -> immutable 1024-d []float32) -> L2 (Valkey :d1024).
 // singleflight deduplicates concurrent loads by canonical text digest, and
 // outer read boundaries return cap-clipped [:dim:dim] views.
 type TieredCache struct {
 	local    *LocalCache
-	redis    *RedisCache
+	valkey   *ValkeyCache
 	localTTL time.Duration
 	logger   *slog.Logger
 	sf       singleflight.Group
@@ -46,18 +46,18 @@ type TieredCache struct {
 type Observer func(tier string, hit bool)
 
 // NewTieredCache creates a two-tier cache.
-func NewTieredCache(local *LocalCache, redis *RedisCache, localTTL time.Duration) *TieredCache {
-	return NewTieredCacheWithLogger(local, redis, localTTL, slog.Default().With("component", "tiered_cache"))
+func NewTieredCache(local *LocalCache, valkey *ValkeyCache, localTTL time.Duration) *TieredCache {
+	return NewTieredCacheWithLogger(local, valkey, localTTL, slog.Default().With("component", "tiered_cache"))
 }
 
 // NewTieredCacheWithLogger creates a two-tier cache with an explicit logger.
-func NewTieredCacheWithLogger(local *LocalCache, redis *RedisCache, localTTL time.Duration, logger *slog.Logger) *TieredCache {
+func NewTieredCacheWithLogger(local *LocalCache, valkey *ValkeyCache, localTTL time.Duration, logger *slog.Logger) *TieredCache {
 	if logger == nil {
 		logger = slog.Default().With("component", "tiered_cache")
 	}
 	return &TieredCache{
 		local:      local,
-		redis:      redis,
+		valkey:     valkey,
 		localTTL:   localTTL,
 		logger:     logger,
 		l2Cooldown: defaultL2Cooldown,
@@ -187,11 +187,11 @@ func (tc *TieredCache) setLocalRaw(ctx context.Context, digest [32]byte, canonic
 	}
 }
 
-func (tc *TieredCache) setRedisByDigest(ctx context.Context, digest [32]byte, keyHash string, canonical []float32) {
-	if tc.redis == nil || tc.inL2WriteCooldown() {
+func (tc *TieredCache) setValkeyByDigest(ctx context.Context, digest [32]byte, keyHash string, canonical []float32) {
+	if tc.valkey == nil || tc.inL2WriteCooldown() {
 		return
 	}
-	if err := tc.redis.setByDigest(ctx, digest, canonical); err != nil {
+	if err := tc.valkey.setByDigest(ctx, digest, canonical); err != nil {
 		tc.noteL2WriteError(ctx, err)
 		tc.logger.Warn("cache l2 set failed", "event", "cache_l2_set_failed", "key_hash", keyHash, "dim", canonicalEmbeddingDim, "error", err)
 	}
@@ -239,8 +239,8 @@ func (tc *TieredCache) loadCanonical(ctx context.Context, digest [32]byte, keyHa
 		return emb, nil
 	}
 
-	if tc.redis != nil && !tc.inL2ReadCooldown() {
-		emb, ok, err := tc.redis.getByDigest(ctx, digest)
+	if tc.valkey != nil && !tc.inL2ReadCooldown() {
+		emb, ok, err := tc.valkey.getByDigest(ctx, digest)
 		if err != nil {
 			tc.noteL2ReadError(ctx, err)
 			tc.logger.Warn("cache l2 get failed", "event", "cache_l2_get_failed", "key_hash", keyHash, "dim", dim, "error", err)
@@ -264,34 +264,34 @@ func (tc *TieredCache) loadCanonical(ctx context.Context, digest [32]byte, keyHa
 
 	if canonical, ok := canonicalL1Copy(emb); ok {
 		tc.setLocalRaw(ctx, digest, canonical)
-		tc.setRedisByDigest(ctx, digest, keyHash, canonical)
+		tc.setValkeyByDigest(ctx, digest, keyHash, canonical)
 		return canonical, nil
 	}
 	return emb, nil
 }
 
 // Delete removes the canonical embedding for key from L1 and evicts both
-// canonical :d1024 and legacy :d512 entries from Redis regardless of dim.
+// canonical :d1024 and legacy :d512 entries from Valkey regardless of dim.
 func (tc *TieredCache) Delete(ctx context.Context, key string, _ int) error {
 	digest := TextDigest(key)
 	if tc.local != nil {
 		tc.local.Delete(ctx, digest)
 	}
-	if tc.redis == nil {
+	if tc.valkey == nil {
 		return nil
 	}
-	return tc.redis.deleteByDigest(ctx, digest)
+	return tc.valkey.deleteByDigest(ctx, digest)
 }
 
-// Flush removes all local entries and all Redis entries in this cache namespace.
+// Flush removes all local entries and all Valkey entries in this cache namespace.
 func (tc *TieredCache) Flush(ctx context.Context) (int64, error) {
 	if tc.local != nil {
 		tc.local.Flush(ctx)
 	}
-	if tc.redis == nil {
+	if tc.valkey == nil {
 		return 0, nil
 	}
-	return tc.redis.FlushNamespace(ctx)
+	return tc.valkey.FlushNamespace(ctx)
 }
 
 // LocalSize returns the number of current L1 entries.
@@ -302,34 +302,34 @@ func (tc *TieredCache) LocalSize() int {
 	return tc.local.Size()
 }
 
-// RedisSize returns the approximate count of keys in the L2 Redis namespace.
+// ValkeySize returns the approximate count of keys in the L2 Valkey namespace.
 // Cost is O(N) over the namespace via SCAN; call at scrape cadence, not per
 // request. Returns 0 on error to keep the metric value simple.
-func (tc *TieredCache) RedisSize(ctx context.Context) int {
-	if tc.redis == nil {
+func (tc *TieredCache) ValkeySize(ctx context.Context) int {
+	if tc.valkey == nil {
 		return 0
 	}
-	n, err := tc.redis.Size(ctx)
+	n, err := tc.valkey.Size(ctx)
 	if err != nil {
 		return 0
 	}
 	return n
 }
 
-// Ping checks L2 (Redis) connectivity.
+// Ping checks L2 (Valkey) connectivity.
 func (tc *TieredCache) Ping(ctx context.Context) error {
-	if tc.redis == nil {
+	if tc.valkey == nil {
 		return nil
 	}
-	return tc.redis.Ping(ctx)
+	return tc.valkey.Ping(ctx)
 }
 
-// Close closes the Redis connection.
+// Close closes the Valkey connection.
 func (tc *TieredCache) Close() error {
-	if tc.redis == nil {
+	if tc.valkey == nil {
 		return nil
 	}
-	return tc.redis.Close()
+	return tc.valkey.Close()
 }
 
 // GetIfPresent returns the cached embedding for (key, dim) without
@@ -372,7 +372,7 @@ func (tc *TieredCache) GetManyIfPresent(ctx context.Context, keys []string, dim 
 	uniqueDigests, slotToUnique := deduplicateKeys(keys)
 	uniqueVecs := make([][]float32, len(uniqueDigests))
 	uniqueTiers := make([]uint8, len(uniqueDigests))
-	probeL2 := tc.redis != nil && !tc.inL2ReadCooldown()
+	probeL2 := tc.valkey != nil && !tc.inL2ReadCooldown()
 	var (
 		missUniqueIdxs []int
 		missDigests    [][32]byte
@@ -425,13 +425,13 @@ func (tc *TieredCache) getSingleIfPresent(ctx context.Context, key string, dim i
 			return
 		}
 	}
-	if tc.redis != nil && !tc.inL2ReadCooldown() {
-		redisHits, err := tc.redis.getManyByDigests(ctx, [][32]byte{digest})
+	if tc.valkey != nil && !tc.inL2ReadCooldown() {
+		l2Hits, err := tc.valkey.getManyByDigests(ctx, [][32]byte{digest})
 		if err != nil {
 			tc.noteL2ReadError(ctx, err)
 			tc.logger.Warn("cache l2 mget failed", "event", "cache_l2_mget_failed", "dim", dim, "miss_count", 1, "error", err)
 		}
-		if emb, ok := redisHits[0]; ok {
+		if emb, ok := l2Hits[0]; ok {
 			if view, ok := clipEmbedding(emb, dim); ok {
 				tc.setLocalRaw(ctx, digest, emb)
 				hits[0] = view
@@ -467,12 +467,12 @@ func (tc *TieredCache) backfillFromL2(
 	uniqueVecs [][]float32,
 	uniqueTiers []uint8,
 ) {
-	redisHits, err := tc.redis.getManyByDigests(ctx, missDigests)
+	l2Hits, err := tc.valkey.getManyByDigests(ctx, missDigests)
 	if err != nil {
 		tc.noteL2ReadError(ctx, err)
 		tc.logger.Warn("cache l2 mget failed", "event", "cache_l2_mget_failed", "dim", dim, "miss_count", len(missDigests), "error", err)
 	}
-	for missOffset, emb := range redisHits {
+	for missOffset, emb := range l2Hits {
 		view, ok := clipEmbedding(emb, dim)
 		if !ok {
 			continue
@@ -494,11 +494,11 @@ func (tc *TieredCache) Set(ctx context.Context, key string, _ int, emb []float32
 	}
 	digest := TextDigest(key)
 	tc.setLocalRaw(ctx, digest, canonical)
-	tc.setRedisByDigest(ctx, digest, shortHashDigest(digest), canonical)
+	tc.setValkeyByDigest(ctx, digest, shortHashDigest(digest), canonical)
 }
 
 // SetMany stores canonical 1024-dimension embeddings in L1 and backfills L2 in
-// a single Redis pipeline. Entries whose length is not 1024 are skipped.
+// a single Valkey pipeline. Entries whose length is not 1024 are skipped.
 func (tc *TieredCache) SetMany(ctx context.Context, keys []string, _ int, embs [][]float32) {
 	n := min(len(keys), len(embs))
 	if n == 0 {
@@ -516,10 +516,10 @@ func (tc *TieredCache) SetMany(ctx context.Context, keys []string, _ int, embs [
 		digests = append(digests, digest)
 		canonicals = append(canonicals, canonical)
 	}
-	if len(digests) == 0 || tc.redis == nil || tc.inL2WriteCooldown() {
+	if len(digests) == 0 || tc.valkey == nil || tc.inL2WriteCooldown() {
 		return
 	}
-	if err := tc.redis.setManyByDigests(ctx, digests, canonicals); err != nil {
+	if err := tc.valkey.setManyByDigests(ctx, digests, canonicals); err != nil {
 		tc.noteL2WriteError(ctx, err)
 		tc.logger.Warn("cache l2 set many failed", "event", "cache_l2_set_many_failed", "count", len(digests), "error", err)
 	}

@@ -40,9 +40,9 @@ In scope:
 Out of scope:
 
 - deployments operated by other people — test against your own instance only;
-- third-party components: [HuggingFace TEI](https://github.com/huggingface/text-embeddings-inference), [Redis](https://github.com/redis/redis), and the Go toolchain report their own vulnerabilities upstream;
+- third-party components: [HuggingFace TEI](https://github.com/huggingface/text-embeddings-inference), [Valkey](https://github.com/valkey-io/valkey), and the Go toolchain report their own vulnerabilities upstream;
 - denial-of-service testing against shared or production hosts. A local `docker compose` stack is fine;
-- findings that require the operator to deliberately disable a guard (for example setting `REDIS_CACHE_NO_EXPIRE` or running without `FD_API_KEY`) unless the guard is documented as safe by default and is not.
+- findings that require the operator to deliberately disable a guard (for example setting `VALKEY_CACHE_NO_EXPIRE` or running without `FD_API_KEY`) unless the guard is documented as safe by default and is not.
 
 ## Hardening already in place
 
@@ -72,4 +72,4 @@ expected and is not a reason to block a dependency update.
 
 - Never commit or log secrets; `FD_API_KEY` belongs in `.env` (gitignored) or the shell environment.
 - Bind the service to the same host or a trusted network segment: `fd` is designed for same-host consumers, not public internet exposure.
-- Redis is bound to `127.0.0.1` by default in `docker-compose.override.yaml`. Keep it that way unless the network is trusted.
+- API (`127.0.0.1:8000`), TEI (`127.0.0.1:30080`), and Valkey (`127.0.0.1:6379`) are all bound to loopback by default in `docker-compose.yaml` and `docker-compose.override.yaml`. Keep them that way unless the network is trusted.

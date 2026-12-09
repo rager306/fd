@@ -12,11 +12,14 @@ import (
 	"time"
 )
 
-const testRedisPrefix = "embed:cache:"
+const testValkeyPrefix = "embed:cache:"
 
-func clearRedisCacheEnv(t *testing.T) {
+func clearValkeyCacheEnv(t *testing.T) {
 	t.Helper()
 	for _, key := range []string{
+		"VALKEY_CACHE_TTL",
+		"VALKEY_CACHE_NO_EXPIRE",
+		"VALKEY_CACHE_KEY_FASTPATH",
 		"REDIS_CACHE_TTL",
 		"REDIS_CACHE_NO_EXPIRE",
 		"REDIS_CACHE_KEY_FASTPATH",
@@ -30,7 +33,7 @@ func clearRedisCacheEnv(t *testing.T) {
 	}
 }
 
-func closeRedisCache(t *testing.T, c *RedisCache) {
+func closeValkeyCache(t *testing.T, c *ValkeyCache) {
 	t.Helper()
 	if err := c.Close(); err != nil {
 		t.Fatalf("close cache: %v", err)
@@ -38,7 +41,7 @@ func closeRedisCache(t *testing.T, c *RedisCache) {
 }
 
 func TestHashText(t *testing.T) {
-	c := &RedisCache{prefix: "test:", namespace: "v2"}
+	c := &ValkeyCache{prefix: "test:", namespace: "v2"}
 
 	hash1 := c.HashText("hello")
 	hash2 := c.HashText("hello")
@@ -56,7 +59,7 @@ func TestHashText(t *testing.T) {
 }
 
 func TestHashTextMatchesSHA256(t *testing.T) {
-	c := &RedisCache{}
+	c := &ValkeyCache{}
 	for _, text := range []string{"", "hello", "unicode: 世界", strings.Repeat("x", 1024)} {
 		sum := sha256.Sum256([]byte(text))
 		if got, want := c.HashText(text), hex.EncodeToString(sum[:]); got != want {
@@ -66,7 +69,7 @@ func TestHashTextMatchesSHA256(t *testing.T) {
 }
 
 func TestHashText_Deterministic(t *testing.T) {
-	c := &RedisCache{prefix: testRedisPrefix, namespace: "v2"}
+	c := &ValkeyCache{prefix: testValkeyPrefix, namespace: "v2"}
 	text := "test text for hashing"
 
 	hash1 := c.HashText(text)
@@ -77,28 +80,28 @@ func TestHashText_Deterministic(t *testing.T) {
 	}
 }
 
-func TestRedisCacheNamespacePatternIsScoped(t *testing.T) {
-	c := &RedisCache{prefix: testRedisPrefix, namespace: "v2:mabc"}
-	if got, want := c.namespacePattern(), testRedisPrefix+"v2:mabc:*"; got != want {
+func TestValkeyCacheNamespacePatternIsScoped(t *testing.T) {
+	c := &ValkeyCache{prefix: testValkeyPrefix, namespace: "v2:mabc"}
+	if got, want := c.namespacePattern(), testValkeyPrefix+"v2:mabc:*"; got != want {
 		t.Fatalf("namespacePattern = %q, want %q", got, want)
 	}
 }
 
-func TestRedisCacheDeleteUsesDimensionedKey(t *testing.T) {
-	c := &RedisCache{prefix: testRedisPrefix, namespace: "v2"}
+func TestValkeyCacheDeleteUsesDimensionedKey(t *testing.T) {
+	c := &ValkeyCache{prefix: testValkeyPrefix, namespace: "v2"}
 	key := c.key("hello", 512)
-	if !strings.HasPrefix(key, testRedisPrefix+"v2:") || !strings.HasSuffix(key, ":d512") {
+	if !strings.HasPrefix(key, testValkeyPrefix+"v2:") || !strings.HasSuffix(key, ":d512") {
 		t.Fatalf("key = %q, want namespace and dimension scoped key", key)
 	}
 }
 
-func TestRedisCacheDefaultOptionsPreserveLegacyKey(t *testing.T) {
-	opts := DefaultRedisCacheOptions("embed:cache:", 50)
-	c, err := NewRedisCacheWithOptions("127.0.0.1:0", opts)
+func TestValkeyCacheDefaultOptionsPreserveLegacyKey(t *testing.T) {
+	opts := DefaultValkeyCacheOptions("embed:cache:", 50)
+	c, err := NewValkeyCacheWithOptions("127.0.0.1:0", opts)
 	if err != nil {
 		t.Fatalf("new cache: %v", err)
 	}
-	defer closeRedisCache(t, c)
+	defer closeValkeyCache(t, c)
 
 	key := c.key("hello", 1024)
 	wantPrefix := "embed:cache:v2:"
@@ -113,18 +116,18 @@ func TestRedisCacheDefaultOptionsPreserveLegacyKey(t *testing.T) {
 	}
 }
 
-func TestRedisCacheNamespaceIncludesConfiguredFields(t *testing.T) {
-	opts := DefaultRedisCacheOptions("embed:cache:", 50)
+func TestValkeyCacheNamespaceIncludesConfiguredFields(t *testing.T) {
+	opts := DefaultValkeyCacheOptions("embed:cache:", 50)
 	opts.Namespace.ModelID = "deepvk/USER-bge-m3"
 	opts.Namespace.ModelRevision = "rev-1"
 	opts.Namespace.TokenizerVersion = "tok-1"
 	opts.Namespace.ChunkingVersion = "chunk-1"
 
-	c, err := NewRedisCacheWithOptions("127.0.0.1:0", opts)
+	c, err := NewValkeyCacheWithOptions("127.0.0.1:0", opts)
 	if err != nil {
 		t.Fatalf("new cache: %v", err)
 	}
-	defer closeRedisCache(t, c)
+	defer closeValkeyCache(t, c)
 
 	key := c.key("hello", 1024)
 	if !strings.HasPrefix(key, "embed:cache:v2:m") {
@@ -135,15 +138,15 @@ func TestRedisCacheNamespaceIncludesConfiguredFields(t *testing.T) {
 			t.Fatalf("key %q should not contain raw namespace value %q", key, raw)
 		}
 	}
-	if key == (&RedisCache{prefix: "embed:cache:", namespace: "v2"}).key("hello", 1024) {
+	if key == (&ValkeyCache{prefix: "embed:cache:", namespace: "v2"}).key("hello", 1024) {
 		t.Fatalf("configured namespace should change key")
 	}
 }
 
-func TestRedisCacheOptionsFromEnvDefaults(t *testing.T) {
-	clearRedisCacheEnv(t)
+func TestValkeyCacheOptionsFromEnvDefaults(t *testing.T) {
+	clearValkeyCacheEnv(t)
 
-	opts, err := RedisCacheOptionsFromEnv("embed:cache:", 50)
+	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50)
 	if err != nil {
 		t.Fatalf("options: %v", err)
 	}
@@ -158,11 +161,11 @@ func TestRedisCacheOptionsFromEnvDefaults(t *testing.T) {
 	}
 }
 
-func TestRedisCacheOptionsFromEnvTTL(t *testing.T) {
-	clearRedisCacheEnv(t)
-	t.Setenv("REDIS_CACHE_TTL", "168h")
+func TestValkeyCacheOptionsFromEnvTTL(t *testing.T) {
+	clearValkeyCacheEnv(t)
+	t.Setenv("VALKEY_CACHE_TTL", "168h")
 
-	opts, err := RedisCacheOptionsFromEnv("embed:cache:", 50)
+	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50)
 	if err != nil {
 		t.Fatalf("options: %v", err)
 	}
@@ -171,33 +174,76 @@ func TestRedisCacheOptionsFromEnvTTL(t *testing.T) {
 	}
 }
 
-func TestRedisCacheOptionsFromEnvNoExpire(t *testing.T) {
-	clearRedisCacheEnv(t)
-	t.Setenv("REDIS_CACHE_NO_EXPIRE", "true")
+func TestValkeyCacheOptionsFromEnvNoExpire(t *testing.T) {
+	clearValkeyCacheEnv(t)
+	t.Setenv("VALKEY_CACHE_NO_EXPIRE", "true")
 
-	opts, err := RedisCacheOptionsFromEnv("embed:cache:", 50)
+	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50)
 	if err != nil {
 		t.Fatalf("options: %v", err)
 	}
 	if !opts.NoExpire {
 		t.Fatalf("NoExpire should be true")
 	}
-	c, err := NewRedisCacheWithOptions("127.0.0.1:0", opts)
+	c, err := NewValkeyCacheWithOptions("127.0.0.1:0", opts)
 	if err != nil {
 		t.Fatalf("new cache: %v", err)
 	}
-	defer closeRedisCache(t, c)
+	defer closeValkeyCache(t, c)
 	if c.expiration() != 0 {
 		t.Fatalf("expiration=%s, want no expiration", c.expiration())
 	}
 }
 
-func TestRedisCacheOptionsFromEnvRejectsTTLWithNoExpire(t *testing.T) {
-	clearRedisCacheEnv(t)
-	t.Setenv("REDIS_CACHE_NO_EXPIRE", "true")
-	t.Setenv("REDIS_CACHE_TTL", "168h")
+func TestValkeyCacheOptionsFromEnvLegacyRedisFallbackAndPrecedence(t *testing.T) {
+	t.Run("legacy_redis_fallback", func(t *testing.T) {
+		clearValkeyCacheEnv(t)
+		t.Setenv("REDIS_CACHE_TTL", "48h")
+		t.Setenv("REDIS_CACHE_KEY_FASTPATH", "false")
 
-	_, err := RedisCacheOptionsFromEnv("embed:cache:", 50)
+		opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50)
+		if err != nil {
+			t.Fatalf("options: %v", err)
+		}
+		if opts.TTL != 48*time.Hour {
+			t.Fatalf("TTL=%s, want 48h from legacy REDIS_CACHE_TTL", opts.TTL)
+		}
+		if opts.KeyFastPath {
+			t.Fatal("KeyFastPath should be false from legacy REDIS_CACHE_KEY_FASTPATH")
+		}
+	})
+
+	t.Run("valkey_overrides_legacy_redis", func(t *testing.T) {
+		clearValkeyCacheEnv(t)
+		t.Setenv("REDIS_CACHE_NO_EXPIRE", "true")
+		t.Setenv("VALKEY_CACHE_NO_EXPIRE", "false")
+		t.Setenv("REDIS_CACHE_TTL", "48h")
+		t.Setenv("VALKEY_CACHE_TTL", "12h")
+		t.Setenv("REDIS_CACHE_KEY_FASTPATH", "false")
+		t.Setenv("VALKEY_CACHE_KEY_FASTPATH", "true")
+
+		opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50)
+		if err != nil {
+			t.Fatalf("options: %v", err)
+		}
+		if opts.NoExpire {
+			t.Fatal("VALKEY_CACHE_NO_EXPIRE=false should override legacy REDIS_CACHE_NO_EXPIRE=true")
+		}
+		if opts.TTL != 12*time.Hour {
+			t.Fatalf("TTL=%s, want 12h from VALKEY_CACHE_TTL", opts.TTL)
+		}
+		if !opts.KeyFastPath {
+			t.Fatal("VALKEY_CACHE_KEY_FASTPATH=true should override legacy REDIS_CACHE_KEY_FASTPATH=false")
+		}
+	})
+}
+
+func TestValkeyCacheOptionsFromEnvRejectsTTLWithNoExpire(t *testing.T) {
+	clearValkeyCacheEnv(t)
+	t.Setenv("VALKEY_CACHE_NO_EXPIRE", "true")
+	t.Setenv("VALKEY_CACHE_TTL", "168h")
+
+	_, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50)
 	if err == nil {
 		t.Fatal("expected conflict error")
 	}
@@ -206,20 +252,20 @@ func TestRedisCacheOptionsFromEnvRejectsTTLWithNoExpire(t *testing.T) {
 	}
 }
 
-func TestRedisCacheOptionsFromEnvRejectsInvalidTTL(t *testing.T) {
-	clearRedisCacheEnv(t)
-	t.Setenv("REDIS_CACHE_TTL", "not-a-duration")
+func TestValkeyCacheOptionsFromEnvRejectsInvalidTTL(t *testing.T) {
+	clearValkeyCacheEnv(t)
+	t.Setenv("VALKEY_CACHE_TTL", "not-a-duration")
 
-	_, err := RedisCacheOptionsFromEnv("embed:cache:", 50)
+	_, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50)
 	if err == nil {
 		t.Fatal("expected invalid TTL error")
 	}
 }
 
-func TestRedisCacheKeyFastPathDefaultsOn(t *testing.T) {
-	clearRedisCacheEnv(t)
+func TestValkeyCacheKeyFastPathDefaultsOn(t *testing.T) {
+	clearValkeyCacheEnv(t)
 
-	opts, err := RedisCacheOptionsFromEnv("embed:cache:", 50)
+	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50)
 	if err != nil {
 		t.Fatalf("options: %v", err)
 	}
@@ -228,39 +274,39 @@ func TestRedisCacheKeyFastPathDefaultsOn(t *testing.T) {
 	}
 }
 
-func TestRedisCacheOptionsFromEnvKeyFastPathOff(t *testing.T) {
-	clearRedisCacheEnv(t)
-	t.Setenv("REDIS_CACHE_KEY_FASTPATH", "false")
+func TestValkeyCacheOptionsFromEnvKeyFastPathOff(t *testing.T) {
+	clearValkeyCacheEnv(t)
+	t.Setenv("VALKEY_CACHE_KEY_FASTPATH", "false")
 
-	opts, err := RedisCacheOptionsFromEnv("embed:cache:", 50)
+	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50)
 	if err != nil {
 		t.Fatalf("options: %v", err)
 	}
 	if opts.KeyFastPath {
-		t.Fatal("KeyFastPath should be false when REDIS_CACHE_KEY_FASTPATH=false")
+		t.Fatal("KeyFastPath should be false when VALKEY_CACHE_KEY_FASTPATH=false")
 	}
 }
 
-func TestRedisCacheOptionsFromEnvKeyFastPathInvalid(t *testing.T) {
-	clearRedisCacheEnv(t)
-	t.Setenv("REDIS_CACHE_KEY_FASTPATH", "not-a-bool")
+func TestValkeyCacheOptionsFromEnvKeyFastPathInvalid(t *testing.T) {
+	clearValkeyCacheEnv(t)
+	t.Setenv("VALKEY_CACHE_KEY_FASTPATH", "not-a-bool")
 
-	_, err := RedisCacheOptionsFromEnv("embed:cache:", 50)
+	_, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50)
 	if err == nil {
 		t.Fatal("expected invalid key fastpath error")
 	}
 }
 
-func TestRedisCacheKeyFastPathMatchesGeneric(t *testing.T) {
+func TestValkeyCacheKeyFastPathMatchesGeneric(t *testing.T) {
 	// The fast path must produce byte-identical keys to the generic
 	// strconv.Itoa branch: toggling the flag must never invalidate
 	// or split the cache population.
 	texts := []string{"hello", "", "long text with spaces and punctuation — тест"}
 	dims := []int{1024, 512, 256, 0, -1}
-	for _, prefix := range []string{testRedisPrefix, "other:"} {
+	for _, prefix := range []string{testValkeyPrefix, "other:"} {
 		for _, namespace := range []string{"v2", "v2:mabc123def"} {
-			fast := &RedisCache{prefix: prefix, namespace: namespace, keyFastPath: true}
-			generic := &RedisCache{prefix: prefix, namespace: namespace, keyFastPath: false}
+			fast := &ValkeyCache{prefix: prefix, namespace: namespace, keyFastPath: true}
+			generic := &ValkeyCache{prefix: prefix, namespace: namespace, keyFastPath: false}
 			for _, text := range texts {
 				for _, dim := range dims {
 					if got, want := fast.key(text, dim), generic.key(text, dim); got != want {
@@ -272,15 +318,15 @@ func TestRedisCacheKeyFastPathMatchesGeneric(t *testing.T) {
 	}
 }
 
-func TestRedisCacheOptionsFromEnvNamespace(t *testing.T) {
-	clearRedisCacheEnv(t)
+func TestValkeyCacheOptionsFromEnvNamespace(t *testing.T) {
+	clearValkeyCacheEnv(t)
 	t.Setenv("EMBEDDING_CACHE_VERSION", "v3")
 	t.Setenv("EMBEDDING_MODEL_ID", "deepvk/USER-bge-m3")
 	t.Setenv("EMBEDDING_MODEL_REVISION", "main")
 	t.Setenv("EMBEDDING_TOKENIZER_VERSION", "tokenizer-sha")
 	t.Setenv("EMBEDDING_CHUNKING_VERSION", "chunk-v1")
 
-	opts, err := RedisCacheOptionsFromEnv("embed:cache:", 50)
+	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50)
 	if err != nil {
 		t.Fatalf("options: %v", err)
 	}
@@ -292,7 +338,7 @@ func TestRedisCacheOptionsFromEnvNamespace(t *testing.T) {
 	}
 }
 
-func seedCanonicalRedisTexts(t *testing.T, srv *fakeRESPServer, rc *RedisCache, total int) []string {
+func seedCanonicalValkeyTexts(t *testing.T, srv *fakeRESPServer, vc *ValkeyCache, total int) []string {
 	t.Helper()
 	texts := make([]string, total)
 	for i := 0; i < total; i++ {
@@ -301,7 +347,7 @@ func seedCanonicalRedisTexts(t *testing.T, srv *fakeRESPServer, rc *RedisCache, 
 		if err != nil {
 			t.Fatalf("marshal: %v", err)
 		}
-		srv.SetRaw(rc.key(texts[i], testCanonicalDim), blob)
+		srv.SetRaw(vc.key(texts[i], testCanonicalDim), blob)
 	}
 	srv.ResetCommands()
 	return texts
@@ -327,19 +373,19 @@ func assertMGetChunks(t *testing.T, cmds [][]string, wantChunkLens []int) {
 	}
 }
 
-func TestRedisCache_GetMany_ChunksAt128AndFailsFastWithPartialHits(t *testing.T) {
+func TestValkeyCache_GetMany_ChunksAt128AndFailsFastWithPartialHits(t *testing.T) {
 	ctx := context.Background()
 	srv := newFakeRESPServer(t)
-	rc, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions(testRedisPrefix, 2))
+	vc, err := NewValkeyCacheWithOptions(srv.Addr(), DefaultValkeyCacheOptions(testValkeyPrefix, 2))
 	if err != nil {
 		t.Fatalf("new cache: %v", err)
 	}
-	defer closeRedisCache(t, rc)
+	defer closeValkeyCache(t, vc)
 
 	const total = 300
-	texts := seedCanonicalRedisTexts(t, srv, rc, total)
+	texts := seedCanonicalValkeyTexts(t, srv, vc, total)
 
-	hits, err := rc.GetMany(ctx, texts, 512)
+	hits, err := vc.GetMany(ctx, texts, 512)
 	if err != nil {
 		t.Fatalf("GetMany full hit error: %v", err)
 	}
@@ -358,7 +404,7 @@ func TestRedisCache_GetMany_ChunksAt128AndFailsFastWithPartialHits(t *testing.T)
 		return nil, false
 	})
 
-	partialHits, err := rc.GetMany(ctx, texts, testCanonicalDim)
+	partialHits, err := vc.GetMany(ctx, texts, testCanonicalDim)
 	if err == nil {
 		t.Fatal("expected error when chunk 2 fails")
 	}
@@ -370,22 +416,22 @@ func TestRedisCache_GetMany_ChunksAt128AndFailsFastWithPartialHits(t *testing.T)
 	}
 }
 
-func TestRedisCache_Delete_EvictsBoth1024AndLegacy512Keys(t *testing.T) {
+func TestValkeyCache_Delete_EvictsBoth1024AndLegacy512Keys(t *testing.T) {
 	ctx := context.Background()
 	srv := newFakeRESPServer(t)
-	rc, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions(testRedisPrefix, 2))
+	vc, err := NewValkeyCacheWithOptions(srv.Addr(), DefaultValkeyCacheOptions(testValkeyPrefix, 2))
 	if err != nil {
 		t.Fatalf("new cache: %v", err)
 	}
-	defer closeRedisCache(t, rc)
+	defer closeValkeyCache(t, vc)
 
-	k1024 := rc.key("legacy-delete-target", 1024)
-	k512 := rc.key("legacy-delete-target", 512)
+	k1024 := vc.key("legacy-delete-target", 1024)
+	k512 := vc.key("legacy-delete-target", 512)
 	srv.SetRaw(k1024, []byte("v1024"))
 	srv.SetRaw(k512, []byte("v512"))
 	srv.ResetCommands()
 
-	if err := rc.Delete(ctx, "legacy-delete-target", 512); err != nil {
+	if err := vc.Delete(ctx, "legacy-delete-target", 512); err != nil {
 		t.Fatalf("Delete error: %v", err)
 	}
 
@@ -404,14 +450,14 @@ func TestRedisCache_Delete_EvictsBoth1024AndLegacy512Keys(t *testing.T) {
 	}
 }
 
-func TestRedisCache_SetMany_PipelinesCanonical1024Entries(t *testing.T) {
+func TestValkeyCache_SetMany_PipelinesCanonical1024Entries(t *testing.T) {
 	ctx := context.Background()
 	srv := newFakeRESPServer(t)
-	rc, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions(testRedisPrefix, 1))
+	vc, err := NewValkeyCacheWithOptions(srv.Addr(), DefaultValkeyCacheOptions(testValkeyPrefix, 1))
 	if err != nil {
 		t.Fatalf("new cache: %v", err)
 	}
-	defer closeRedisCache(t, rc)
+	defer closeValkeyCache(t, vc)
 
 	const count = 32
 	texts := make([]string, count+1)
@@ -426,7 +472,7 @@ func TestRedisCache_SetMany_PipelinesCanonical1024Entries(t *testing.T) {
 
 	srv.ResetCommands()
 	srv.RequirePipelinedSets(count)
-	if err := rc.SetMany(ctx, texts, embs); err != nil {
+	if err := vc.SetMany(ctx, texts, embs); err != nil {
 		t.Fatalf("SetMany error: %v", err)
 	}
 	cmds := srv.Commands()
@@ -443,7 +489,7 @@ func TestRedisCache_SetMany_PipelinesCanonical1024Entries(t *testing.T) {
 	}
 
 	srv.RequirePipelinedSets(0)
-	hits, err := rc.GetMany(ctx, texts, 1024)
+	hits, err := vc.GetMany(ctx, texts, 1024)
 	if err != nil {
 		t.Fatalf("GetMany error: %v", err)
 	}
@@ -455,14 +501,14 @@ func TestRedisCache_SetMany_PipelinesCanonical1024Entries(t *testing.T) {
 	}
 }
 
-func TestRedisCache_RejectsNonCanonicalAndTruncatedPayloads(t *testing.T) {
+func TestValkeyCache_RejectsNonCanonicalAndTruncatedPayloads(t *testing.T) {
 	ctx := context.Background()
 	srv := newFakeRESPServer(t)
-	rc, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions(testRedisPrefix, 2))
+	vc, err := NewValkeyCacheWithOptions(srv.Addr(), DefaultValkeyCacheOptions(testValkeyPrefix, 2))
 	if err != nil {
 		t.Fatalf("new cache: %v", err)
 	}
-	defer closeRedisCache(t, rc)
+	defer closeValkeyCache(t, vc)
 
 	validKey := "valid-1024"
 	short512Key := "legacy-512-under-d1024"
@@ -476,18 +522,18 @@ func TestRedisCache_RejectsNonCanonicalAndTruncatedPayloads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal 512: %v", err)
 	}
-	srv.SetRaw(rc.key(validKey, 1024), validBlob)
-	srv.SetRaw(rc.key(short512Key, 1024), legacy512Blob)
-	srv.SetRaw(rc.key(truncatedKey, 1024), []byte{0x00, 0x04, 0x01})
+	srv.SetRaw(vc.key(validKey, 1024), validBlob)
+	srv.SetRaw(vc.key(short512Key, 1024), legacy512Blob)
+	srv.SetRaw(vc.key(truncatedKey, 1024), []byte{0x00, 0x04, 0x01})
 
-	if _, found, err := rc.Get(ctx, short512Key, 1024); err != nil || found {
+	if _, found, err := vc.Get(ctx, short512Key, 1024); err != nil || found {
 		t.Fatalf("Get(512-d blob under :d1024) = (found=%v, err=%v), want (false, nil)", found, err)
 	}
-	if _, found, err := rc.Get(ctx, truncatedKey, 1024); err != nil || found {
+	if _, found, err := vc.Get(ctx, truncatedKey, 1024); err != nil || found {
 		t.Fatalf("Get(truncated blob) = (found=%v, err=%v), want (false, nil)", found, err)
 	}
 
-	hits, err := rc.GetMany(ctx, []string{validKey, short512Key, truncatedKey}, 1024)
+	hits, err := vc.GetMany(ctx, []string{validKey, short512Key, truncatedKey}, 1024)
 	if err != nil {
 		t.Fatalf("GetMany error: %v", err)
 	}
@@ -499,19 +545,19 @@ func TestRedisCache_RejectsNonCanonicalAndTruncatedPayloads(t *testing.T) {
 	}
 }
 
-func TestRedisCache_GetMany_StopsOnCanceledContext(t *testing.T) {
+func TestValkeyCache_GetMany_StopsOnCanceledContext(t *testing.T) {
 	srv := newFakeRESPServer(t)
-	rc, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions(testRedisPrefix, 2))
+	vc, err := NewValkeyCacheWithOptions(srv.Addr(), DefaultValkeyCacheOptions(testValkeyPrefix, 2))
 	if err != nil {
 		t.Fatalf("new cache: %v", err)
 	}
-	defer closeRedisCache(t, rc)
+	defer closeValkeyCache(t, vc)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	srv.ResetCommands()
 
-	hits, err := rc.GetMany(ctx, []string{"a", "b"}, 1024)
+	hits, err := vc.GetMany(ctx, []string{"a", "b"}, 1024)
 	if err == nil {
 		t.Fatal("expected context canceled error")
 	}
@@ -523,19 +569,19 @@ func TestRedisCache_GetMany_StopsOnCanceledContext(t *testing.T) {
 	}
 }
 
-func TestRedisCache_FlushNamespace_UsesUnlink(t *testing.T) {
+func TestValkeyCache_FlushNamespace_UsesUnlink(t *testing.T) {
 	ctx := context.Background()
 	srv := newFakeRESPServer(t)
-	rc, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions(testRedisPrefix, 2))
+	vc, err := NewValkeyCacheWithOptions(srv.Addr(), DefaultValkeyCacheOptions(testValkeyPrefix, 2))
 	if err != nil {
 		t.Fatalf("new cache: %v", err)
 	}
-	defer closeRedisCache(t, rc)
+	defer closeValkeyCache(t, vc)
 
 	ownedKeys := []string{
-		rc.key("alpha", 1024),
-		rc.key("beta", 1024),
-		rc.key("gamma", 512),
+		vc.key("alpha", 1024),
+		vc.key("beta", 1024),
+		vc.key("gamma", 512),
 	}
 	for _, k := range ownedKeys {
 		srv.SetRaw(k, []byte("val"))
@@ -544,7 +590,7 @@ func TestRedisCache_FlushNamespace_UsesUnlink(t *testing.T) {
 	srv.SetRaw(unrelatedKey, []byte("keep"))
 	srv.ResetCommands()
 
-	deleted, err := rc.FlushNamespace(ctx)
+	deleted, err := vc.FlushNamespace(ctx)
 	if err != nil {
 		t.Fatalf("FlushNamespace error: %v", err)
 	}
@@ -576,23 +622,23 @@ func TestRedisCache_FlushNamespace_UsesUnlink(t *testing.T) {
 	}
 }
 
-func TestRedisCache_Size_CountsNamespaceAndSurfacesScanError(t *testing.T) {
+func TestValkeyCache_Size_CountsNamespaceAndSurfacesScanError(t *testing.T) {
 	ctx := context.Background()
 	srv := newFakeRESPServer(t)
-	rc, err := NewRedisCacheWithOptions(srv.Addr(), DefaultRedisCacheOptions(testRedisPrefix, 2))
+	vc, err := NewValkeyCacheWithOptions(srv.Addr(), DefaultValkeyCacheOptions(testValkeyPrefix, 2))
 	if err != nil {
 		t.Fatalf("new cache: %v", err)
 	}
-	defer closeRedisCache(t, rc)
+	defer closeValkeyCache(t, vc)
 
-	srv.SetRaw(rc.key("alpha", 1024), []byte("v1"))
-	srv.SetRaw(rc.key("beta", 1024), []byte("v2"))
+	srv.SetRaw(vc.key("alpha", 1024), []byte("v1"))
+	srv.SetRaw(vc.key("beta", 1024), []byte("v2"))
 	srv.SetRaw("other:ns:ignored", []byte("keep"))
 
 	// Multi-page SCAN happy path: page 1 returns cursor "1" with one key,
 	// page 2 returns cursor "0" with the second key.
-	alphaKey := rc.key("alpha", 1024)
-	betaKey := rc.key("beta", 1024)
+	alphaKey := vc.key("alpha", 1024)
+	betaKey := vc.key("beta", 1024)
 	scanPage := 0
 	srv.SetHandler(func(cmd []string) ([]byte, bool) {
 		if len(cmd) == 0 || cmd[0] != respCmdScan {
@@ -605,7 +651,7 @@ func TestRedisCache_Size_CountsNamespaceAndSurfacesScanError(t *testing.T) {
 		return encodeRespScanPage("0", []string{betaKey}), true
 	})
 
-	got, err := rc.Size(ctx)
+	got, err := vc.Size(ctx)
 	if err != nil {
 		t.Fatalf("Size multi-page error: %v", err)
 	}
@@ -626,7 +672,7 @@ func TestRedisCache_Size_CountsNamespaceAndSurfacesScanError(t *testing.T) {
 		}
 		return []byte("-ERR scan failed\r\n"), true
 	})
-	if count, err := rc.Size(ctx); err == nil || count != 0 {
+	if count, err := vc.Size(ctx); err == nil || count != 0 {
 		t.Fatalf("Size on mid-scan error = (%d, %v), want (0, non-nil error)", count, err)
 	}
 	if errPage != 2 {
