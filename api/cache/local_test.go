@@ -604,7 +604,6 @@ func TestLocalCache_ShardedGetManySetManyAndEvictionObserver(t *testing.T) {
 		}
 	}
 
-	// Overflow sharded capacity and verify observer fires outside shard locks.
 	for i := 0; i < 2048; i++ {
 		c.Set(ctx, TextDigest(fmt.Sprintf("overflow-%d", i)), []float32{1}, time.Minute)
 	}
@@ -617,8 +616,82 @@ func TestLocalCache_ShardedGetManySetManyAndEvictionObserver(t *testing.T) {
 	assertLocalCacheAccounting(t, c)
 }
 
-// assertLocalCacheAccounting verifies that the byte counter matches the live
-// entries and that the map and LRU list hold the same entries across all shards.
+func TestLocalCache_ShardedDuplicateKeyOrder(t *testing.T) {
+	c := NewLocalCacheWithBudget(1024, 0, 0)
+	t.Cleanup(func() { _ = c.Close() })
+	ctx := context.Background()
+	dupKey := TextDigest("sharded-dup-key")
+	c.SetMany(ctx, [][32]byte{dupKey, dupKey}, [][]float32{{1, 1}, {9, 9}}, time.Minute)
+	dupGot := c.GetMany(ctx, [][32]byte{dupKey, dupKey})
+	if len(dupGot) != 2 || len(dupGot[0]) != 2 || dupGot[0][0] != 9 || len(dupGot[1]) != 2 || dupGot[1][0] != 9 {
+		t.Fatalf("duplicate-key SetMany/GetMany = %v, want [[9 9] [9 9]]", dupGot)
+	}
+}
+
+func TestLocalCache_ShardedConcurrentOperations(t *testing.T) {
+	const (
+		maxEntries = 1024
+		maxBytes   = int64(1 << 20)
+	)
+	c := NewLocalCacheWithBudget(maxEntries, maxBytes, time.Millisecond)
+	t.Cleanup(func() {
+		if err := c.Close(); err != nil {
+			t.Errorf("Close() returned error: %v", err)
+		}
+	})
+	if len(c.shards) != defaultLocalCacheShards {
+		t.Fatalf("shards = %d, want %d", len(c.shards), defaultLocalCacheShards)
+	}
+
+	c.SetEvictionObserver(func(_ int) {
+		_ = c.Size()
+	})
+
+	ctx := context.Background()
+	largeKeys := make([][32]byte, stackBatchGroupingCap+32)
+	largeVals := make([][]float32, len(largeKeys))
+	for i := range largeKeys {
+		largeKeys[i] = TextDigest(fmt.Sprintf("sharded-large-%d", i))
+		largeVals[i] = []float32{float32(i), float32(i + 1), float32(i + 2), float32(i + 3)}
+	}
+	largeKeys[len(largeKeys)-1] = largeKeys[0]
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 25 {
+				k := TextDigest(fmt.Sprintf("conc-%d-%d", id, i%16))
+				c.Set(ctx, k, []float32{float32(id), float32(i)}, 5*time.Millisecond)
+				_, _ = c.Get(ctx, k)
+				c.SetMany(ctx, largeKeys, largeVals[:len(largeKeys)-1], 10*time.Millisecond)
+				_ = c.GetMany(ctx, largeKeys)
+				if i%7 == 0 {
+					c.Delete(ctx, k)
+				}
+				if i%13 == 0 {
+					c.SetEvictionObserver(func(_ int) {
+						_ = c.Size()
+					})
+				}
+				if id == 0 && i == 12 {
+					c.Flush(ctx)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	if got := c.Size(); got > maxEntries {
+		t.Fatalf("Size() = %d, want <= %d", got, maxEntries)
+	}
+	if got := c.totalBytes(); got > maxBytes {
+		t.Fatalf("totalBytes() = %d, want <= %d", got, maxBytes)
+	}
+	assertLocalCacheAccounting(t, c)
+}
+
 func assertLocalCacheAccounting(t *testing.T, c *LocalCache) {
 	t.Helper()
 	for i := range c.shards {

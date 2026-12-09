@@ -153,12 +153,20 @@ func reportHTTPServerError(logger *slog.Logger, addr string, listen func() error
 	}
 }
 
+const shutdownSignalServerError = "server_error"
+
 func awaitShutdownTrigger(sigCh <-chan os.Signal, serverErrCh <-chan error) (signalName string, listenErr error) {
 	select {
-	case sig := <-sigCh:
+	case sig, ok := <-sigCh:
+		if !ok || sig == nil {
+			return "signal_closed", nil
+		}
 		return sig.String(), nil
-	case err := <-serverErrCh:
-		return "server_error", fmt.Errorf("http server listen failed: %w", err)
+	case err, ok := <-serverErrCh:
+		if !ok || err == nil {
+			return shutdownSignalServerError, nil
+		}
+		return shutdownSignalServerError, fmt.Errorf("http server listen failed: %w", err)
 	}
 }
 

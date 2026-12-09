@@ -432,25 +432,32 @@ func (tc *TieredCache) probeLocalMany(
 		tc.local.getManyInto(uniqueDigests, uniqueVecs)
 	}
 	for u, digest := range uniqueDigests {
-		if len(uniqueVecs[u]) == canonicalEmbeddingDim {
-			if view, ok := clipEmbedding(uniqueVecs[u], dim); ok {
-				uniqueVecs[u] = view
-				uniqueTiers[u] = lookupTierL1
-				continue
-			}
+		view, ok := clipCanonicalEmbedding(uniqueVecs[u], dim)
+		if ok {
+			uniqueVecs[u] = view
+			uniqueTiers[u] = lookupTierL1
+			continue
 		}
 		uniqueVecs[u] = nil
-		if probeL2 {
-			if missUniqueIdxs == nil {
-				rem := len(uniqueDigests) - u
-				missUniqueIdxs = make([]int, 0, rem)
-				missDigests = make([][32]byte, 0, rem)
-			}
-			missUniqueIdxs = append(missUniqueIdxs, u)
-			missDigests = append(missDigests, digest)
+		if !probeL2 {
+			continue
 		}
+		if missUniqueIdxs == nil {
+			rem := len(uniqueDigests) - u
+			missUniqueIdxs = make([]int, 0, rem)
+			missDigests = make([][32]byte, 0, rem)
+		}
+		missUniqueIdxs = append(missUniqueIdxs, u)
+		missDigests = append(missDigests, digest)
 	}
 	return missUniqueIdxs, missDigests
+}
+
+func clipCanonicalEmbedding(vec []float32, dim int) ([]float32, bool) {
+	if len(vec) != canonicalEmbeddingDim {
+		return nil, false
+	}
+	return clipEmbedding(vec, dim)
 }
 
 func deduplicateKeys(keys []string) (uniqueDigests [][32]byte, slotToUnique []int) {

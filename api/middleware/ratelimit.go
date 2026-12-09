@@ -129,8 +129,6 @@ func (l *RateLimiter) take(key string) (allowed bool, remaining, reset, retryAft
 		l.items[key] = l.lru.PushFront(bucket)
 	} else {
 		bucket = elem.Value.(*rateBucket)
-		// Move active keys (both allowed and throttled) to front so key churn
-		// evicts oldest inactive entries rather than resetting throttled callers.
 		l.lru.MoveToFront(elem)
 	}
 	refillRate := float64(l.limit) / rateLimitWindowSeconds

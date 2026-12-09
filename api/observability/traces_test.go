@@ -137,3 +137,31 @@ func TestTraceStoreSkipsProbesAndCapsFieldLengths(t *testing.T) {
 		t.Fatalf("Path len=%d valid=%v", len(entries[0].Path), utf8.ValidString(entries[0].Path))
 	}
 }
+
+func TestTruncateUTF8CloneHandlesMultibyteBoundariesAndInvalidBytes(t *testing.T) {
+	cases := []struct {
+		name     string
+		input    string
+		maxBytes int
+		want     string
+	}{
+		{name: "non_positive_limit", input: "abc", maxBytes: 0, want: ""},
+		{name: "valid_ascii_short", input: "req-123", maxBytes: 128, want: "req-123"},
+		{name: "odd_offset_2byte_rune", input: "a" + strings.Repeat("я", 100), maxBytes: 128, want: "a" + strings.Repeat("я", 63)},
+		{name: "3byte_rune_boundary", input: "€€€", maxBytes: 7, want: "€€"},
+		{name: "4byte_rune_boundary", input: "a😀😀", maxBytes: 6, want: "a😀"},
+		{name: "invalid_run_collapsed", input: "\xff\xfeabc", maxBytes: 10, want: "?abc"},
+		{name: "invalid_bytes_truncated_at_cap", input: "a\xff\xfe\xfdb" + strings.Repeat("\xff", 1000), maxBytes: 3, want: "a?b"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := truncateUTF8Clone(tc.input, tc.maxBytes)
+			if got != tc.want {
+				t.Fatalf("truncateUTF8Clone(%q, %d) = %q (len %d), want %q (len %d)", tc.input, tc.maxBytes, got, len(got), tc.want, len(tc.want))
+			}
+			if len(got) > max(tc.maxBytes, 0) || !utf8.ValidString(got) {
+				t.Fatalf("invalid result %q: len=%d valid=%v", got, len(got), utf8.ValidString(got))
+			}
+		})
+	}
+}

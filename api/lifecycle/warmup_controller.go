@@ -32,7 +32,8 @@ type WarmupController struct {
 
 	wgMu    sync.Mutex
 	stopped bool
-	wg      sync.WaitGroup
+	active  int
+	doneCh  chan struct{}
 }
 
 // NewWarmupController builds a single-flight warmup coordinator bound to
@@ -99,8 +100,18 @@ func (c *WarmupController) tryStartGoroutine(ctx context.Context) bool {
 	if c.stopped || c.state.IsShuttingDown() || ctx.Err() != nil {
 		return false
 	}
-	c.wg.Add(1)
+	c.active++
 	return true
+}
+
+func (c *WarmupController) finishGoroutine() {
+	c.wgMu.Lock()
+	c.active--
+	if c.active == 0 && c.doneCh != nil {
+		close(c.doneCh)
+		c.doneCh = nil
+	}
+	c.wgMu.Unlock()
 }
 
 // Wait prevents new background warmup goroutines from starting and blocks
@@ -112,17 +123,20 @@ func (c *WarmupController) Wait(ctx context.Context) error {
 	}
 	c.wgMu.Lock()
 	c.stopped = true
+	if c.active == 0 {
+		c.wgMu.Unlock()
+		return nil
+	}
+	if c.doneCh == nil {
+		c.doneCh = make(chan struct{})
+	}
+	done := c.doneCh
 	c.wgMu.Unlock()
 
 	if ctx == nil {
-		c.wg.Wait()
+		<-done
 		return nil
 	}
-	done := make(chan struct{})
-	go func() {
-		c.wg.Wait()
-		close(done)
-	}()
 	select {
 	case <-done:
 		return nil
@@ -154,7 +168,7 @@ func (c *WarmupController) TriggerAsync() bool {
 	}
 
 	go func() {
-		defer c.wg.Done()
+		defer c.finishGoroutine()
 		defer c.inProgress.Store(false)
 		_, _ = c.runAttemptLocked(baseCtx)
 	}()
@@ -209,7 +223,7 @@ func (c *WarmupController) StartStartup(ctx context.Context, policy WarmupRetryP
 		return
 	}
 	go func() {
-		defer c.wg.Done()
+		defer c.finishGoroutine()
 		c.runStartupLoop(ctx, policy)
 	}()
 }
@@ -289,7 +303,7 @@ func (c *WarmupController) StartRecovery(ctx context.Context, interval time.Dura
 		return
 	}
 	go func() {
-		defer c.wg.Done()
+		defer c.finishGoroutine()
 		c.runRecoveryLoop(ctx, interval)
 	}()
 }

@@ -219,11 +219,9 @@ func TestRateLimiterLRUKeepsActiveThrottledKeyHotUnderChurn(t *testing.T) {
 	for i := 0; i < maxRateLimitKeys-1; i++ {
 		limiter.take(fmt.Sprintf("ip:fill-%d", i))
 	}
-	// Rejected hit still touches ip:hot and moves it to the front.
 	if allowed, _, _, _ := limiter.take("ip:hot"); allowed {
 		t.Fatal("second hot take should be rejected")
 	}
-	// Churn one new key; oldest inactive fill-0 should evict, not ip:hot.
 	limiter.take("ip:new")
 	if _, ok := limiter.items["ip:hot"]; !ok {
 		t.Fatal("actively throttled ip:hot was evicted under churn")
@@ -254,7 +252,6 @@ func BenchmarkRateLimiterChurn10K(b *testing.B) {
 	limiter := NewRateLimiter(100)
 	now := time.Unix(1_700_000_000, 0)
 	limiter.now = func() time.Time { return now }
-	// Fill to capacity with active keys so every unseen key triggers eviction.
 	for i := 0; i < maxRateLimitKeys; i++ {
 		limiter.take(keys[i])
 	}

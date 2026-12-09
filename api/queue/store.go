@@ -11,8 +11,7 @@ import (
 	"fd-api/embed"
 )
 
-// defaultResultTTL is how long a completed result stays in the store
-// before the eviction goroutine prunes it.
+// Default result store retention limits.
 const (
 	defaultResultTTL        = 5 * time.Minute
 	DefaultResultMaxBytes   = 128 << 20

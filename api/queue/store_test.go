@@ -101,7 +101,6 @@ func TestResultStoreCopiesAndValidatesResults(t *testing.T) {
 }
 
 func TestResultStoreFailedItemReleasesReservedVectorBytes(t *testing.T) {
-	// Budget fits exactly one 128x1024 item (524,288 bytes) plus one small failed error.
 	const oneBatchBytes = 128 * 1024 * 4
 	s := NewResultStoreWithLimits(oneBatchBytes+256, 10)
 	t.Cleanup(func() { _ = s.Close() })
@@ -116,19 +115,16 @@ func TestResultStoreFailedItemReleasesReservedVectorBytes(t *testing.T) {
 		t.Fatal("second full reservation should exceed budget while first is pending")
 	}
 
-	// Failing id1 releases its 512 KiB vector reservation down to len("boom")=4 bytes.
 	s.CompleteExisting(id1, &Result{Status: StatusFailed, Err: errors.New("boom")})
 	if !s.ReservePending(id2, 2, 128, 1024) {
 		t.Fatal("failed reservation did not release phantom vector bytes")
 	}
 
-	// Invalid completed result branch also transitions to StatusFailed and releases bytes.
 	s.CompleteExisting(id2, &Result{Status: StatusCompleted, Dims: 512, Embeddings: nil})
 	if !s.ReservePending(id3, 3, 128, 1024) {
 		t.Fatal("invalid-result StatusFailed branch did not release vector bytes")
 	}
 
-	// Lazy expiry in Get must unlink expiryElem so subsequent evictLocked cannot double-subtract.
 	s.mu.Lock()
 	s.data[id1].ts = time.Now().Add(-2 * defaultResultTTL)
 	s.mu.Unlock()
@@ -146,4 +142,57 @@ func TestResultStoreFailedItemReleasesReservedVectorBytes(t *testing.T) {
 	if expiryLen != 1 {
 		t.Fatalf("expiryOrder.Len() = %d, want 1 (only id2)", expiryLen)
 	}
+}
+
+func TestResultStoreEvictOrderAndConcurrentClose(t *testing.T) {
+	s := NewResultStoreWithLimits(16*1024*4, 10)
+	ids := []string{
+		"0000000000000011",
+		"0000000000000012",
+		"0000000000000013",
+		"0000000000000014",
+	}
+	vec := make([]float32, 1024)
+	for i, id := range ids {
+		if !s.ReservePending(id, int64(i+1), 1, 1024) {
+			t.Fatalf("ReservePending(%s) failed", id)
+		}
+	}
+	for _, id := range ids[:3] {
+		s.CompleteExisting(id, &Result{Status: StatusCompleted, Dims: 1024, Embeddings: [][]float32{vec}})
+	}
+
+	s.mu.Lock()
+	expiredAt := time.Now().Add(-2 * defaultResultTTL)
+	s.data[ids[0]].ts = expiredAt
+	s.data[ids[1]].ts = expiredAt.Add(time.Second)
+	s.mu.Unlock()
+
+	s.evict()
+
+	if got := s.Size(); got != 2 {
+		t.Fatalf("Size() = %d, want 2 (fresh completed + pending)", got)
+	}
+	s.mu.Lock()
+	used := s.usedBytes
+	expiryLen := s.expiryOrder.Len()
+	s.mu.Unlock()
+	if used != 2*1024*4 {
+		t.Fatalf("usedBytes = %d, want %d", used, 2*1024*4)
+	}
+	if expiryLen != 1 {
+		t.Fatalf("expiryOrder.Len() = %d, want 1", expiryLen)
+	}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.Close(); err != nil {
+				t.Errorf("Close() error = %v", err)
+			}
+		}()
+	}
+	wg.Wait()
 }

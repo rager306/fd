@@ -45,22 +45,28 @@ func BenchmarkLocalCacheSet(b *testing.B) {
 	}
 }
 
-func benchmarkTieredCacheGetManyIfPresentL1Hit(b *testing.B, inputs []string) {
+func newClosedBenchValkeyCache(b *testing.B, prefix string) *ValkeyCache {
 	b.Helper()
-	local := NewLocalCache(len(inputs)*2, 0)
-	b.Cleanup(func() { _ = local.Close() })
 	// Attach a closed Valkey client with MinIdleConns=0 only so pre-edit
 	// TieredCache.Set does not nil-panic during setup without spawning background
 	// dial retries; the timed loop is 100% L1 hits and never touches Valkey.
 	valkeyStub := &ValkeyCache{
 		client:      redis.NewClient(&redis.Options{Addr: "127.0.0.1:0", MinIdleConns: 0, MaxRetries: -1}),
-		prefix:      "tiered-bench:",
+		prefix:      prefix,
 		namespace:   "v2",
 		ttl:         time.Hour,
 		keyFastPath: true,
 	}
 	_ = valkeyStub.Close()
 	b.Cleanup(func() { _ = valkeyStub.Close() })
+	return valkeyStub
+}
+
+func benchmarkTieredCacheGetManyIfPresentL1Hit(b *testing.B, inputs []string) {
+	b.Helper()
+	local := NewLocalCache(len(inputs)*2, 0)
+	b.Cleanup(func() { _ = local.Close() })
+	valkeyStub := newClosedBenchValkeyCache(b, "tiered-bench:")
 	tc := NewTieredCacheWithLogger(local, valkeyStub, time.Hour, newDiscardLogger())
 
 	ctx := context.Background()
@@ -139,15 +145,7 @@ func BenchmarkTieredCacheGetManyIfPresentParallel(b *testing.B) {
 	const totalKeys = 2048
 	local := NewLocalCache(totalKeys*2, 0)
 	b.Cleanup(func() { _ = local.Close() })
-	valkeyStub := &ValkeyCache{
-		client:      redis.NewClient(&redis.Options{Addr: "127.0.0.1:0", MinIdleConns: 0, MaxRetries: -1}),
-		prefix:      "tiered-par-bench:",
-		namespace:   "v2",
-		ttl:         time.Hour,
-		keyFastPath: true,
-	}
-	_ = valkeyStub.Close()
-	b.Cleanup(func() { _ = valkeyStub.Close() })
+	valkeyStub := newClosedBenchValkeyCache(b, "tiered-par-bench:")
 	tc := NewTieredCacheWithLogger(local, valkeyStub, time.Hour, newDiscardLogger())
 
 	ctx := context.Background()

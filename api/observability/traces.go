@@ -133,17 +133,37 @@ func isSkippedTracePath(path string) bool {
 }
 
 func truncateUTF8Clone(s string, maxBytes int) string {
-	if s == "" {
+	if maxBytes <= 0 || s == "" {
 		return ""
 	}
-	clean := strings.ToValidUTF8(s, "?")
-	if len(clean) > maxBytes {
-		clean = clean[:maxBytes]
-		for clean != "" && !utf8.ValidString(clean) {
-			clean = clean[:len(clean)-1]
-		}
+	if len(s) <= maxBytes && utf8.ValidString(s) {
+		return strings.Clone(s)
 	}
-	return strings.Clone(clean)
+	var b strings.Builder
+	b.Grow(min(len(s), maxBytes))
+	prevInvalid := false
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			i++
+			if prevInvalid {
+				continue
+			}
+			if b.Len()+1 > maxBytes {
+				break
+			}
+			b.WriteByte('?')
+			prevInvalid = true
+			continue
+		}
+		prevInvalid = false
+		if b.Len()+size > maxBytes {
+			break
+		}
+		b.WriteString(s[i : i+size])
+		i += size
+	}
+	return b.String()
 }
 
 func tracesEnabledFromEnv() bool {

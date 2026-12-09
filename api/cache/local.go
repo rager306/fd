@@ -164,9 +164,6 @@ func (c *LocalCache) getManyInto(keys [][32]byte, dst [][]float32) {
 	}
 
 	var head [defaultLocalCacheShards]int
-	for i := range head {
-		head[i] = -1
-	}
 	var stackNext [stackBatchGroupingCap]int
 	var next []int
 	if n <= len(stackNext) {
@@ -175,16 +172,7 @@ func (c *LocalCache) getManyInto(keys [][32]byte, dst [][]float32) {
 		next = make([]int, n)
 	}
 	var touched [defaultLocalCacheShards]int
-	touchedCount := 0
-	for i := 0; i < n; i++ {
-		si := int(keys[i][0] & c.shardMask)
-		if head[si] == -1 {
-			touched[touchedCount] = si
-			touchedCount++
-		}
-		next[i] = head[si]
-		head[si] = i
-	}
+	touchedCount := groupKeysByShardPreservingOrder(keys[:n], c.shardMask, &head, next, &touched)
 
 	for ti := 0; ti < touchedCount; ti++ {
 		si := touched[ti]
@@ -197,6 +185,29 @@ func (c *LocalCache) getManyInto(keys [][32]byte, dst [][]float32) {
 		}
 		s.mu.Unlock()
 	}
+}
+
+func groupKeysByShardPreservingOrder(
+	keys [][32]byte,
+	shardMask byte,
+	head *[defaultLocalCacheShards]int,
+	next []int,
+	touched *[defaultLocalCacheShards]int,
+) int {
+	for i := range head {
+		head[i] = -1
+	}
+	touchedCount := 0
+	for i := len(keys) - 1; i >= 0; i-- {
+		si := int(keys[i][0] & shardMask)
+		if head[si] == -1 {
+			touched[touchedCount] = si
+			touchedCount++
+		}
+		next[i] = head[si]
+		head[si] = i
+	}
+	return touchedCount
 }
 
 // SetEvictionObserver registers a callback that receives the number of entries
@@ -268,9 +279,6 @@ func (c *LocalCache) SetMany(_ context.Context, keys [][32]byte, values [][]floa
 	}
 
 	var head [defaultLocalCacheShards]int
-	for i := range head {
-		head[i] = -1
-	}
 	var stackNext [stackBatchGroupingCap]int
 	var next []int
 	if n <= len(stackNext) {
@@ -279,18 +287,7 @@ func (c *LocalCache) SetMany(_ context.Context, keys [][32]byte, values [][]floa
 		next = make([]int, n)
 	}
 	var touched [defaultLocalCacheShards]int
-	touchedCount := 0
-	// Walk backward when building per-shard chains so each shard processes keys
-	// in the caller's original forward order.
-	for i := n - 1; i >= 0; i-- {
-		si := int(keys[i][0] & c.shardMask)
-		if head[si] == -1 {
-			touched[touchedCount] = si
-			touchedCount++
-		}
-		next[i] = head[si]
-		head[si] = i
-	}
+	touchedCount := groupKeysByShardPreservingOrder(keys[:n], c.shardMask, &head, next, &touched)
 
 	for ti := 0; ti < touchedCount; ti++ {
 		si := touched[ti]

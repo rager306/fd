@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -284,4 +285,93 @@ func TestWarmupControllerWaitJoinsGoroutinesAndBlocksNewLaunches(t *testing.T) {
 	if ctrl.TriggerAsync() {
 		t.Fatal("TriggerAsync() after Wait() should return false")
 	}
+}
+
+func TestWarmupControllerWaitHandlesIdleCancelledCtxAndTimeoutWithoutLeak(t *testing.T) {
+	idleCtrl := NewWarmupController(context.Background(), NewState(), warmupModelFunc(func(_ context.Context, _ []string) ([][]float32, error) {
+		return [][]float32{{1}}, nil
+	}), time.Second, discardLogger())
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := idleCtrl.Wait(cancelledCtx); err != nil {
+		t.Fatalf("idle Wait(cancelledCtx) = %v, want nil", err)
+	}
+
+	release := make(chan struct{})
+	started := make(chan struct{})
+	var once sync.Once
+	blockedModel := warmupModelFunc(func(_ context.Context, _ []string) ([][]float32, error) {
+		once.Do(func() { close(started) })
+		<-release
+		return nil, errors.New("stopped")
+	})
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	defer baseCancel()
+	ctrl := NewWarmupController(baseCtx, NewState(), blockedModel, 5*time.Second, discardLogger())
+	ctrl.StartStartup(baseCtx, WarmupRetryPolicy{MaxAttempts: 1})
+	ctrl.StartRecovery(baseCtx, 5*time.Millisecond, true)
+	<-started
+
+	before := runtime.NumGoroutine()
+	for range 5 {
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), 2*time.Millisecond)
+		err := ctrl.Wait(waitCtx)
+		waitCancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Wait(timeout) = %v, want DeadlineExceeded", err)
+		}
+	}
+	if after := runtime.NumGoroutine(); after > before+2 {
+		t.Fatalf("goroutines grew from %d to %d after Wait timeouts", before, after)
+	}
+
+	baseCancel()
+	close(release)
+	joinCtx, joinCancel := context.WithTimeout(context.Background(), time.Second)
+	defer joinCancel()
+	if err := ctrl.Wait(joinCtx); err != nil {
+		t.Fatalf("Wait(join) = %v, want nil", err)
+	}
+}
+
+func TestWarmupControllerConcurrentLaunchAndWaitRace(t *testing.T) {
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	defer baseCancel()
+	model := warmupModelFunc(func(ctx context.Context, _ []string) ([][]float32, error) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Millisecond):
+			return nil, errors.New("retry")
+		}
+	})
+	ctrl := NewWarmupController(baseCtx, NewState(), model, time.Second, discardLogger())
+
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				ctrl.TriggerAsync()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				ctrl.StartStartup(baseCtx, WarmupRetryPolicy{MaxAttempts: 1})
+				ctrl.StartRecovery(baseCtx, 2*time.Millisecond, true)
+			}
+		}()
+	}
+
+	time.Sleep(3 * time.Millisecond)
+	baseCancel()
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer waitCancel()
+	if err := ctrl.Wait(waitCtx); err != nil {
+		t.Fatalf("Wait() = %v, want nil", err)
+	}
+	wg.Wait()
 }
