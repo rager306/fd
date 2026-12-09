@@ -775,3 +775,136 @@ func TestValkeyEnvHelpersPreferPrimaryAndFallBackToLegacyRedis(t *testing.T) {
 		}
 	})
 }
+
+func TestParseCLIArgs(t *testing.T) {
+	opts, err := parseCLIArgs(nil)
+	if err != nil {
+		t.Fatalf("empty args returned error: %v", err)
+	}
+	if opts.healthcheck || opts.healthcheckURL != "" {
+		t.Fatalf("unexpected default opts: %+v", opts)
+	}
+
+	opts, err = parseCLIArgs([]string{"-healthcheck", "-healthcheck-url", "http://127.0.0.1:9000/health"})
+	if err != nil {
+		t.Fatalf("healthcheck flags returned error: %v", err)
+	}
+	if !opts.healthcheck || opts.healthcheckURL != "http://127.0.0.1:9000/health" {
+		t.Fatalf("parsed opts = %+v", opts)
+	}
+
+	if _, err := parseCLIArgs([]string{"-unknown-flag"}); err == nil {
+		t.Fatal("expected error for unknown flag")
+	}
+	if _, err := parseCLIArgs([]string{"positional"}); err == nil {
+		t.Fatal("expected error for positional argument")
+	}
+}
+
+func TestResolveHealthcheckURL(t *testing.T) {
+	t.Run("default_port_and_wildcard_bind_host", func(t *testing.T) {
+		t.Setenv("PORT", "")
+		t.Setenv("BIND_HOST", "0.0.0.0")
+		got, err := resolveHealthcheckURL("")
+		if err != nil {
+			t.Fatalf("resolveHealthcheckURL: %v", err)
+		}
+		if got != "http://127.0.0.1:8000/health" {
+			t.Fatalf("url = %q, want http://127.0.0.1:8000/health", got)
+		}
+	})
+
+	t.Run("custom_port_and_ipv6_loopback", func(t *testing.T) {
+		t.Setenv("PORT", "9090")
+		t.Setenv("BIND_HOST", "::1")
+		got, err := resolveHealthcheckURL("")
+		if err != nil {
+			t.Fatalf("resolveHealthcheckURL: %v", err)
+		}
+		if got != "http://[::1]:9090/health" {
+			t.Fatalf("url = %q, want http://[::1]:9090/health", got)
+		}
+	})
+
+	t.Run("invalid_port", func(t *testing.T) {
+		t.Setenv("PORT", "70000")
+		if _, err := resolveHealthcheckURL(""); err == nil {
+			t.Fatal("expected error for out-of-range PORT")
+		}
+	})
+
+	t.Run("explicit_override_valid_and_invalid", func(t *testing.T) {
+		got, err := resolveHealthcheckURL("http://127.0.0.1:8123/health")
+		if err != nil || got != "http://127.0.0.1:8123/health" {
+			t.Fatalf("override = (%q, %v)", got, err)
+		}
+		if _, err := resolveHealthcheckURL("file:///etc/passwd"); err == nil {
+			t.Fatal("expected error for non-http scheme")
+		}
+	})
+}
+
+func TestRunHealthcheckStatusAndTimeout(t *testing.T) {
+	t.Run("ok_200_drains_and_closes_body", func(t *testing.T) {
+		body := &trackingHealthBody{reader: bytes.NewReader([]byte(`{"status":"ok"}`))}
+		client := &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+			}),
+		}
+		if err := runHealthcheck(context.Background(), "http://127.0.0.1:8000/health", client); err != nil {
+			t.Fatalf("runHealthcheck 200 failed: %v", err)
+		}
+		if !body.readClosed {
+			t.Fatal("expected healthcheck response body to be closed")
+		}
+		if body.bytesRead != int64(len(`{"status":"ok"}`)) {
+			t.Fatalf("bytesRead = %d, want full body drained", body.bytesRead)
+		}
+	})
+
+	t.Run("503_returns_error_without_body_leak", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("internal-secret-body"))
+		}))
+		defer srv.Close()
+
+		err := runHealthcheck(context.Background(), srv.URL, nil)
+		if err == nil {
+			t.Fatal("expected error for 503 response")
+		}
+		if strings.Contains(err.Error(), "internal-secret-body") {
+			t.Fatalf("error leaked response body: %v", err)
+		}
+	})
+
+	t.Run("redirect_not_followed", func(t *testing.T) {
+		targetHit := false
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			targetHit = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer target.Close()
+
+		redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL, http.StatusFound)
+		}))
+		defer redirector.Close()
+
+		if err := runHealthcheck(context.Background(), redirector.URL, nil); err == nil {
+			t.Fatal("expected 302 redirect to fail healthcheck")
+		}
+		if targetHit {
+			t.Fatal("healthcheck should not follow redirects")
+		}
+	})
+
+	t.Run("canceled_context_fails_fast", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := runHealthcheck(ctx, "http://127.0.0.1:1/health", nil); err == nil {
+			t.Fatal("expected canceled context to fail")
+		}
+	})
+}

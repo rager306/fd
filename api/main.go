@@ -4,13 +4,17 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -171,11 +175,13 @@ func reportHTTPServerError(logger *slog.Logger, addr string, listen func() error
 // ReadHeaderTimeout stays at 10s: request bodies are small (S01 caps at 10MB),
 // and slow header writers must not hold a connection open (gosec G112).
 const (
-	defaultHTTPReadTimeout       = 35 * time.Second
-	defaultHTTPWriteTimeout      = 165 * time.Second
-	defaultHTTPIdleTimeout       = 75 * time.Second
-	defaultHTTPReadHeaderTimeout = 10 * time.Second
-	maxTEIHealthDrainBytes       = 64 << 10
+	defaultHTTPReadTimeout        = 35 * time.Second
+	defaultHTTPWriteTimeout       = 165 * time.Second
+	defaultHTTPIdleTimeout        = 75 * time.Second
+	defaultHTTPReadHeaderTimeout  = 10 * time.Second
+	defaultHealthcheckTimeout     = 2 * time.Second
+	maxTEIHealthDrainBytes        = 64 << 10
+	maxLocalHealthcheckDrainBytes = 64 << 10
 )
 
 // positiveDurationFromEnv returns a positive Go duration from the environment,
@@ -756,9 +762,114 @@ func run() error {
 	return nil
 }
 
-// main runs the service and exits non-zero on any fatal startup or shutdown
-// error. Cleanup lives in run's defers, which run on the normal return path.
+type cliOptions struct {
+	healthcheck    bool
+	healthcheckURL string
+}
+
+func parseCLIArgs(args []string) (cliOptions, error) {
+	fs := flag.NewFlagSet("fd-api", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	var opts cliOptions
+	fs.BoolVar(&opts.healthcheck, "healthcheck", false, "probe the running server /health endpoint and exit 0 on HTTP 200")
+	fs.StringVar(&opts.healthcheckURL, "healthcheck-url", "", "override the URL probed by -healthcheck")
+	if err := fs.Parse(args); err != nil {
+		return cliOptions{}, err
+	}
+	if fs.NArg() > 0 {
+		return cliOptions{}, fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	return opts, nil
+}
+
+func resolveHealthcheckURL(override string) (string, error) {
+	if trimmed := strings.TrimSpace(override); trimmed != "" {
+		return validateProbeURL(trimmed)
+	}
+
+	portStr := strings.TrimSpace(getEnv("PORT", "8000"))
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", fmt.Errorf("invalid PORT %q for healthcheck", portStr)
+	}
+
+	host := strings.TrimSpace(getEnv("BIND_HOST", "127.0.0.1"))
+	switch host {
+	case "", "0.0.0.0", "::":
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(port)) + "/health", nil
+}
+
+func validateProbeURL(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid healthcheck url: %w", err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("healthcheck url must use http or https with a host")
+	}
+	return u.String(), nil
+}
+
+func runHealthcheck(ctx context.Context, rawURL string, client *http.Client) error {
+	targetURL, err := validateProbeURL(rawURL)
+	if err != nil {
+		return err
+	}
+	if client == nil {
+		client = &http.Client{
+			Timeout: defaultHealthcheckTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, defaultHealthcheckTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, http.NoBody)
+	if err != nil {
+		return fmt.Errorf("build healthcheck request: %w", err)
+	}
+	resp, err := client.Do(req) //nolint:gosec // G107: scheme/host validated by validateProbeURL for local container healthcheck
+	if err != nil {
+		return fmt.Errorf("healthcheck request failed: %w", err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxLocalHealthcheckDrainBytes))
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("healthcheck returned status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// main runs the service (or -healthcheck probe) and exits non-zero on any fatal
+// startup, healthcheck, or shutdown error. Cleanup lives in run's defers, which
+// run on the normal return path.
 func main() {
+	opts, err := parseCLIArgs(os.Args[1:])
+	if err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	if opts.healthcheck {
+		targetURL, resolveErr := resolveHealthcheckURL(opts.healthcheckURL)
+		if resolveErr != nil {
+			_, _ = fmt.Fprintln(os.Stderr, resolveErr)
+			os.Exit(1)
+		}
+		if probeErr := runHealthcheck(context.Background(), targetURL, nil); probeErr != nil {
+			_, _ = fmt.Fprintln(os.Stderr, probeErr)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(); err != nil {
 		os.Exit(1)
 	}

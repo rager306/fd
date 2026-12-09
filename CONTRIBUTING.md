@@ -39,10 +39,10 @@ go run golang.org/x/vuln/cmd/govulncheck@latest -tags=go_json ./...
 Black-box and integration checks, when your change touches the HTTP contract or lifecycle:
 
 ```bash
-# from the repository root, with the stack running
-FD_API_KEY=$(docker exec fd_api printenv FD_API_KEY)
+# from the repository root, with the stack running (.env defines FD_API_KEY)
+set -a && source .env && set +a
 python3 tools/verify_fd_v2_contract.py
-cd tests/integration && FD_INTEGRATION_API_KEY=<same value> go test -v .
+(cd tests/integration && FD_INTEGRATION_API_KEY="$FD_API_KEY" go test -v .)
 ```
 
 ## What belongs in a pull request
