@@ -36,10 +36,11 @@ type EmbeddingCache interface {
 
 // EmbeddingsHandler serves the OpenAI-compatible /v1/embeddings endpoint.
 type EmbeddingsHandler struct {
-	teiClient embed.Embedder
-	cache     EmbeddingCache
-	modelID   string
-	logger    *slog.Logger
+	teiClient      embed.Embedder
+	cache          EmbeddingCache
+	modelID        string
+	cacheNamespace string
+	logger         *slog.Logger
 }
 
 // NewEmbeddingsHandler wires the embedder, cache, model ID, and logger used by
@@ -51,6 +52,13 @@ func NewEmbeddingsHandler(teiClient embed.Embedder, c EmbeddingCache, modelID st
 		modelID:   modelID,
 		logger:    logger,
 	}
+}
+
+// SetCacheNamespace binds the active L2 cache namespace into deterministic
+// /v1/embeddings ETags so namespace or model revisions invalidate client caches.
+// Must be called during startup before serving traffic.
+func (h *EmbeddingsHandler) SetCacheNamespace(namespace string) {
+	h.cacheNamespace = namespace
 }
 
 // CreateEmbedding serves POST /v1/embeddings.
@@ -69,6 +77,15 @@ func (h *EmbeddingsHandler) CreateEmbedding(c *gin.Context) {
 	}
 
 	dims, encodingFormat := embeddingDefaults(req)
+	etag := EmbeddingsETag(h.modelID, h.cacheNamespace, dims, encodingFormat, req.Input)
+	if ETagMatches(c.GetHeader(HeaderIfNoneMatch), etag) {
+		c.Header(HeaderETag, etag)
+		c.Header(HeaderCacheControl, CacheControlPrivate)
+		c.Status(http.StatusNotModified)
+		c.Writer.WriteHeaderNow()
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 	defer cancel()
 
@@ -77,6 +94,8 @@ func (h *EmbeddingsHandler) CreateEmbedding(c *gin.Context) {
 		return
 	}
 	c.Header(HeaderCache, cacheStatus)
+	c.Header(HeaderETag, etag)
+	c.Header(HeaderCacheControl, CacheControlPrivate)
 
 	if state, ok := lifecycle.FromContext(c.Request.Context()); ok {
 		state.MarkInferenceSuccess()

@@ -3,15 +3,25 @@ package embed
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 )
 
-// coalesceBatchFull is the hard cap per TEI batch sent to the downstream
+// coalesceBatchMaxTexts is the hard cap per TEI batch sent to the downstream
 // embedder. Aligned with the TEI max_client_batch_size of 32, this limit
-// counts individual texts rather than jobs so a few large requests cannot
+// counts unique individual texts rather than jobs so large requests cannot
 // overflow TEI's input capacity.
-const coalesceBatchMaxTexts = 32
+const (
+	coalesceBatchMaxTexts       = 32
+	defaultMaxConcurrentFlushes = 4
+)
+
+// CoalesceObservers carries optional metrics hooks for CoalescingEmbedder.
+// Any nil field is a no-op.
+type CoalesceObservers struct {
+	OnBatchFlush func(jobs, rawInputs, uniqueInputs int)
+}
 
 // coalescedJob represents one caller waiting for an embedding result.
 type coalescedJob struct {
@@ -24,17 +34,22 @@ type coalescedResult struct {
 	err        error
 }
 
-// CoalescingEmbedder wraps an underlying Embedder and time-windowed batching.
-// Concurrent calls to Embed within coalesceWindow are merged into a single
-// downstream call (up to coalesceBatchFull inputs), reducing TEI call count
-// under burst. Concurrent callers block until the batched call returns;
-// the window is short enough (default 5 ms) to be transparent for most
-// same-host consumers.
+// CoalescingEmbedder wraps an underlying Embedder with time-windowed batching.
+// Concurrent calls to Embed within window are merged into a single downstream
+// call (up to coalesceBatchMaxTexts unique inputs), deduplicating repeated
+// texts within a batch and dispatching ready batches asynchronously with
+// bounded concurrency so in-flight TEI calls do not head-of-line block new
+// arrivals.
 type CoalescingEmbedder struct {
-	inner  Embedder
-	jobs   chan coalescedJob
-	window time.Duration
-	wg     sync.WaitGroup
+	inner     Embedder
+	jobs      chan coalescedJob
+	stopCh    chan struct{}
+	runDone   chan struct{}
+	sem       chan struct{}
+	window    time.Duration
+	observers CoalesceObservers
+
+	closeOnce sync.Once
 	// ctx bounds the downstream calls issued by the batcher. It is cancelled by
 	// Close so a shutting-down process does not keep issuing TEI requests.
 	ctx    context.Context
@@ -45,144 +60,264 @@ type CoalescingEmbedder struct {
 // window is the per-batch collection interval. Set to 0 to disable coalescing
 // (Embed calls pass through directly to inner).
 func NewCoalescingEmbedder(inner Embedder, window time.Duration) *CoalescingEmbedder {
+	return NewCoalescingEmbedderWithObservers(inner, window, CoalesceObservers{})
+}
+
+// NewCoalescingEmbedderWithObservers starts a background batcher with optional
+// observability hooks wired before the collector goroutine begins running.
+func NewCoalescingEmbedderWithObservers(inner Embedder, window time.Duration, obs CoalesceObservers) *CoalescingEmbedder {
 	if inner == nil {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &CoalescingEmbedder{
-		inner:  inner,
-		jobs:   make(chan coalescedJob),
-		window: window,
-		ctx:    ctx,
-		cancel: cancel,
+		inner:     inner,
+		jobs:      make(chan coalescedJob),
+		stopCh:    make(chan struct{}),
+		runDone:   make(chan struct{}),
+		sem:       make(chan struct{}, defaultMaxConcurrentFlushes),
+		window:    window,
+		observers: obs,
+		ctx:       ctx,
+		cancel:    cancel,
 	}
 	if window > 0 {
-		c.wg.Add(1)
 		go c.run()
+	} else {
+		close(c.runDone)
 	}
 	return c
 }
 
-// Close shuts down the background batcher: it stops accepting jobs, cancels the
-// in-flight downstream call, and waits for the batcher goroutine to return.
-// Pending jobs fail with context.Canceled rather than being dropped silently, so
-// callers do not wait on a result that will never come.
+// Close shuts down the background batcher idempotently: it stops accepting
+// jobs, cancels in-flight downstream calls, and waits for the collector and all
+// in-flight flush goroutines to exit. Safe to call concurrently with Embed.
 func (c *CoalescingEmbedder) Close() {
-	c.cancel()
-	close(c.jobs)
-	c.wg.Wait()
+	if c == nil {
+		return
+	}
+	c.closeOnce.Do(func() {
+		c.cancel()
+		close(c.stopCh)
+	})
+	<-c.runDone
 }
 
-// Embed satisfies the Embedder interface. When coalescing is active (window >0)
-// the call is enqueued into the background batcher. When window is zero the
-// call falls through directly to the inner embedder.
+// Embed satisfies the Embedder interface. When coalescing is active (window > 0)
+// and texts is non-empty, the call is enqueued into the background batcher.
+// Zero-window or empty-input calls pass through directly to inner.
 func (c *CoalescingEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
-	if c.window <= 0 {
+	if c.window <= 0 || len(texts) == 0 {
 		return c.inner.Embed(ctx, texts)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	result := make(chan coalescedResult, 1)
+	job := coalescedJob{
+		texts:  slices.Clone(texts),
+		result: result,
+	}
 	select {
-	case c.jobs <- coalescedJob{texts: texts, result: result}:
+	case c.jobs <- job:
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-c.stopCh:
+		return nil, context.Canceled
 	}
 	select {
 	case r := <-result:
 		return r.embeddings, r.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-c.stopCh:
+		select {
+		case r := <-result:
+			return r.embeddings, r.err
+		default:
+			return nil, context.Canceled
+		}
 	}
 }
 
 func (c *CoalescingEmbedder) run() {
-	defer c.wg.Done()
-	var batch []coalescedJob
+	var flushWg sync.WaitGroup
+	defer func() {
+		flushWg.Wait()
+		close(c.runDone)
+	}()
+
+	timer := time.NewTimer(c.window)
+	timer.Stop()
+	seen := make(map[string]struct{}, coalesceBatchMaxTexts)
+	localSeen := make(map[string]struct{}, coalesceBatchMaxTexts)
+
 	for {
-		job, ok := <-c.jobs
-		if !ok {
-			// Shutdown: drain whatever is left.
-			if len(batch) > 0 {
-				c.flushBatch(batch)
-			}
+		var first coalescedJob
+		select {
+		case first = <-c.jobs:
+		case <-c.stopCh:
 			return
 		}
-		batch = append(batch, job)
-		// Try to fill batch up to coalesceBatchMaxTexts texts without
-		// blocking. Cap is on individual texts to respect TEI's
-		// max_client_batch_size=32; large jobs may exhaust the budget alone.
-		timer := time.NewTimer(c.window)
-		textsInBatch := totalTexts(batch)
-		for textsInBatch < coalesceBatchMaxTexts {
-			select {
-			case next, open := <-c.jobs:
-				if !open {
-					c.flushBatch(batch)
-					return
-				}
-				if textsInBatch > 0 && textsInBatch+len(next.texts) > coalesceBatchMaxTexts {
-					// This job would push the batch past TEI's input cap, which
-					// rejects the whole request: flush what we have and carry the
-					// job into the next batch instead.
-					c.flushBatch(batch)
-					batch = append(batch[:0], next)
-					textsInBatch = len(next.texts)
-					continue
-				}
-				batch = append(batch, next)
-				textsInBatch += len(next.texts)
-			case <-timer.C:
-				// Window expired — flush what we have.
-				c.flushBatch(batch)
-				batch = batch[:0]
-				goto outer
-			}
+
+		batch := []coalescedJob{first}
+		clear(seen)
+		addTexts(seen, first.texts)
+		if !c.collectAndDispatch(batch, seen, localSeen, timer, &flushWg) {
+			return
 		}
-		// Batch full — flush immediately.
-		c.flushBatch(batch)
-		batch = batch[:0]
-	outer:
 	}
 }
 
-// totalTexts returns the count of individual inputs across all jobs in
-// the batch. Used to cap a coalesced batch at TEI's max input capacity.
-func totalTexts(batch []coalescedJob) int {
-	sum := 0
-	for _, j := range batch {
-		sum += len(j.texts)
+func (c *CoalescingEmbedder) collectAndDispatch(
+	batch []coalescedJob,
+	seen map[string]struct{},
+	localSeen map[string]struct{},
+	timer *time.Timer,
+	flushWg *sync.WaitGroup,
+) bool {
+	if len(seen) >= coalesceBatchMaxTexts {
+		return c.dispatch(batch, flushWg)
 	}
-	return sum
+	timer.Reset(c.window)
+	defer timer.Stop()
+
+	for len(seen) < coalesceBatchMaxTexts {
+		select {
+		case <-c.stopCh:
+			failBatch(batch, context.Canceled)
+			return false
+		case next := <-c.jobs:
+			added := countNewTexts(seen, localSeen, next.texts)
+			if len(batch) > 0 && len(seen)+added > coalesceBatchMaxTexts {
+				if !c.dispatch(batch, flushWg) {
+					failBatch([]coalescedJob{next}, context.Canceled)
+					return false
+				}
+				batch = []coalescedJob{next}
+				clear(seen)
+				addTexts(seen, next.texts)
+				timer.Stop()
+				if len(seen) >= coalesceBatchMaxTexts {
+					return c.dispatch(batch, flushWg)
+				}
+				timer.Reset(c.window)
+				continue
+			}
+			batch = append(batch, next)
+			addTexts(seen, next.texts)
+		case <-timer.C:
+			return c.dispatch(batch, flushWg)
+		}
+	}
+	return c.dispatch(batch, flushWg)
+}
+
+func (c *CoalescingEmbedder) dispatch(batch []coalescedJob, flushWg *sync.WaitGroup) bool {
+	if len(batch) == 0 {
+		return true
+	}
+	select {
+	case c.sem <- struct{}{}:
+	case <-c.stopCh:
+		failBatch(batch, context.Canceled)
+		return false
+	}
+	flushWg.Add(1)
+	go func(jobs []coalescedJob) {
+		defer flushWg.Done()
+		defer func() { <-c.sem }()
+		c.flushBatch(jobs)
+	}(batch)
+	return true
 }
 
 func (c *CoalescingEmbedder) flushBatch(batch []coalescedJob) {
 	if len(batch) == 0 {
 		return
 	}
-	// Collect all texts preserving per-job boundaries.
-	var allTexts []string
-	counts := make([]int, len(batch))
-	for i, j := range batch {
-		counts[i] = len(j.texts)
-		allTexts = append(allTexts, j.texts...)
+	uniqueTexts, jobIndices, rawInputs := deduplicateBatch(batch)
+	if c.observers.OnBatchFlush != nil {
+		c.observers.OnBatchFlush(len(batch), rawInputs, len(uniqueTexts))
 	}
-	embs, err := c.inner.Embed(c.ctx, allTexts)
-	// Split by job.
-	cursor := 0
+
+	embs, err := c.inner.Embed(c.ctx, uniqueTexts)
+	if err != nil {
+		failBatch(batch, err)
+		return
+	}
+	if len(embs) != len(uniqueTexts) {
+		failBatch(batch, fmt.Errorf("%w: expected %d, got %d", ErrWrongEmbeddingCount, len(uniqueTexts), len(embs)))
+		return
+	}
+
 	for i, j := range batch {
-		n := counts[i]
-		switch {
-		case err != nil:
-			j.result <- coalescedResult{err: err}
-		case cursor+n <= len(embs):
-			slice := make([][]float32, n)
-			copy(slice, embs[cursor:cursor+n])
-			j.result <- coalescedResult{embeddings: slice}
-		default:
-			j.result <- coalescedResult{err: fmt.Errorf("coalesce split: cursor %d+%d > len(embs) %d", cursor, n, len(embs))}
+		idxs := jobIndices[i]
+		slice := make([][]float32, len(idxs))
+		for k, uidx := range idxs {
+			slice[k] = embs[uidx]
 		}
-		cursor += n
+		j.result <- coalescedResult{embeddings: slice}
+	}
+}
+
+func deduplicateBatch(batch []coalescedJob) (uniqueTexts []string, jobIndices [][]int, rawInputs int) {
+	for _, j := range batch {
+		rawInputs += len(j.texts)
+	}
+	uniqueTexts = make([]string, 0, min(rawInputs, coalesceBatchMaxTexts))
+	indexByText := make(map[string]int, min(rawInputs, coalesceBatchMaxTexts))
+	jobIndices = make([][]int, len(batch))
+
+	for i, j := range batch {
+		idxs := make([]int, len(j.texts))
+		for k, text := range j.texts {
+			uidx, ok := indexByText[text]
+			if !ok {
+				uidx = len(uniqueTexts)
+				indexByText[text] = uidx
+				uniqueTexts = append(uniqueTexts, text)
+			}
+			idxs[k] = uidx
+		}
+		jobIndices[i] = idxs
+	}
+	return uniqueTexts, jobIndices, rawInputs
+}
+
+func failBatch(batch []coalescedJob, err error) {
+	for _, j := range batch {
+		j.result <- coalescedResult{err: err}
+	}
+}
+
+func countNewTexts(seen, local map[string]struct{}, texts []string) int {
+	switch len(texts) {
+	case 0:
+		return 0
+	case 1:
+		if _, ok := seen[texts[0]]; ok {
+			return 0
+		}
+		return 1
+	}
+	clear(local)
+	added := 0
+	for _, t := range texts {
+		if _, ok := seen[t]; ok {
+			continue
+		}
+		if _, ok := local[t]; ok {
+			continue
+		}
+		local[t] = struct{}{}
+		added++
+	}
+	return added
+}
+
+func addTexts(seen map[string]struct{}, texts []string) {
+	for _, t := range texts {
+		seen[t] = struct{}{}
 	}
 }

@@ -1,12 +1,15 @@
 package middleware
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"fd-api/handlers"
 
 	"github.com/gin-gonic/gin"
 )
@@ -100,7 +103,7 @@ func TestETagMatches(t *testing.T) {
 		etag        string
 		want        bool
 	}{
-		{name: "empty header and empty etag", ifNoneMatch: "", etag: `""`, want: true},
+		{name: "empty header and empty etag", ifNoneMatch: "", etag: `""`, want: false},
 		{name: "empty header", ifNoneMatch: "", etag: etagABC, want: false},
 		{name: "exact quoted match", ifNoneMatch: etagABC, etag: etagABC, want: true},
 		{name: "exact quoted mismatch", ifNoneMatch: etagABC, etag: etagDEF, want: false},
@@ -108,7 +111,7 @@ func TestETagMatches(t *testing.T) {
 		{name: "list with whitespace", ifNoneMatch: ` "abc" , "def" `, etag: etagDEF, want: true},
 		{name: "unquoted candidate", ifNoneMatch: `abc`, etag: etagABC, want: true},
 		{name: "trailing comma", ifNoneMatch: `"abc",`, etag: etagABC, want: true},
-		{name: "comma-only header and empty etag", ifNoneMatch: ",,", etag: `""`, want: true},
+		{name: "comma-only header and empty etag", ifNoneMatch: ",,", etag: `""`, want: false},
 		{name: "comma-only header", ifNoneMatch: ",,", etag: etagABC, want: false},
 		{name: "weak etag exact", ifNoneMatch: etagWeakABC, etag: etagWeakABC, want: true},
 		{name: "weak etag is not the strong etag", ifNoneMatch: etagWeakABC, etag: etagABC, want: false},
@@ -174,4 +177,236 @@ func TestCacheHeadersMarksAuthenticatedResponsesPrivate(t *testing.T) {
 	if strings.Contains(got, "public") {
 		t.Fatalf("Cache-Control = %q, must not allow shared caching", got)
 	}
+}
+
+func TestCacheHeadersBypassesBufferingWhenHandlerSetsETag(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(CacheHeaders())
+	const precomputed = `"precomputed-etag"`
+	payload := strings.Repeat("a", 128<<10)
+	r.POST("/v1/embeddings", func(c *gin.Context) {
+		c.Header(headerETag, precomputed)
+		c.Header(headerCacheControl, cacheControlValue)
+		c.Data(http.StatusOK, "application/json; charset=utf-8", []byte(payload))
+	})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", http.NoBody)
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	if got := w.Header().Get(headerETag); got != precomputed {
+		t.Fatalf("ETag = %q, want %q", got, precomputed)
+	}
+	if got := w.Header().Get(headerCacheControl); got != cacheControlValue {
+		t.Fatalf("Cache-Control = %q, want %q", got, cacheControlValue)
+	}
+	if got := w.Header().Get("Content-Type"); !strings.Contains(got, "application/json") {
+		t.Fatalf("Content-Type = %q, want application/json", got)
+	}
+	if w.Body.Len() != len(payload) {
+		t.Fatalf("body len = %d, want %d", w.Body.Len(), len(payload))
+	}
+}
+
+func TestCacheHeadersHandlesPreSet304WithoutWritingBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(CacheHeaders())
+	const precomputed = `"precomputed-etag"`
+	r.POST("/v1/embeddings", func(c *gin.Context) {
+		c.Header(headerETag, precomputed)
+		c.Header(headerCacheControl, cacheControlValue)
+		c.Status(http.StatusNotModified)
+		c.Writer.WriteHeaderNow()
+	})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", http.NoBody)
+	req.Header.Set(headerIfNoneMatch, precomputed)
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusNotModified {
+		t.Fatalf("status = %d, want 304", w.Code)
+	}
+	if w.Body.Len() != 0 {
+		t.Fatalf("body len = %d, want 0", w.Body.Len())
+	}
+	if got := w.Header().Get(headerETag); got != precomputed {
+		t.Fatalf("ETag = %q, want %q", got, precomputed)
+	}
+}
+
+func TestCacheHeadersStreamsFallbackResponsesAboveCap(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(CacheHeaders())
+	payload := strings.Repeat("x", (64<<10)+1024)
+	r.GET("/info", func(c *gin.Context) {
+		c.Data(http.StatusOK, "application/json; charset=utf-8", []byte(payload))
+	})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/info", http.NoBody)
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	if got := w.Header().Get(headerCacheControl); got != cacheControlValue {
+		t.Fatalf("Cache-Control = %q, want %q", got, cacheControlValue)
+	}
+	if got := w.Header().Get(headerETag); got != "" {
+		t.Fatalf("ETag = %q, want empty on >64KiB fallback overflow", got)
+	}
+	if w.Body.String() != payload {
+		t.Fatalf("body length = %d, want %d with intact payload", w.Body.Len(), len(payload))
+	}
+}
+
+func TestCacheHeadersExactCapAndMultiChunkOverflow(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("exact_64KiB_keeps_etag", func(t *testing.T) {
+		r := gin.New()
+		r.Use(CacheHeaders())
+		payload := strings.Repeat("b", maxBufferedETagBytes)
+		r.GET("/info", func(c *gin.Context) {
+			c.Data(http.StatusOK, "application/json", []byte(payload))
+		})
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/info", http.NoBody))
+		if w.Code != http.StatusOK || w.Header().Get(headerETag) == "" {
+			t.Fatalf("status=%d ETag=%q, want 200 with ETag at exact cap", w.Code, w.Header().Get(headerETag))
+		}
+		if w.Body.Len() != len(payload) {
+			t.Fatalf("body len = %d, want %d", w.Body.Len(), len(payload))
+		}
+	})
+
+	t.Run("multi_chunk_crossing_64KiB_streams_intact", func(t *testing.T) {
+		r := gin.New()
+		r.Use(CacheHeaders())
+		chunk1 := strings.Repeat("c", 40<<10)
+		chunk2 := strings.Repeat("d", 40<<10)
+		r.GET("/info", func(c *gin.Context) {
+			c.Header("Content-Type", "application/json")
+			_, _ = c.Writer.WriteString(chunk1)
+			_, _ = c.Writer.WriteString(chunk2)
+		})
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/info", http.NoBody))
+		if w.Code != http.StatusOK || w.Header().Get(headerETag) != "" {
+			t.Fatalf("status=%d ETag=%q, want 200 without ETag on overflow", w.Code, w.Header().Get(headerETag))
+		}
+		if w.Header().Get(headerCacheControl) != cacheControlValue {
+			t.Fatalf("Cache-Control = %q, want %q", w.Header().Get(headerCacheControl), cacheControlValue)
+		}
+		if got := w.Body.String(); got != chunk1+chunk2 {
+			t.Fatalf("body len = %d, want %d with intact chunks", len(got), len(chunk1)+len(chunk2))
+		}
+	})
+}
+
+func TestCacheHeadersRestoresWriterOnPanic(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		defer func() {
+			if recover() != nil {
+				c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "recovered"})
+			}
+		}()
+		c.Next()
+	})
+	r.Use(CacheHeaders())
+	r.GET("/info", func(c *gin.Context) {
+		_, _ = c.Writer.WriteString(`{"partial":`)
+		panic("boom")
+	})
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/info", http.NoBody))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", w.Code)
+	}
+	if got := w.Body.String(); got != `{"error":"recovered"}` {
+		t.Fatalf("body = %q, want clean 500 JSON without pre-panic buffered bytes", got)
+	}
+}
+
+type discardResponseWriter struct {
+	header http.Header
+	status int
+}
+
+func (d *discardResponseWriter) Header() http.Header         { return d.header }
+func (d *discardResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (d *discardResponseWriter) WriteHeader(code int)        { d.status = code }
+
+type legacyUnboundedBufferWriter struct {
+	gin.ResponseWriter
+	body bytes.Buffer
+}
+
+func (w *legacyUnboundedBufferWriter) Write(p []byte) (int, error) { return w.body.Write(p) }
+
+func BenchmarkCacheHeadersEmbeddings128x1024(b *testing.B) {
+	gin.SetMode(gin.ReleaseMode)
+	payload := []byte(strings.Repeat("0.0123456789,", 128*1024))
+	inputs := make([]string, 128)
+	for i := range inputs {
+		inputs[i] = strings.Repeat("legal-clause-", 4)
+	}
+
+	b.Run("LegacyBufferedResponseSHA256", func(b *testing.B) {
+		r := gin.New()
+		r.Use(func(c *gin.Context) {
+			orig := c.Writer
+			buf := &legacyUnboundedBufferWriter{ResponseWriter: orig}
+			c.Writer = buf
+			c.Next()
+			c.Writer = orig
+			body := buf.body.Bytes()
+			orig.Header().Set(headerETag, responseETag(body))
+			orig.Header().Set(headerCacheControl, cacheControlValue)
+			orig.WriteHeader(http.StatusOK)
+			_, _ = orig.Write(body)
+		})
+		r.POST("/v1/embeddings", func(c *gin.Context) {
+			_, _ = c.Writer.Write(payload)
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", http.NoBody)
+		w := &discardResponseWriter{header: make(http.Header, 8)}
+		b.ReportAllocs()
+		b.SetBytes(int64(len(payload)))
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			clear(w.header)
+			r.ServeHTTP(w, req)
+		}
+	})
+
+	b.Run("PreSetDeterministicETagStream", func(b *testing.B) {
+		r := gin.New()
+		r.Use(CacheHeaders())
+		r.POST("/v1/embeddings", func(c *gin.Context) {
+			etag := handlers.EmbeddingsETag("deepvk/USER-bge-m3", "embed:cache:v2", 1024, "float", inputs)
+			c.Header(headerETag, etag)
+			c.Header(headerCacheControl, cacheControlValue)
+			c.Data(http.StatusOK, "application/json", payload)
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", http.NoBody)
+		w := &discardResponseWriter{header: make(http.Header, 8)}
+		b.ReportAllocs()
+		b.SetBytes(int64(len(payload)))
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			clear(w.header)
+			r.ServeHTTP(w, req)
+		}
+	})
 }

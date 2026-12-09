@@ -447,6 +447,47 @@ func mountCacheRoutes(r *gin.Engine, cacheHandler *handlers.CacheHandler) {
 	r.POST("/v1/cache/delete", middleware.LimitRequestBody(), cacheHandler.Delete)
 }
 
+type serviceRoutesConfig struct {
+	buildInfo           buildinfo.Info
+	runtimeHealth       *handlers.RuntimeHealth
+	lifecycleState      *lifecycle.State
+	metrics             *observability.Metrics
+	traces              *observability.TraceStore
+	healthHandler       gin.HandlerFunc
+	warmupHandler       *handlers.WarmupHandler
+	cacheHandler        *handlers.CacheHandler
+	embedHandler        *handlers.EmbeddingsHandler
+	v1BatchHandler      *handlers.V1BatchHandler
+	batchHandler        *handlers.BatchHandler
+	userRateLimit       gin.HandlerFunc
+	maxInFlightCapacity int64
+	queueEnabled        bool
+	queueConfig         queueRoutesConfig
+}
+
+func mountServiceRoutes(r *gin.Engine, cfg serviceRoutesConfig) func() {
+	r.GET("/live", handlers.NewLiveHandler())
+	r.GET("/ready", handlers.NewReadyHandler(cfg.lifecycleState))
+	r.GET("/version", handlers.NewVersionHandler(cfg.buildInfo))
+	r.GET("/info", handlers.NewInfoHandler(cfg.buildInfo, cfg.runtimeHealth, cfg.lifecycleState))
+	r.GET("/openapi.json", handlers.NewOpenAPIHandler())
+	r.GET("/docs", handlers.NewDocsHandler())
+	r.GET("/metrics", cfg.metrics.Handler())
+	r.GET("/v1/traces", cfg.traces.Handler())
+	r.GET("/warmup", cfg.warmupHandler.Status)
+	r.POST("/warmup", cfg.warmupHandler.Trigger)
+	mountCacheRoutes(r, cfg.cacheHandler)
+
+	stopQueue := func() {}
+	if cfg.queueEnabled {
+		stopQueue = mountQueueRoutes(r, cfg.queueConfig)
+	}
+	r.GET("/health", cfg.healthHandler)
+	r.GET("/v1/healthcheck", cfg.healthHandler)
+	mountEmbeddingRoutes(r, cfg.userRateLimit, cfg.lifecycleState, cfg.maxInFlightCapacity, cfg.embedHandler, cfg.v1BatchHandler, cfg.batchHandler)
+	return stopQueue
+}
+
 func mountEmbeddingRoutes(
 	r *gin.Engine,
 	userRateLimit gin.HandlerFunc,
@@ -541,6 +582,7 @@ func run() error {
 	}
 	maxInFlightCapacity := int64(maxInFlight)
 
+	metrics := observability.NewMetrics()
 	teiClient := embed.NewTEIClient(teiURL, modelID, httpClient)
 	// M055-ucu1jl Phase 1b (Issue #9): opt-in cross-request coalescing.
 	// When FD_COALESCE_ENABLED=true, wrap the TEI client in CoalescingEmbedder
@@ -549,7 +591,11 @@ func run() error {
 	embeddingClient := embed.Embedder(teiClient)
 	if envutil.BoolOrDefault("FD_COALESCE_ENABLED", false) {
 		coWindow := envutil.DurationOrDefault("FD_COALESCE_WINDOW_MS", 5*time.Millisecond)
-		co := embed.NewCoalescingEmbedder(embeddingClient, coWindow)
+		co := embed.NewCoalescingEmbedderWithObservers(embeddingClient, coWindow, embed.CoalesceObservers{
+			OnBatchFlush: func(_, rawInputs, uniqueInputs int) {
+				metrics.ObserveCoalesceBatch(rawInputs, uniqueInputs)
+			},
+		})
 		defer co.Close()
 		embeddingClient = co
 		logger.Info("embedding coalescing enabled", "window_ms", coWindow.Milliseconds())
@@ -569,11 +615,6 @@ func run() error {
 	// (500 internal_error) instead of gin.Recovery's default plain-text
 	// 500. Without this, T-E-15 fails — panic-induced 500s would leak
 	// server internals and lack the code/type envelope.
-	metrics := observability.NewMetrics()
-	// M052-mmf99p Phase 0: per-stage TEI observability hooks. Observers are
-	// nil-tolerant inside TEIClient (nil fields = no-op), so we install
-	// unconditionally here. Wiring after metrics declaration so the
-	// Observe* methods are guaranteed available.
 	teiClient.WithObservers(embed.Observers{
 		ObserveDuration:  metrics.ObserveTEIRequestDuration,
 		ObserveError:     metrics.IncTEIError,
@@ -598,6 +639,7 @@ func run() error {
 	r.NoMethod(handlers.MethodNotAllowedMiddleware())
 
 	embedHandler := handlers.NewEmbeddingsHandler(embeddingClient, tiered, modelID, logger)
+	embedHandler.SetCacheNamespace(valkeyOptions.Namespace.String())
 	batchHandler := handlers.NewBatchHandler(embeddingClient, tiered, modelID, logger)
 	v1BatchHandler := handlers.NewV1BatchHandler(embeddingClient, tiered, logger)
 	cacheHandler := handlers.NewCacheHandler(tiered)
@@ -630,27 +672,16 @@ func run() error {
 		maxInFlightCapacity: maxInFlightCapacity,
 		logger:              logger,
 	})
-	r.GET("/live", handlers.NewLiveHandler())
-	r.GET("/ready", handlers.NewReadyHandler(lifecycleState))
-	r.GET("/version", handlers.NewVersionHandler(buildInfo))
-	r.GET("/info", handlers.NewInfoHandler(buildInfo, runtimeHealth, lifecycleState))
-	r.GET("/openapi.json", handlers.NewOpenAPIHandler())
-	r.GET("/docs", handlers.NewDocsHandler())
 	warmupHandler := handlers.NewWarmupHandler(lifecycleState, embeddingClient, defaultWarmupTimeout)
-	r.GET("/metrics", metrics.Handler())
-	r.GET("/v1/traces", traces.Handler())
-	r.GET("/warmup", warmupHandler.Status)
-	r.POST("/warmup", warmupHandler.Trigger)
-	mountCacheRoutes(r, cacheHandler)
-
 	userRateLimit := middleware.UserRateLimitFromEnv()
-
-	if envutil.BoolOrDefault("FD_QUEUE_ENABLED", false) {
+	queueEnabled := envutil.BoolOrDefault("FD_QUEUE_ENABLED", false)
+	var queueCfg queueRoutesConfig
+	if queueEnabled {
 		limits, err := queueConfigLimitsFromEnv()
 		if err != nil {
 			return err
 		}
-		stopQueue := mountQueueRoutes(r, queueRoutesConfig{
+		queueCfg = queueRoutesConfig{
 			queueLimits:     limits,
 			modelID:         modelID,
 			embeddingClient: embeddingClient,
@@ -659,14 +690,28 @@ func run() error {
 			userRateLimit:   userRateLimit,
 			metrics:         metrics,
 			logger:          logger,
-		})
-		defer stopQueue()
+		}
 	} else {
 		logger.Info("queue disabled (set FD_QUEUE_ENABLED=true to enable)")
 	}
-	r.GET("/health", healthHandler)
-	r.GET("/v1/healthcheck", healthHandler)
-	mountEmbeddingRoutes(r, userRateLimit, lifecycleState, maxInFlightCapacity, embedHandler, v1BatchHandler, batchHandler)
+	stopQueue := mountServiceRoutes(r, serviceRoutesConfig{
+		buildInfo:           buildInfo,
+		runtimeHealth:       runtimeHealth,
+		lifecycleState:      lifecycleState,
+		metrics:             metrics,
+		traces:              traces,
+		healthHandler:       healthHandler,
+		warmupHandler:       warmupHandler,
+		cacheHandler:        cacheHandler,
+		embedHandler:        embedHandler,
+		v1BatchHandler:      v1BatchHandler,
+		batchHandler:        batchHandler,
+		userRateLimit:       userRateLimit,
+		maxInFlightCapacity: maxInFlightCapacity,
+		queueEnabled:        queueEnabled,
+		queueConfig:         queueCfg,
+	})
+	defer stopQueue()
 
 	addr := bindHost + ":" + port
 	srv := newHTTPServer(addr, r)

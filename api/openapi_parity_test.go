@@ -1,0 +1,157 @@
+package main
+
+import (
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"fd-api/buildinfo"
+	"fd-api/cache"
+	"fd-api/handlers"
+	"fd-api/lifecycle"
+	"fd-api/middleware"
+	"fd-api/observability"
+	"fd-api/openapi"
+
+	"github.com/gin-gonic/gin"
+)
+
+var ginParamPattern = regexp.MustCompile(`:([A-Za-z0-9_]+)`)
+
+func normalizeGinPathToOpenAPI(path string) string {
+	return ginParamPattern.ReplaceAllString(path, `{$1}`)
+}
+
+func TestOpenAPIRouteAndSecurityParity(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r, stopQueue := newParityRouter()
+	defer stopQueue()
+
+	liveRoutes := make(map[string]string)
+	for _, rt := range r.Routes() {
+		key := strings.ToUpper(rt.Method) + " " + normalizeGinPathToOpenAPI(rt.Path)
+		liveRoutes[key] = rt.Path
+	}
+
+	specOps := collectOpenAPIOps(t, openapi.Spec())
+	for key := range liveRoutes {
+		if _, ok := specOps[key]; !ok {
+			t.Errorf("live Gin route %q is missing from openapi.json", key)
+		}
+	}
+	for key := range specOps {
+		if _, ok := liveRoutes[key]; !ok {
+			t.Errorf("documented OpenAPI operation %q is not registered on Gin router", key)
+		}
+	}
+
+	assertOpenAPIAuthParity(t, r.Routes(), liveRoutes, specOps)
+}
+
+func newParityRouter() (r *gin.Engine, stop func()) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	state := lifecycle.NewState()
+	info := buildinfo.New(buildinfo.Info{Version: "2.0.0", Model: lifecycleTestModel})
+	metrics := observability.NewMetrics()
+	traces := observability.NewTraceStore(16, true)
+	tiered := cache.NewTieredCache(nil, nil, time.Second)
+	emb := staticLifecycleEmbedder()
+
+	r = gin.New()
+	stop = mountServiceRoutes(r, serviceRoutesConfig{
+		buildInfo:           info,
+		runtimeHealth:       &handlers.RuntimeHealth{Backend: "tei", Model: lifecycleTestModel, Dimensions: 1024},
+		lifecycleState:      state,
+		metrics:             metrics,
+		traces:              traces,
+		healthHandler:       handlers.NewHealthHandlerWithState(&handlers.RuntimeHealth{Backend: "tei"}, state),
+		warmupHandler:       handlers.NewWarmupHandler(state, emb, time.Second),
+		cacheHandler:        handlers.NewCacheHandler(tiered),
+		embedHandler:        handlers.NewEmbeddingsHandler(emb, tiered, lifecycleTestModel, logger),
+		v1BatchHandler:      handlers.NewV1BatchHandler(emb, tiered, logger),
+		batchHandler:        handlers.NewBatchHandler(emb, tiered, lifecycleTestModel, logger),
+		userRateLimit:       middleware.UserRateLimitFromEnv(),
+		maxInFlightCapacity: 0,
+		queueEnabled:        true,
+		queueConfig: queueRoutesConfig{
+			queueLimits: queueLimits{
+				queueCap:         8,
+				resultMaxBytes:   1 << 20,
+				resultMaxEntries: 16,
+				batchMaxSize:     32,
+				batchWindow:      time.Millisecond,
+			},
+			modelID:         lifecycleTestModel,
+			embeddingClient: emb,
+			cache:           tiered,
+			lifecycleState:  state,
+			userRateLimit:   middleware.UserRateLimitFromEnv(),
+			metrics:         metrics,
+			logger:          logger,
+		},
+	})
+	return r, stop
+}
+
+func collectOpenAPIOps(t *testing.T, spec map[string]any) map[string]map[string]any {
+	t.Helper()
+	pathsMap, ok := spec["paths"].(map[string]any)
+	if !ok {
+		t.Fatal("openapi paths missing or invalid")
+	}
+	ops := make(map[string]map[string]any)
+	for path, rawItem := range pathsMap {
+		item, ok := rawItem.(map[string]any)
+		if !ok {
+			t.Fatalf("path %s is not an object", path)
+		}
+		for method, rawOp := range item {
+			upper := strings.ToUpper(method)
+			switch upper {
+			case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+				op, ok := rawOp.(map[string]any)
+				if !ok {
+					t.Fatalf("operation %s %s is not an object", upper, path)
+				}
+				ops[upper+" "+path] = op
+			}
+		}
+	}
+	return ops
+}
+
+func assertOpenAPIAuthParity(t *testing.T, routes gin.RoutesInfo, liveRoutes map[string]string, specOps map[string]map[string]any) {
+	t.Helper()
+	authProbe := gin.New()
+	authProbe.Use(middleware.APIKeyAuth("parity-test-secret"))
+	for _, rt := range routes {
+		authProbe.Handle(rt.Method, rt.Path, func(c *gin.Context) {
+			c.Status(http.StatusOK)
+		})
+	}
+	for key, ginPath := range liveRoutes {
+		op, ok := specOps[key]
+		if !ok {
+			continue
+		}
+		parts := strings.SplitN(key, " ", 2)
+		samplePath := strings.ReplaceAll(ginPath, ":id", "sample-id")
+		w := httptest.NewRecorder()
+		authProbe.ServeHTTP(w, httptest.NewRequest(parts[0], samplePath, http.NoBody))
+
+		sec, hasSec := op["security"]
+		list, isSlice := sec.([]any)
+		hasEmptySec := hasSec && isSlice && len(list) == 0
+		if w.Code == http.StatusOK && !hasEmptySec {
+			t.Errorf("public route %q must declare security: [] in openapi.json, got %#v", key, sec)
+		}
+		if w.Code != http.StatusOK && hasEmptySec {
+			t.Errorf("protected route %q must not declare empty security: [] in openapi.json", key)
+		}
+	}
+}

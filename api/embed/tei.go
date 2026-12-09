@@ -3,10 +3,13 @@ package embed
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"strings"
@@ -17,6 +20,9 @@ import (
 const (
 	expectedTEIEmbeddingDim  = 1024
 	maxTEIResponseDrainBytes = 64 << 10
+	maxTEIResponseBytes      = 16 << 20
+	maxTEIBase64Len          = 64 << 10
+	float32ExpMask           = 0x7f800000
 
 	teiErrReasonTimeout       = "timeout"
 	teiErrReasonHTTPError     = "http_error"
@@ -98,9 +104,10 @@ func NewTEIClient(baseURL, modelID string, client *http.Client) *TEIClient {
 
 // TEI OpenAI-compatible request
 type teiRequest struct {
-	Input    any    `json:"input"` // string OR []string (OpenAI spec)
-	Model    string `json:"model"`
-	Truncate bool   `json:"truncate"`
+	Input          any    `json:"input"` // string OR []string (OpenAI spec)
+	Model          string `json:"model"`
+	EncodingFormat string `json:"encoding_format,omitempty"`
+	Truncate       bool   `json:"truncate"`
 }
 
 // TEI OpenAI-compatible response — NESTED structure (data[0].embedding)
@@ -112,7 +119,7 @@ type teiResponse struct {
 }
 
 type teiEmbeddingObj struct {
-	Embedding []float32 `json:"embedding"`
+	Embedding json.RawMessage `json:"embedding"`
 }
 
 // Embed sends texts to TEI's OpenAI-compatible embeddings endpoint and
@@ -134,9 +141,10 @@ func (c *TEIClient) Embed(ctx context.Context, texts []string) ([][]float32, err
 	// raised maxBatchSize from 32 to 128, which made the per-item
 	// chunking in the handler start sending multi-element chunks.
 	reqBody := teiRequest{
-		Input:    texts, // marshal as JSON []string when slice, single string when len==1
-		Model:    c.modelID,
-		Truncate: true,
+		Input:          texts, // marshal as JSON []string when slice, single string when len==1
+		Model:          c.modelID,
+		EncodingFormat: EncodingFormatBase64,
+		Truncate:       true,
 	}
 
 	jsonBody, err := json.Marshal(reqBody)
@@ -212,12 +220,10 @@ func (c *TEIClient) doEmbedRequest(ctx context.Context, jsonBody []byte, expecte
 }
 
 func decodeTEIEmbeddings(body io.Reader, expectedCount int) ([][]float32, error) {
-	data := make([]teiEmbeddingObj, expectedCount)
-	for i := range data {
-		data[i].Embedding = make([]float32, 0, expectedTEIEmbeddingDim)
+	result := teiResponse{
+		Data: make([]teiEmbeddingObj, 0, expectedCount),
 	}
-	result := teiResponse{Data: data[:0]}
-	if err := json.NewDecoder(body).Decode(&result); err != nil {
+	if err := json.NewDecoder(io.LimitReader(body, maxTEIResponseBytes)).Decode(&result); err != nil {
 		return nil, fmt.Errorf("decode error: %w", err)
 	}
 
@@ -229,14 +235,84 @@ func decodeTEIEmbeddings(body io.Reader, expectedCount int) ([][]float32, error)
 	}
 
 	embeddings := make([][]float32, len(result.Data))
+	scratch := make([]byte, expectedTEIEmbeddingDim*4+4)
 	for i, d := range result.Data {
-		if len(d.Embedding) != expectedTEIEmbeddingDim {
-			return nil, fmt.Errorf("TEI returned wrong dimension at index %d: expected %d, got %d", i, expectedTEIEmbeddingDim, len(d.Embedding))
+		vec, err := decodeTEIVector(i, d.Embedding, &scratch)
+		if err != nil {
+			return nil, err
 		}
-		embeddings[i] = d.Embedding
+		embeddings[i] = vec
 	}
 
 	return embeddings, nil
+}
+
+func decodeTEIVector(idx int, raw json.RawMessage, scratch *[]byte) ([]float32, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("decode error: missing embedding at index %d", idx)
+	}
+	switch trimmed[0] {
+	case '"':
+		return decodeTEIBase64Vector(idx, trimmed, scratch)
+	case '[':
+		return decodeTEIFloatVector(idx, trimmed)
+	default:
+		return nil, fmt.Errorf("decode error: unexpected embedding token at index %d", idx)
+	}
+}
+
+func decodeTEIBase64Vector(idx int, trimmed []byte, scratch *[]byte) ([]float32, error) {
+	if len(trimmed) < 2 || trimmed[len(trimmed)-1] != '"' {
+		return nil, fmt.Errorf("decode error: unterminated base64 string at index %d", idx)
+	}
+	src := trimmed[1 : len(trimmed)-1]
+	if bytes.IndexByte(src, '\\') >= 0 {
+		var unescaped string
+		if err := json.Unmarshal(trimmed, &unescaped); err != nil {
+			return nil, fmt.Errorf("decode error: %w", err)
+		}
+		src = []byte(unescaped)
+	}
+	if len(src) > maxTEIBase64Len {
+		return nil, fmt.Errorf("decode error: base64 payload exceeds limit at index %d", idx)
+	}
+	if needed := base64.StdEncoding.DecodedLen(len(src)); needed > len(*scratch) {
+		*scratch = make([]byte, needed)
+	}
+	n, err := base64.StdEncoding.Decode(*scratch, src)
+	if err != nil {
+		return nil, fmt.Errorf("decode error: invalid base64 at index %d: %w", idx, err)
+	}
+	if n%4 != 0 {
+		return nil, fmt.Errorf("decode error: invalid float32 byte length %d at index %d", n, idx)
+	}
+	dim := n / 4
+	if dim != expectedTEIEmbeddingDim {
+		return nil, fmt.Errorf("TEI returned wrong dimension at index %d: expected %d, got %d", idx, expectedTEIEmbeddingDim, dim)
+	}
+
+	buf := (*scratch)[:n]
+	vec := make([]float32, expectedTEIEmbeddingDim)
+	for j := range vec {
+		bits := binary.LittleEndian.Uint32(buf[j*4 : j*4+4])
+		if bits&float32ExpMask == float32ExpMask {
+			return nil, fmt.Errorf("decode error: non-finite float32 value at index %d[%d]", idx, j)
+		}
+		vec[j] = math.Float32frombits(bits)
+	}
+	return vec, nil
+}
+
+func decodeTEIFloatVector(idx int, trimmed []byte) ([]float32, error) {
+	vec := make([]float32, 0, expectedTEIEmbeddingDim)
+	if err := json.Unmarshal(trimmed, &vec); err != nil {
+		return nil, fmt.Errorf("decode error: %w", err)
+	}
+	if len(vec) != expectedTEIEmbeddingDim {
+		return nil, fmt.Errorf("TEI returned wrong dimension at index %d: expected %d, got %d", idx, expectedTEIEmbeddingDim, len(vec))
+	}
+	return vec, nil
 }
 
 func isRetriableTEIStatus(status int) bool {
