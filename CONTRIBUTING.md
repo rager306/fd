@@ -18,7 +18,7 @@ Prerequisites: Go 1.26+ (the module `api/` declares `go 1.26`), Docker with Comp
 git clone https://github.com/rager306/fd.git
 cd fd
 cp .env.example .env          # set FD_API_KEY to a local random value
-docker compose up -d          # fd_api + fd_tei + fd_redis
+docker compose up -d          # fd_api + fd_tei + fd_valkey
 ```
 
 The API listens on `http://localhost:8000`. Protected routes need `Authorization: Bearer <FD_API_KEY>`; `/live`, `/ready`, `/health`, `/v1/healthcheck`, `/openapi.json`, and `/docs` stay public. TEI loads a BERT model on CPU at first start and can take minutes under load; the API's warmup recovery loop handles that — no manual restart needed.

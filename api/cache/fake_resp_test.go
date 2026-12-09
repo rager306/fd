@@ -25,7 +25,7 @@ const (
 )
 
 // fakeRESPServer is a minimal stdlib TCP RESP2 server for wire-level unit tests
-// of RedisCache and TieredCache (MGET chunking, fail-fast partial hits,
+// of ValkeyCache and TieredCache (MGET chunking, fail-fast partial hits,
 // pipelined SetMany, dual-dim Delete, and transport-error cooldown).
 type fakeRESPServer struct {
 	ln net.Listener

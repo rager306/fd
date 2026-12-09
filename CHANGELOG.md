@@ -9,12 +9,18 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Fixed
 
+- Bound the `api` service port in `docker-compose.yaml` to loopback (`127.0.0.1:8000:8000`) so all three Compose-published endpoints (`api:8000`, `tei:30080`, `valkey:6379`) stay reachable only from the local host.
 - Enforced `middleware.LimitRequestBody()` on `POST /v1/cache/delete` and mapped `*http.MaxBytesError` to `413 payload_too_large` in `CacheHandler.Delete`, closing the body-limit gap on cache invalidation routes.
-- Upgraded `github.com/redis/go-redis/v9` from `v9.23.0` to `v9.24.1` and migrated `RedisCache.FlushNamespace` and `RedisCache.Size` scan loops from deprecated `ScanIterator.Next`/`Val` to Go 1.23 native `ScanIterator.Vals(ctx)`.
+- Upgraded `github.com/redis/go-redis/v9` from `v9.23.0` to `v9.24.1` and migrated L2 `FlushNamespace` and `Size` scan loops from deprecated `ScanIterator.Next`/`Val` to Go 1.23 native `ScanIterator.Vals(ctx)`.
 - Updated `.golangci.yml` to valid `golangci-lint` v2 schema (`linters.exclusions.rules` for `goconst` on `_test.go` and `errorlint` boolean keys, dropping the obsolete `gosec.exclusions` block so `G107`/`G304` remain enforced via per-call `//nolint:gosec`) verified via `golangci-lint config verify`.
 - Fixed `api/Dockerfile.tests` (with `api/Dockerfile.tests.dockerignore` so root `*_test.go` files stay in the test context) to run `go test -v -tags=go_json -short -count=1 ./...` directly on `golang:1.27.4-alpine` instead of invoking `go` inside a bare `alpine` runtime stage without the Go toolchain.
 
 ### Changed
+
+- **Migrated L2 cache stack and symbols from Redis Stack to Valkey 8.1.**
+  - Replaced `redis/redis-stack:latest` (`redis` service, `fd_redis` container, `redis_data` volume) with `valkey/valkey:8.1-alpine` (`valkey` service, `fd_valkey` container, `valkey_data` volume, `valkey-server`, `valkey-cli ping`) across `docker-compose.yaml` and `docker-compose.override.yaml` (keeping `127.0.0.1:6379:6379` loopback binding).
+  - Renamed L2 Go symbols and files (`api/cache/valkey.go`, `ValkeyCache`, `ValkeyCacheOptionsFromEnv`, `ValkeySizeRefresher`, `TieredCache.ValkeySize`, `Metrics.SetValkeyCacheSizeObserver`, `DependencyChecks.Valkey`, and `/health` JSON `dependencies.valkey`) while continuing to speak RESP via `github.com/redis/go-redis/v9` with zero `go.mod`/`go.sum` changes.
+  - Switched primary L2 environment variables to `VALKEY_HOST` (default `valkey:6379`), `VALKEY_POOL_SIZE`, `VALKEY_CACHE_TTL`, `VALKEY_CACHE_NO_EXPIRE`, `VALKEY_CACHE_KEY_FASTPATH`, and Compose `VALKEY_MAXMEMORY`/`VALKEY_MAXMEMORY_POLICY`/`VALKEY_RDB_SAVE`/`VALKEY_AOF_ENABLED` while preserving automatic fallback to legacy `REDIS_*` names when the corresponding `VALKEY_*` variable is unset. **Upgrade note:** callers inspecting `/health` `dependencies.redis` should update to `dependencies.valkey`, and operators who want to keep cached entries across the Compose volume rename (`redis_data` → `valkey_data`) can migrate the volume or allow cold refill.
 
 - **Async L2 cache size metrics, `UNLINK` flush, concurrent `/health` probes, `165s` `WriteTimeout`, `-tags=go_json`, and Compose hardening.**
   - Replaced synchronous scrape-time Redis `SCAN` in `/metrics` with a single-goroutine background `cache.RedisSizeRefresher` (immediate async startup scan, 30s interval, 5s per-scan timeout, flush-epoch guard discarding stale pre-flush scans, and warning/retention on errors), and switched `RedisCache.FlushNamespace` from blocking `DEL` to non-blocking `UNLINK`.

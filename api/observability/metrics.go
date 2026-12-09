@@ -52,12 +52,12 @@ type Metrics struct {
 	queueBatchSize       prometheus.Histogram
 	queueProcessDuration prometheus.Histogram
 
-	runtimeMu        sync.RWMutex
-	runtimeState     *lifecycle.State
-	runtimeCapacity  int64
-	localCacheSizeFn func() int
-	redisCacheSizeFn func() int
-	queueDepthFn     func() int
+	runtimeMu         sync.RWMutex
+	runtimeState      *lifecycle.State
+	runtimeCapacity   int64
+	localCacheSizeFn  func() int
+	valkeyCacheSizeFn func() int
+	queueDepthFn      func() int
 }
 
 // NewMetrics creates an isolated Prometheus registry with fd collectors.
@@ -282,13 +282,13 @@ func (m *Metrics) SetRuntimeObservers(state *lifecycle.State, capacity int64, lo
 	m.localCacheSizeFn = localCacheSizeFn
 }
 
-// SetRedisCacheSizeObserver registers a callback returning the cached L2 Redis
-// namespace size. Called from observeRuntimeGauges at scrape cadence; the
-// callback must be cheap and non-blocking. Safe to leave nil.
-func (m *Metrics) SetRedisCacheSizeObserver(fn func() int) {
+// SetValkeyCacheSizeObserver registers a callback returning the cached L2
+// Valkey namespace size. Called from observeRuntimeGauges at scrape cadence;
+// the callback must be cheap and non-blocking. Safe to leave nil.
+func (m *Metrics) SetValkeyCacheSizeObserver(fn func() int) {
 	m.runtimeMu.Lock()
 	defer m.runtimeMu.Unlock()
-	m.redisCacheSizeFn = fn
+	m.valkeyCacheSizeFn = fn
 }
 
 // SetQueueDepthObserver registers a callback returning the current buffered
@@ -309,7 +309,7 @@ func (m *Metrics) observeRuntimeGauges() {
 	state := m.runtimeState
 	capacity := m.runtimeCapacity
 	localCacheSizeFn := m.localCacheSizeFn
-	redisCacheSizeFn := m.redisCacheSizeFn
+	valkeyCacheSizeFn := m.valkeyCacheSizeFn
 	queueDepthFn := m.queueDepthFn
 	m.runtimeMu.RUnlock()
 	if state != nil {
@@ -327,8 +327,8 @@ func (m *Metrics) observeRuntimeGauges() {
 		m.cacheEntries.WithLabelValues("l1").Set(0)
 		m.cacheMemoryBytes.WithLabelValues("l1").Set(0)
 	}
-	if redisCacheSizeFn != nil {
-		n := redisCacheSizeFn()
+	if valkeyCacheSizeFn != nil {
+		n := valkeyCacheSizeFn()
 		m.cacheEntries.WithLabelValues("l2").Set(float64(n))
 		m.cacheMemoryBytes.WithLabelValues("l2").Set(float64(n) * approxEmbeddingBytes)
 	}

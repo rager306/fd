@@ -1,4 +1,4 @@
-// Package cache provides an in-memory LRU cache used as the L1 layer of fd's two-tier embedding cache (L1 memory + L2 Redis).
+// Package cache provides an in-memory LRU cache used as the L1 layer of fd's two-tier embedding cache (L1 memory + L2 Valkey).
 package cache
 
 import (
@@ -19,7 +19,7 @@ type l1Entry struct {
 }
 
 // LocalCache is an in-memory TTL-aware cache used as fd's L1 layer
-// (Redis is the L2). It is goroutine-safe.
+// (Valkey is the L2). It is goroutine-safe.
 //
 // Entries are keyed by fixed-size 32-byte SHA-256 text digests mapped to
 // immutable embedding vectors, and kept in least-recently-used order: Get and

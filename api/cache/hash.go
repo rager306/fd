@@ -28,7 +28,7 @@ var sha256ScratchPool = sync.Pool{
 }
 
 // TextDigest returns the SHA-256 digest of text used as the fixed-size key for
-// L1 cache entries and canonical Redis cache keys.
+// L1 cache entries and canonical Valkey cache keys.
 func TextDigest(text string) [32]byte {
 	if len(text) <= smallDigestTextLimit {
 		return sha256.Sum256([]byte(text))
@@ -59,7 +59,7 @@ func shortHashDigest(digest [32]byte) string {
 }
 
 // shortHash returns the first 12 hex characters of the SHA-256 digest of
-// value. The 12-char length is part of the cache-key and Redis namespace
+// value. The 12-char length is part of the cache-key and Valkey namespace
 // format, so it must stay stable.
 func shortHash(value string) string {
 	return shortHashDigest(TextDigest(value))

@@ -30,9 +30,9 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
-func TestRedisSizeRefresher_StartupRefreshAndO1Reads(t *testing.T) {
+func TestValkeySizeRefresher_StartupRefreshAndO1Reads(t *testing.T) {
 	var scans atomic.Int32
-	r := NewRedisSizeRefresherWithIntervals(func(_ context.Context) (int, error) {
+	r := NewValkeySizeRefresherWithIntervals(func(_ context.Context) (int, error) {
 		scans.Add(1)
 		return 17, nil
 	}, time.Hour, time.Second, discardLogger())
@@ -53,18 +53,18 @@ func TestRedisSizeRefresher_StartupRefreshAndO1Reads(t *testing.T) {
 	}
 }
 
-func TestRedisSizeRefresher_RetainsLastGoodCountAndLogsOnErrorOrTimeout(t *testing.T) {
+func TestValkeySizeRefresher_RetainsLastGoodCountAndLogsOnErrorOrTimeout(t *testing.T) {
 	var logBuf bytes.Buffer
 	var logMu sync.Mutex
 	logger := slog.New(slog.NewTextHandler(&lockedWriter{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelWarn}))
 
 	var call atomic.Int32
-	r := NewRedisSizeRefresherWithIntervals(func(ctx context.Context) (int, error) {
+	r := NewValkeySizeRefresherWithIntervals(func(ctx context.Context) (int, error) {
 		switch call.Add(1) {
 		case 1:
 			return 25, nil
 		case 2:
-			return 0, errors.New("redis scan failed")
+			return 0, errors.New("valkey scan failed")
 		default:
 			<-ctx.Done()
 			return 0, ctx.Err()
@@ -76,7 +76,7 @@ func TestRedisSizeRefresher_RetainsLastGoodCountAndLogsOnErrorOrTimeout(t *testi
 		logMu.Lock()
 		logs := logBuf.String()
 		logMu.Unlock()
-		return strings.Contains(logs, "redis scan failed") &&
+		return strings.Contains(logs, "valkey scan failed") &&
 			strings.Contains(logs, context.DeadlineExceeded.Error())
 	}, "refresher did not complete and log both error and timeout scans")
 
@@ -85,14 +85,14 @@ func TestRedisSizeRefresher_RetainsLastGoodCountAndLogsOnErrorOrTimeout(t *testi
 	}
 }
 
-func TestRedisSizeRefresher_FlushEpochDiscardsStaleInFlightScan(t *testing.T) {
+func TestValkeySizeRefresher_FlushEpochDiscardsStaleInFlightScan(t *testing.T) {
 	scan0Entered := make(chan struct{})
 	releaseScan0 := make(chan struct{})
 	scan1Entered := make(chan struct{})
 	releaseScan1 := make(chan struct{})
 
 	var calls atomic.Int32
-	r := NewRedisSizeRefresherWithIntervals(func(_ context.Context) (int, error) {
+	r := NewValkeySizeRefresherWithIntervals(func(_ context.Context) (int, error) {
 		switch calls.Add(1) {
 		case 1:
 			close(scan0Entered)
@@ -138,9 +138,9 @@ func TestRedisSizeRefresher_FlushEpochDiscardsStaleInFlightScan(t *testing.T) {
 	}, "post-flush epoch-1 recount did not publish fresh count 3")
 }
 
-func TestRedisSizeRefresher_FailedFlushRecountsWithoutZeroing(t *testing.T) {
+func TestValkeySizeRefresher_FailedFlushRecountsWithoutZeroing(t *testing.T) {
 	var calls atomic.Int32
-	r := NewRedisSizeRefresherWithIntervals(func(_ context.Context) (int, error) {
+	r := NewValkeySizeRefresherWithIntervals(func(_ context.Context) (int, error) {
 		if calls.Add(1) == 1 {
 			return 19, nil
 		}
@@ -161,12 +161,12 @@ func TestRedisSizeRefresher_FailedFlushRecountsWithoutZeroing(t *testing.T) {
 	}, "failed flush did not trigger recount")
 }
 
-func TestRedisSizeRefresher_StopExitsCleanlyDuringInFlightScan(t *testing.T) {
+func TestValkeySizeRefresher_StopExitsCleanlyDuringInFlightScan(t *testing.T) {
 	before := runtime.NumGoroutine()
 	inScan := make(chan struct{})
 	canceled := make(chan struct{})
 
-	r := NewRedisSizeRefresherWithIntervals(func(ctx context.Context) (int, error) {
+	r := NewValkeySizeRefresherWithIntervals(func(ctx context.Context) (int, error) {
 		close(inScan)
 		<-ctx.Done()
 		close(canceled)

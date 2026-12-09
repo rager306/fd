@@ -44,6 +44,28 @@ func getEnv(key, defaultValue string) string {
 	return defaultValue
 }
 
+const (
+	defaultValkeyHost     = "valkey:6379"
+	defaultValkeyPoolSize = 50
+)
+
+func valkeyHostFromEnv() string {
+	if v := strings.TrimSpace(os.Getenv("VALKEY_HOST")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(os.Getenv("REDIS_HOST")); v != "" {
+		return v
+	}
+	return defaultValkeyHost
+}
+
+func valkeyPoolSizeFromEnv() int {
+	if strings.TrimSpace(os.Getenv("VALKEY_POOL_SIZE")) != "" {
+		return envutil.Int("VALKEY_POOL_SIZE", defaultValkeyPoolSize)
+	}
+	return envutil.Int("REDIS_POOL_SIZE", defaultValkeyPoolSize)
+}
+
 func configureTrustedProxies(r *gin.Engine) {
 	// Fail closed for client identity: without an explicit trusted-proxy
 	// policy, Gin must not trust spoofable X-Forwarded-For headers for
@@ -281,7 +303,7 @@ type healthParams struct {
 	lifecycleState      *lifecycle.State
 	modelID             string
 	teiURL              string
-	redisNamespace      string
+	valkeyNamespace     string
 	httpClient          *http.Client
 	tiered              *cache.TieredCache
 	maxInFlightCapacity int64
@@ -291,7 +313,7 @@ type healthParams struct {
 // newHealthHandler builds the /health handler and its runtime metadata block.
 // Dependency probes are cheap reachability checks: they never run inference.
 func newHealthHandler(p healthParams) (*handlers.RuntimeHealth, gin.HandlerFunc) {
-	runtimeHealth := p.runtimeConfig.Health(p.modelID, p.redisNamespace)
+	runtimeHealth := p.runtimeConfig.Health(p.modelID, p.valkeyNamespace)
 	teiHealthURL := strings.TrimRight(p.teiURL, "/") + "/health"
 	handler := handlers.NewHealthHandlerWithOptions(runtimeHealth, p.lifecycleState, handlers.HealthOptions{
 		InFlightCapacity: &p.maxInFlightCapacity,
@@ -320,10 +342,10 @@ func newHealthHandler(p healthParams) (*handlers.RuntimeHealth, gin.HandlerFunc)
 				}
 				return status
 			}),
-			Redis: handlers.DependencyProbeFunc(func(ctx context.Context) handlers.DependencyStatus {
+			Valkey: handlers.DependencyProbeFunc(func(ctx context.Context) handlers.DependencyStatus {
 				started := time.Now()
 				err := p.tiered.Ping(ctx)
-				status := handlers.DependencyStatus{Reachable: err == nil, LatencyMS: elapsedMS(started), Namespace: p.redisNamespace}
+				status := handlers.DependencyStatus{Reachable: err == nil, LatencyMS: elapsedMS(started), Namespace: p.valkeyNamespace}
 				if err != nil {
 					status.Error = err.Error()
 				}
@@ -447,11 +469,11 @@ func run() error {
 	slog.SetDefault(logger)
 
 	teiURL := getEnv("TEI_URL", "http://tei:80")
-	redisHost := getEnv("REDIS_HOST", "redis:6379")
+	valkeyHost := valkeyHostFromEnv()
 	modelID := getEnv("MODEL_ID", "deepvk/USER-bge-m3")
 	bindHost := getEnv("BIND_HOST", "0.0.0.0")
 	port := getEnv("PORT", "8000")
-	redisPoolSize := envutil.Int("REDIS_POOL_SIZE", 50)
+	valkeyPoolSize := valkeyPoolSizeFromEnv()
 
 	runtimeConfig, err := loadEmbeddingRuntimeConfig()
 	if err != nil {
@@ -472,30 +494,30 @@ func run() error {
 	localCache := cache.NewLocalCacheWithBudget(l1MaxEntries, l1MaxBytes, l1TTL)
 	defer closeResource("local cache", localCache, logger)
 
-	// L2: Redis binary cache with pool timeouts
-	redisOptions, err := cache.RedisCacheOptionsFromEnv("embed:cache:", redisPoolSize)
+	// L2: Valkey binary cache with pool timeouts
+	valkeyOptions, err := cache.ValkeyCacheOptionsFromEnv("embed:cache:", valkeyPoolSize)
 	if err != nil {
-		logger.Error("redis cache config invalid", "error", err)
+		logger.Error("valkey cache config invalid", "error", err)
 		return err
 	}
-	redisCache, err := cache.NewRedisCacheWithOptions(redisHost, redisOptions)
+	valkeyCache, err := cache.NewValkeyCacheWithOptions(valkeyHost, valkeyOptions)
 	if err != nil {
-		logger.Error("redis cache init failed", "error", err)
+		logger.Error("valkey cache init failed", "error", err)
 		return err
 	}
-	defer closeResource("redis", redisCache, logger)
+	defer closeResource("valkey", valkeyCache, logger)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	if err := redisCache.Ping(ctx); err != nil {
+	if err := valkeyCache.Ping(ctx); err != nil {
 		cancel()
-		logger.Error("redis connect failed", "error", err)
+		logger.Error("valkey connect failed", "error", err)
 		return err
 	}
 	cancel()
-	logger.Info("redis connected", "addr", redisHost, "cache_namespace", redisOptions.Namespace.String())
+	logger.Info("valkey connected", "addr", valkeyHost, "cache_namespace", valkeyOptions.Namespace.String())
 
 	// Two-tier cache
-	tiered := cache.NewTieredCache(localCache, redisCache, l1TTL)
-	logger.Info("cache configured", "l1_max_entries", l1MaxEntries, "l1_ttl", l1TTL.String(), "l2_namespace", redisOptions.Namespace.String())
+	tiered := cache.NewTieredCache(localCache, valkeyCache, l1TTL)
+	logger.Info("cache configured", "l1_max_entries", l1MaxEntries, "l1_ttl", l1TTL.String(), "l2_namespace", valkeyOptions.Namespace.String())
 
 	httpClient := &http.Client{
 		Timeout: 30 * time.Second,
@@ -532,7 +554,7 @@ func run() error {
 		embeddingClient = co
 		logger.Info("embedding coalescing enabled", "window_ms", coWindow.Milliseconds())
 	}
-	l2SizeRefresher := cache.NewRedisSizeRefresher(redisCache.Size, logger.With("component", "redis_size_refresher"))
+	l2SizeRefresher := cache.NewValkeySizeRefresher(valkeyCache.Size, logger.With("component", "valkey_size_refresher"))
 	defer l2SizeRefresher.Stop()
 	logger.Info("tei client configured", "url", teiURL, "model", modelID)
 
@@ -591,7 +613,7 @@ func run() error {
 		}
 		metrics.ObserveCacheResultWithTier(result, tier)
 	})
-	metrics.SetRedisCacheSizeObserver(l2SizeRefresher.CachedSize)
+	metrics.SetValkeyCacheSizeObserver(l2SizeRefresher.CachedSize)
 	tiered.SetLookupDurationObserver(metrics.ObserveCacheLookupDuration)
 	// L1 capacity evictions (FD_CACHE_MAX_SIZE or FD_CACHE_MAX_BYTES overflow)
 	// feed fd_cache_evictions_total; expired-entry cleanup is a separate event.
@@ -602,7 +624,7 @@ func run() error {
 		lifecycleState:      lifecycleState,
 		modelID:             modelID,
 		teiURL:              teiURL,
-		redisNamespace:      redisOptions.Namespace.String(),
+		valkeyNamespace:     valkeyOptions.Namespace.String(),
 		httpClient:          httpClient,
 		tiered:              tiered,
 		maxInFlightCapacity: maxInFlightCapacity,

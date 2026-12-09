@@ -67,13 +67,13 @@ Earlier milestones evaluated ONNX as a local performance candidate, but ONNX did
 
 | Runtime | What `/health` confirms |
 |---------|------------------------|
-| TEI (current/default) | API lifecycle readiness state (`ok`, `degraded`, `down`), runtime metadata, in-flight capacity, and concurrent lightweight TEI (`GET /health` with bounded body drain) and Redis (`PING`) reachability probes under a shared 750 ms timeout budget. |
+| TEI (current/default) | API lifecycle readiness state (`ok`, `degraded`, `down`), runtime metadata, in-flight capacity, and concurrent lightweight TEI (`GET /health` with bounded body drain) and Valkey (`PING`) reachability probes under a shared 750 ms timeout budget. |
 
 ### What `/health` does NOT prove
 
-- **Live inference health.** `/health` probes TEI's lightweight `/health` endpoint concurrently with Redis `PING`, but it does not run embedding inference.
+- **Live inference health.** `/health` probes TEI's lightweight `/health` endpoint concurrently with Valkey `PING`, but it does not run embedding inference.
 - **Vector correctness.** `/health` does not return or validate embedding values.
-- **Full cache integrity.** Redis reachability is checked via `PING`, not by scanning keys or validating stored vectors.
+- **Full cache integrity.** Valkey reachability is checked via `PING`, not by scanning keys or validating stored vectors.
 
 ### Recommended client pattern
 
@@ -91,7 +91,7 @@ Earlier milestones evaluated ONNX as a local performance candidate, but ONNX did
 |----------|---------|--------|
 | `/v1/embeddings` | 30 s | Per-request context deadline; catches hung TEI calls |
 | `/embeddings/batch`, `/v1/batch` | 120 s | Larger payloads and multiple TEI calls accumulate; covered by default `FD_HTTP_WRITE_TIMEOUT=165s` (35 s read + 120 s handler + 10 s margin) |
-| `/health`, `/v1/healthcheck` | 750 ms dependency probe budget | Runs concurrent TEI `/health` and Redis `PING` probes; does not run inference |
+| `/health`, `/v1/healthcheck` | 750 ms dependency probe budget | Runs concurrent TEI `/health` and Valkey `PING` probes; does not run inference |
 
 ### Retry rules
 
@@ -127,17 +127,17 @@ raise "embedding request failed after 3 attempts"
 | Tier | Technology | Typical latency | Notes |
 |------|------------|-----------------|-------|
 | L1 | Exact in-process LRU (`[32]byte` SHA-256 digest → immutable `1024`-d `[]float32`) | ~150 ns | Per-process, not shared across API instances; entry and payload-byte budgets (`32 + 4*1024 = 4128` bytes per canonical entry), TTL with ±10% jitter |
-| L2 | Redis binary | ~0.5–3 ms | Shared; survives API restarts; `embed:cache:<version>:` prefix, canonical `:d1024` entries (`[dim:uint16][float32*1024]`) |
+| L2 | Valkey binary | ~0.5–3 ms | Shared; survives API restarts; `embed:cache:<version>:` prefix, canonical `:d1024` entries (`[dim:uint16][float32*1024]`) |
 
-Both `dimensions: 1024` and `dimensions: 512` requests are served from the same canonical 1024-dimensional entry in L1 and L2 (512-dimensional reads return the leading 512 elements without re-calling TEI). Multi-input requests across `/v1/embeddings`, `/embeddings/batch`, and flattened `/v1/batch` groups perform one whole-request L1/L2 cache peek (using bounded Redis `MGET` chunks of at most 128 keys), deduplicate remaining misses, sort unique misses stably by byte length into TEI chunks of at most 32 texts, and backfill each completed chunk with one pipelined Redis `SET` batch.
+Both `dimensions: 1024` and `dimensions: 512` requests are served from the same canonical 1024-dimensional entry in L1 and L2 (512-dimensional reads return the leading 512 elements without re-calling TEI). Multi-input requests across `/v1/embeddings`, `/embeddings/batch`, and flattened `/v1/batch` groups perform one whole-request L1/L2 cache peek (using bounded Valkey `MGET` chunks of at most 128 keys), deduplicate remaining misses, sort unique misses stably by byte length into TEI chunks of at most 32 texts, and backfill each completed chunk with one pipelined Valkey `SET` batch.
 
-`POST /v1/cache/delete` invalidates the canonical L1 entry and deletes both `:d1024` and legacy `:d512` Redis keys regardless of the `dimensions` value passed in the request, so deleting a text invalidates both 512- and 1024-dimensional views. `POST /v1/cache/flush` clears L1 and removes namespace keys from Redis using non-blocking `UNLINK` batches (never `FLUSHDB`). L2 occupancy metrics (`fd_cache_entries{tier="l2"}`, `fd_cache_memory_bytes{tier="l2"}`) are refreshed asynchronously in the background (30 s interval, 5 s per-scan timeout, flush-epoch guarded) so `/metrics` scrapes never execute synchronous `SCAN`. Existing `REDIS_CACHE_NO_EXPIRE=true` deployments upgrading from pre-canonical caches should run `POST /v1/cache/flush` once to reclaim any unreferenced legacy `:d512` keys.
+`POST /v1/cache/delete` invalidates the canonical L1 entry and deletes both `:d1024` and legacy `:d512` Valkey keys regardless of the `dimensions` value passed in the request, so deleting a text invalidates both 512- and 1024-dimensional views. `POST /v1/cache/flush` clears L1 and removes namespace keys from Valkey using non-blocking `UNLINK` batches (never `FLUSHDB`). L2 occupancy metrics (`fd_cache_entries{tier="l2"}`, `fd_cache_memory_bytes{tier="l2"}`) are refreshed asynchronously in the background (30 s interval, 5 s per-scan timeout, flush-epoch guarded) so `/metrics` scrapes never execute synchronous `SCAN`. Existing `VALKEY_CACHE_NO_EXPIRE=true` (or legacy `REDIS_CACHE_NO_EXPIRE=true`) deployments upgrading from pre-canonical caches should run `POST /v1/cache/flush` once to reclaim any unreferenced legacy `:d512` keys.
 
 Cache lookups are transparent to the consumer API contract: a `POST /v1/embeddings` response after a cache hit is byte-for-byte identical to a response after a cache miss. The embedding values do not change based on cache state.
 
 ### Cache namespace
 
-Redis keys are namespaced by:
+Valkey keys are namespaced by:
 
 | Env var | Purpose |
 |---------|---------|
@@ -147,15 +147,15 @@ Redis keys are namespaced by:
 | `EMBEDDING_TOKENIZER_VERSION` | Optional tokenizer namespace component |
 | `EMBEDDING_CHUNKING_VERSION` | Optional chunking/splitting namespace component |
 
-The effective namespace string appears in `/health` as `runtime.cache_namespace`. Clients sharing a Redis instance with other services should verify they use compatible or disjoint namespaces to avoid key collisions.
+The effective namespace string appears in `/health` as `runtime.cache_namespace`. Clients sharing a Valkey instance with other services should verify they use compatible or disjoint namespaces to avoid key collisions.
 
 ### Cache TTL and expiry
 
 | Env var | Behavior |
 |---------|---------|
-| `REDIS_CACHE_TTL` | Expiry for L2 cache entries (Go duration, e.g. `24h`). Default: `24h`. |
-| `REDIS_CACHE_NO_EXPIRE` | `true` disables expiry on L2 entries. Use for long-lived research caches. Do not set both `REDIS_CACHE_TTL` and `REDIS_CACHE_NO_EXPIRE`; the API rejects this at startup. |
-| `REDIS_CACHE_KEY_FASTPATH` | L2 key fast path for dims 1024/512 (string literals instead of `strconv.Itoa`, one less heap allocation per key). Key format is unchanged, so toggling never splits the cache population. Default: `true`. |
+| `VALKEY_CACHE_TTL` | Expiry for L2 cache entries (Go duration, e.g. `24h`). Default: `24h` (falls back to legacy `REDIS_CACHE_TTL`). |
+| `VALKEY_CACHE_NO_EXPIRE` | `true` disables expiry on L2 entries. Use for long-lived research caches. Do not set both `VALKEY_CACHE_TTL` and `VALKEY_CACHE_NO_EXPIRE`; the API rejects this at startup (falls back to legacy `REDIS_CACHE_NO_EXPIRE`). |
+| `VALKEY_CACHE_KEY_FASTPATH` | L2 key fast path for dims 1024/512 (string literals instead of `strconv.Itoa`, one less heap allocation per key). Key format is unchanged, so toggling never splits the cache population. Default: `true` (falls back to legacy `REDIS_CACHE_KEY_FASTPATH`). |
 
 ### Cache contamination risk
 
