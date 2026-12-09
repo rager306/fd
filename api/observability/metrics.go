@@ -46,11 +46,14 @@ type Metrics struct {
 	teiErrorsTotal       *prometheus.CounterVec
 	cacheLookupDuration  prometheus.Histogram
 	teiBatchFillRatio    prometheus.Histogram
-	queueDepth           prometheus.Gauge
-	queueDrainTotal      prometheus.Counter
-	queueSubmitTotal     *prometheus.CounterVec
-	queueBatchSize       prometheus.Histogram
-	queueProcessDuration prometheus.Histogram
+	queueDepth              prometheus.Gauge
+	queueDrainTotal         prometheus.Counter
+	queueSubmitTotal        *prometheus.CounterVec
+	queueBatchSize          prometheus.Histogram
+	queueProcessDuration    prometheus.Histogram
+	coalesceBatchesTotal    prometheus.Counter
+	coalesceBatchSize       prometheus.Histogram
+	coalesceDedupSavedTotal prometheus.Counter
 
 	runtimeMu         sync.RWMutex
 	runtimeState      *lifecycle.State
@@ -156,6 +159,19 @@ func NewMetrics() *Metrics {
 			Help:    "Per-batch async queue worker processing duration (cache lookup, TEI calls, and result publication).",
 			Buckets: []float64{0.01, 0.05, 0.1, 0.5, 1.0, 5.0},
 		}),
+		coalesceBatchesTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "fd_coalesce_batches_total",
+			Help: "Total downstream batches dispatched by CoalescingEmbedder.",
+		}),
+		coalesceBatchSize: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "fd_coalesce_batch_size",
+			Help:    "Unique inputs per downstream batch dispatched by CoalescingEmbedder.",
+			Buckets: []float64{1, 2, 4, 8, 16, 32},
+		}),
+		coalesceDedupSavedTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "fd_coalesce_dedup_saved_total",
+			Help: "Total duplicate inputs eliminated inside coalesced batches before calling TEI.",
+		}),
 	}
 	metrics.registry.MustRegister(
 		metrics.requestsTotal,
@@ -179,6 +195,9 @@ func NewMetrics() *Metrics {
 		metrics.queueSubmitTotal,
 		metrics.queueBatchSize,
 		metrics.queueProcessDuration,
+		metrics.coalesceBatchesTotal,
+		metrics.coalesceBatchSize,
+		metrics.coalesceDedupSavedTotal,
 	)
 	// init label series for cache_memory_bytes so the gauge appears at
 	// startup rather than only after first data point, keeping /metrics
@@ -438,4 +457,16 @@ func (m *Metrics) ObserveQueueBatchSize(n int) {
 // (TEI call + result split).
 func (m *Metrics) ObserveQueueProcessDuration(d time.Duration) {
 	m.queueProcessDuration.Observe(d.Seconds())
+}
+
+// ObserveCoalesceBatch records one downstream batch dispatched by
+// CoalescingEmbedder, including unique batch size and deduplicated inputs saved.
+func (m *Metrics) ObserveCoalesceBatch(rawInputs, uniqueInputs int) {
+	m.coalesceBatchesTotal.Inc()
+	if uniqueInputs > 0 {
+		m.coalesceBatchSize.Observe(float64(uniqueInputs))
+	}
+	if saved := rawInputs - uniqueInputs; saved > 0 {
+		m.coalesceDedupSavedTotal.Add(float64(saved))
+	}
 }

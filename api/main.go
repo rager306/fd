@@ -541,6 +541,7 @@ func run() error {
 	}
 	maxInFlightCapacity := int64(maxInFlight)
 
+	metrics := observability.NewMetrics()
 	teiClient := embed.NewTEIClient(teiURL, modelID, httpClient)
 	// M055-ucu1jl Phase 1b (Issue #9): opt-in cross-request coalescing.
 	// When FD_COALESCE_ENABLED=true, wrap the TEI client in CoalescingEmbedder
@@ -549,7 +550,11 @@ func run() error {
 	embeddingClient := embed.Embedder(teiClient)
 	if envutil.BoolOrDefault("FD_COALESCE_ENABLED", false) {
 		coWindow := envutil.DurationOrDefault("FD_COALESCE_WINDOW_MS", 5*time.Millisecond)
-		co := embed.NewCoalescingEmbedder(embeddingClient, coWindow)
+		co := embed.NewCoalescingEmbedderWithObservers(embeddingClient, coWindow, embed.CoalesceObservers{
+			OnBatchFlush: func(_, rawInputs, uniqueInputs int) {
+				metrics.ObserveCoalesceBatch(rawInputs, uniqueInputs)
+			},
+		})
 		defer co.Close()
 		embeddingClient = co
 		logger.Info("embedding coalescing enabled", "window_ms", coWindow.Milliseconds())
@@ -569,11 +574,9 @@ func run() error {
 	// (500 internal_error) instead of gin.Recovery's default plain-text
 	// 500. Without this, T-E-15 fails — panic-induced 500s would leak
 	// server internals and lack the code/type envelope.
-	metrics := observability.NewMetrics()
 	// M052-mmf99p Phase 0: per-stage TEI observability hooks. Observers are
 	// nil-tolerant inside TEIClient (nil fields = no-op), so we install
-	// unconditionally here. Wiring after metrics declaration so the
-	// Observe* methods are guaranteed available.
+	// unconditionally here.
 	teiClient.WithObservers(embed.Observers{
 		ObserveDuration:  metrics.ObserveTEIRequestDuration,
 		ObserveError:     metrics.IncTEIError,

@@ -47,6 +47,9 @@ func TestMetricsHandlerExposesPrometheusText(t *testing.T) {
 		"fd_tei_errors_total",
 		"fd_cache_lookup_duration_seconds",
 		"fd_tei_batch_fill_ratio",
+		"fd_coalesce_batches_total",
+		"fd_coalesce_batch_size",
+		"fd_coalesce_dedup_saved_total",
 	} {
 		if !strings.Contains(body, metricName) {
 			t.Fatalf("metrics output missing %s:\n%s", metricName, body)
@@ -112,6 +115,27 @@ func TestMetricsMiddlewareRecordsRequestsErrorsAndBatchSize(t *testing.T) {
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("metrics output missing %s:\n%s", want, body)
+		}
+	}
+}
+
+func TestMetricsObserveCoalesceBatchRecordsCountersAndHistogram(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	metrics := NewMetrics()
+	metrics.ObserveCoalesceBatch(10, 4)
+
+	r := gin.New()
+	r.GET("/metrics", metrics.Handler())
+	w := serveMetricsRequest(r, http.MethodGet, "/metrics", "")
+	body := w.Body.String()
+	for _, want := range []string{
+		"fd_coalesce_batches_total 1",
+		"fd_coalesce_batch_size_count 1",
+		"fd_coalesce_batch_size_sum 4",
+		"fd_coalesce_dedup_saved_total 6",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics output missing %q:\n%s", want, body)
 		}
 	}
 }
