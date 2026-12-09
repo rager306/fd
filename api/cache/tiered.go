@@ -404,18 +404,15 @@ func (tc *TieredCache) getSingleIfPresent(ctx context.Context, key string, dim i
 		}
 	}
 	if tc.valkey != nil && !tc.inL2ReadCooldown() {
-		l2Hits, err := tc.valkey.getManyByDigests(ctx, [][32]byte{digest})
+		emb, found, err := tc.valkey.getByDigest(ctx, digest)
 		if err != nil {
 			tc.noteL2ReadError(ctx, err)
-			tc.logger.Warn("cache l2 mget failed", "event", "cache_l2_mget_failed", "dim", dim, "miss_count", 1, "error", err)
-		}
-		if emb, ok := l2Hits[0]; ok {
-			if view, ok := clipEmbedding(emb, dim); ok {
-				tc.setLocalRaw(ctx, digest, emb)
-				hits[0] = view
-				tc.observe("l2", true)
-				return
-			}
+			tc.logger.Warn("cache l2 get failed", "event", "cache_l2_get_failed", "dim", dim, "miss_count", 1, "error", err)
+		} else if view, ok := clipEmbedding(emb, dim); found && ok {
+			tc.setLocalRaw(ctx, digest, emb)
+			hits[0] = view
+			tc.observe("l2", true)
+			return
 		}
 	}
 	tc.observe("miss", false)
@@ -489,15 +486,37 @@ func (tc *TieredCache) backfillFromL2(
 		tc.noteL2ReadError(ctx, err)
 		tc.logger.Warn("cache l2 mget failed", "event", "cache_l2_mget_failed", "dim", dim, "miss_count", len(missDigests), "error", err)
 	}
+	if len(l2Hits) == 0 {
+		return
+	}
+	var stackDigests [stackBatchGroupingCap][32]byte
+	var stackVecs [stackBatchGroupingCap][]float32
+	var backfillDigests [][32]byte
+	var backfillVecs [][]float32
+	if tc.local != nil {
+		if len(l2Hits) <= len(stackDigests) {
+			backfillDigests = stackDigests[:0]
+			backfillVecs = stackVecs[:0]
+		} else {
+			backfillDigests = make([][32]byte, 0, len(l2Hits))
+			backfillVecs = make([][]float32, 0, len(l2Hits))
+		}
+	}
 	for missOffset, emb := range l2Hits {
 		view, ok := clipEmbedding(emb, dim)
 		if !ok {
 			continue
 		}
 		u := missUniqueIdxs[missOffset]
-		tc.setLocalRaw(ctx, missDigests[missOffset], emb)
+		if tc.local != nil && len(emb) == canonicalEmbeddingDim {
+			backfillDigests = append(backfillDigests, missDigests[missOffset])
+			backfillVecs = append(backfillVecs, emb)
+		}
 		uniqueVecs[u] = view
 		uniqueTiers[u] = lookupTierL2
+	}
+	if tc.local != nil && len(backfillDigests) > 0 {
+		tc.local.SetMany(ctx, backfillDigests, backfillVecs, tc.localTTL)
 	}
 }
 

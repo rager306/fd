@@ -191,7 +191,9 @@ Only `input` is required. It may be a string or an array of up to 128 strings. `
 | Per-input tokens (`/v1/embeddings`) | 8192 | Model context limit; TEI truncates longer inputs (auto-truncate is on). |
 | `dimensions` | 512 or 1024 | Default 1024. |
 | `encoding_format` | `float` or `base64` | Default `float`. |
+| `user` (`/v1/embeddings`, `/v1/queue`) | 256 bytes | Longer values return `413 input_too_long`. |
 | Batch endpoints | 100 groups × 32 inputs, or 128 inputs | 2048 characters per input. |
+| `POST /v1/cache/delete` | 128 inputs | Larger arrays return `413 batch_too_large`. |
 
 ### Response headers
 
@@ -364,7 +366,7 @@ Logs are structured JSON on stdout; request bodies and secrets are never logged.
 | `401`, `api key is not configured` or a bearer error | Key empty, missing, or different | Set `FD_API_KEY` in `.env`, recreate api, send `Authorization: Bearer <key>`. |
 | `413 payload_too_large` | Body above 10 MiB, or total input characters above 1,200,000 | Split the request. |
 | `413 batch_too_large` | More than 128 inputs, 100 groups, or 32 per group | Split into smaller batches. |
-| `413 input_too_long` | A batch input above 2048 characters | Shorten or split the input. |
+| `413 input_too_long` | A batch input above 2048 characters, or `user` above 256 bytes | Shorten or split the input / shorten `user`. |
 | `429 rate_limit_exceeded` | IP or user bucket empty | Read `Retry-After`, then retry after that many seconds. |
 | `503 model_overloaded` | `FD_MAX_IN_FLIGHT` reached, or queue full (`Retry-After: 5`) | Lower concurrency or raise the limit. |
 | `503 model_not_loaded` | Warmup not complete | Wait for `/ready`; inspect warmup logs. |
@@ -383,7 +385,7 @@ go test -tags=go_json ./... -race -count=1            # full suite
 go vet -tags=go_json ./...
 go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2 \
   run --build-tags=go_json --config ../.golangci.yml ./...
-go run golang.org/x/vuln/cmd/govulncheck@latest -tags=go_json ./...
+go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -tags=go_json ./...
 ```
 
 Use `-race` for changes that touch `cache`, `embed` (the coalescer), or `queue`. All packages pass with these commands on the pinned toolchain; the lint configuration enables 18 linters in fail mode. TEI on CPU can take minutes for the first load, so do not restart the API repeatedly during that window.

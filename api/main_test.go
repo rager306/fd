@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fd-api/buildinfo"
 	"fd-api/cache"
 	"fd-api/handlers"
 	"fd-api/internal/envutil"
 	"fd-api/lifecycle"
+	"fd-api/middleware"
 	"fd-api/observability"
 	"fmt"
 	"io"
@@ -856,4 +858,34 @@ func TestRunHealthcheckStatusAndTimeout(t *testing.T) {
 			t.Fatal("expected canceled context to fail")
 		}
 	})
+}
+
+func TestCORSPreflightIncludesStandardResponseHeaders(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(middleware.HeadersMiddleware(buildinfo.Info{Version: "test"}, testMainModelID))
+	r.Use(middleware.CORSFromEnv())
+	r.POST("/v1/embeddings", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+	req := httptest.NewRequest(http.MethodOptions, "/v1/embeddings", http.NoBody)
+	req.Header.Set("Origin", "https://example.test")
+	req.Header.Set("Access-Control-Request-Method", http.MethodPost)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", w.Code)
+	}
+	if !strings.HasPrefix(w.Header().Get("Server"), "fd/") {
+		t.Fatalf("Server = %q, want fd/ prefix", w.Header().Get("Server"))
+	}
+	if w.Header().Get("X-Request-Id") == "" {
+		t.Fatal("missing X-Request-Id on OPTIONS preflight")
+	}
+	if got := w.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := w.Header().Get("Access-Control-Allow-Methods"); got == "" {
+		t.Fatal("missing Access-Control-Allow-Methods on OPTIONS preflight")
+	}
 }

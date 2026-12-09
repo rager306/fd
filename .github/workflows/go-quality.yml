@@ -42,6 +42,15 @@ jobs:
           cache: true
           cache-dependency-path: api/go.sum
 
+      - name: Check Go formatting
+        run: |
+          unformatted=$(gofmt -l api tests/integration)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
       - name: Run Go tests
         working-directory: api
         run: go test -tags=go_json ./... -short -race -count=1
@@ -49,6 +58,10 @@ jobs:
       - name: Run go vet
         working-directory: api
         run: go vet -tags=go_json ./...
+
+      - name: Vet and compile integration tests
+        working-directory: tests/integration
+        run: go vet ./... && go test -c . -o /dev/null
 
       - name: Run GolangCI-Lint with Staticcheck + Tier 1/2 linters
         working-directory: api
@@ -60,6 +73,6 @@ jobs:
 
       - name: Run govulncheck
         working-directory: api
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest -tags=go_json ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -tags=go_json ./...
         # M043 S03: govulncheck is standalone (not a golangci-lint plugin).
         # It fails CI when the code reaches a known vulnerability in stdlib or deps.

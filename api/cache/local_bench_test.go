@@ -176,3 +176,77 @@ func BenchmarkTieredCacheGetManyIfPresentParallel(b *testing.B) {
 		}
 	})
 }
+
+func newBenchFakeValkeyCache(b *testing.B, prefix string) *ValkeyCache {
+	b.Helper()
+	srv := newFakeRESPServer(b)
+	srv.skipRecord = true
+	valkey, err := NewValkeyCacheWithOptions(srv.Addr(), DefaultValkeyCacheOptions(prefix, 4))
+	if err != nil {
+		b.Fatalf("NewValkeyCacheWithOptions: %v", err)
+	}
+	b.Cleanup(func() { _ = valkey.Close() })
+	return valkey
+}
+
+func BenchmarkTieredCacheGetSingleL2Hit(b *testing.B) {
+	valkey := newBenchFakeValkeyCache(b, "bench-l2:")
+	ctx := context.Background()
+	vec := make([]float32, canonicalEmbeddingDim)
+	for i := range vec {
+		vec[i] = float32(i) * 0.001
+	}
+	const key = "single-l2-hit-key"
+	if err := valkey.Set(ctx, key, vec, canonicalEmbeddingDim); err != nil {
+		b.Fatalf("seed valkey: %v", err)
+	}
+	local := NewLocalCache(1024, 0)
+	b.Cleanup(func() { _ = local.Close() })
+	tc := NewTieredCacheWithLogger(local, valkey, time.Hour, newDiscardLogger())
+	digest := TextDigest(key)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		local.Delete(ctx, digest)
+		hits := tc.GetManyIfPresent(ctx, []string{key}, canonicalEmbeddingDim)
+		if len(hits) != 1 {
+			b.Fatalf("hits = %d, want 1", len(hits))
+		}
+		benchmarkTieredHits = hits
+	}
+}
+
+func BenchmarkTieredCacheBackfillFromL2_64(b *testing.B) {
+	valkey := newBenchFakeValkeyCache(b, "bench-l2-64:")
+	ctx := context.Background()
+	vec := make([]float32, canonicalEmbeddingDim)
+	for i := range vec {
+		vec[i] = float32(i) * 0.001
+	}
+	keys := make([]string, 64)
+	vecs := make([][]float32, 64)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("l2-backfill-key-%03d", i)
+		vecs[i] = vec
+	}
+	if err := valkey.SetMany(ctx, keys, vecs); err != nil {
+		b.Fatalf("seed valkey batch: %v", err)
+	}
+	local := NewLocalCache(2048, 0)
+	b.Cleanup(func() { _ = local.Close() })
+	tc := NewTieredCacheWithLogger(local, valkey, time.Hour, newDiscardLogger())
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		local.Flush(ctx)
+		b.StartTimer()
+		hits := tc.GetManyIfPresent(ctx, keys, canonicalEmbeddingDim)
+		if len(hits) != len(keys) {
+			b.Fatalf("hits = %d, want %d", len(hits), len(keys))
+		}
+		benchmarkTieredHits = hits
+	}
+}

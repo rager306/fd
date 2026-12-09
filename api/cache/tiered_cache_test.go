@@ -233,7 +233,7 @@ func TestTieredCache_L2CooldownSkipsValkeyAfterTransportError(t *testing.T) {
 	tc := NewTieredCacheWithLogger(local, valkeyCache, time.Minute, newDiscardLogger())
 
 	srv.SetHandler(func(cmd []string) ([]byte, bool) {
-		if cmd[0] == respCmdMGet {
+		if cmd[0] == respCmdGet || cmd[0] == respCmdMGet {
 			return []byte("-ERR valkey transport failure\r\n"), true
 		}
 		return nil, false
@@ -251,6 +251,7 @@ func TestTieredCache_L2CooldownSkipsValkeyAfterTransportError(t *testing.T) {
 	tc.Set(ctx, "local-during-cooldown", 1024, makeTestVector(testCanonicalDim, 5))
 
 	for _, cmd := range srv.Commands() {
+		assert.NotEqual(t, respCmdGet, cmd[0], "GET should be skipped during L2 cooldown")
 		assert.NotEqual(t, respCmdMGet, cmd[0], "MGET should be skipped during L2 cooldown")
 		assert.NotEqual(t, respCmdSet, cmd[0], "SET should be skipped during L2 cooldown")
 	}
@@ -303,7 +304,7 @@ func TestTieredCache_L2CooldownExpiresAndIgnoresContextCancellation(t *testing.T
 
 	// Transport error trips both read and write cooldowns until clock advances past defaultL2Cooldown.
 	srv.SetHandler(func(cmd []string) ([]byte, bool) {
-		if cmd[0] == respCmdMGet {
+		if cmd[0] == respCmdGet || cmd[0] == respCmdMGet {
 			return []byte("-ERR temporary blip\r\n"), true
 		}
 		return nil, false
@@ -320,7 +321,7 @@ func TestTieredCache_L2CooldownExpiresAndIgnoresContextCancellation(t *testing.T
 
 	_ = tc.GetManyIfPresent(context.Background(), []string{"after-cooldown"}, 1024)
 	require.Len(t, srv.Commands(), 1)
-	assert.Equal(t, respCmdMGet, srv.Commands()[0][0])
+	assert.Equal(t, respCmdGet, srv.Commands()[0][0])
 }
 
 func TestTieredCache_GetOrLoad_ShortMockVectorPassesThroughUncached(t *testing.T) {
