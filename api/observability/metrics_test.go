@@ -268,3 +268,37 @@ func TestMetricsRuntimeGaugesIncludeCacheMemory(t *testing.T) {
 		t.Fatalf("L1 memory: 50 entries × 4096 bytes = 204800:\n%s", body)
 	}
 }
+
+func TestMetricsQueueDepthObserverAndQueueCollectors(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	metrics := NewMetrics()
+	depth := 7
+	metrics.SetQueueDepthObserver(func() int { return depth })
+	metrics.IncQueueDrain(3)
+	metrics.IncQueueSubmit("accepted")
+	metrics.IncQueueSubmit("rejected")
+	metrics.ObserveQueueBatchSize(4)
+	metrics.ObserveQueueProcessDuration(25 * time.Millisecond)
+
+	r := gin.New()
+	r.GET("/metrics", metrics.Handler())
+	body := serveMetricsRequest(r, http.MethodGet, "/metrics", "").Body.String()
+	for _, want := range []string{
+		"fd_queue_depth 7",
+		"fd_queue_drain_total 3",
+		`fd_queue_submit_total{result="accepted"} 1`,
+		`fd_queue_submit_total{result="rejected"} 1`,
+		"fd_queue_batch_size_count 1",
+		"fd_queue_process_duration_seconds_count 1",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics output missing %q:\n%s", want, body)
+		}
+	}
+
+	depth = 0
+	body = serveMetricsRequest(r, http.MethodGet, "/metrics", "").Body.String()
+	if !strings.Contains(body, "fd_queue_depth 0") {
+		t.Fatalf("queue depth did not update at scrape time:\n%s", body)
+	}
+}

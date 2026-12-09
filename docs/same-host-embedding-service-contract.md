@@ -36,7 +36,9 @@ The current fd build is TEI-only. ONNX-specific runtime metadata fields are rese
 
 ### Optional async queue
 
-When `FD_QUEUE_ENABLED=true`, `POST /v1/queue` accepts the embeddings request body and returns `202` with an ID to poll at `GET /v1/queue/{id}`. Pending requests reserve capacity until completion; terminal results expire five minutes after completion and are lost on restart. The channel, reserved vector payload (default 128 MiB), and result count (default 4096) have separate limits. If any is full, submissions return `503 model_overloaded` with `Retry-After: 5`; accepted results are not evicted early. Failed results reserve capacity until expiry, and their error text is limited to 1024 bytes. Queue result limits do not cap process RSS. Set positive integers in `FD_QUEUE_RESULT_MAX_BYTES` and `FD_QUEUE_RESULT_MAX_ENTRIES` to adjust them; invalid configured values prevent startup when the queue is enabled.
+When `FD_QUEUE_ENABLED=true`, `POST /v1/queue` accepts the embeddings request body and returns `202` with an ID to poll at `GET /v1/queue/{id}`. `POST /v1/queue` enforces readiness and shutdown gating (`503 model_not_loaded` with `Retry-After: 5` during warmup, `503 shutting_down` with `Retry-After: 30` during shutdown) without being blocked by the synchronous `FD_MAX_IN_FLIGHT` limit, and shares the per-user rate limiter (`429 rate_limit_exceeded`) with `POST /v1/embeddings` (while `/v1/batch` and `/embeddings/batch` carry no `user` field and remain governed by per-IP rate limiting). `GET /v1/queue/{id}` stays ungated so pollers can retrieve existing results during shutdown.
+
+The queue worker checks the shared canonical 1024-d L1/L2 cache per batch cycle (capped at `FD_QUEUE_BATCH_MAX_SIZE` items and 128 texts per cycle, while still admitting a single item larger than 128 texts), completes 100%-cache-hit items immediately before calling TEI, sorts remaining unique misses stably by byte length into TEI chunks of at most 32 texts, backfills L1/L2 per completed chunk, and isolates non-context TEI chunk failures to only the queued items referencing texts in the failed chunk. Pending requests reserve capacity until completion; terminal results expire five minutes after completion and are lost on restart. The channel, reserved vector payload (default 128 MiB), and result count (default 4096) have separate limits. If any is full, submissions return `503 model_overloaded` with `Retry-After: 5`; accepted results are not evicted early. Failed results reserve capacity until expiry, and their error text is limited to 1024 bytes. Queue result limits do not cap process RSS. Set positive integers in `FD_QUEUE_RESULT_MAX_BYTES` and `FD_QUEUE_RESULT_MAX_ENTRIES` to adjust them; invalid configured values prevent startup when the queue is enabled.
 
 For a 512-dimensional request, the queue accepts a backend vector of at least 512 elements and retains the first 512. For 1024 dimensions it requires exactly 1024 elements; a malformed vector fails that queued request.
 
@@ -184,9 +186,10 @@ Any change to `EMBEDDING_BACKEND` requires a service restart.
 | HTTP code | Body | When |
 |-----------|------|------|
 | `200` | Embeddings or batch response | Success |
-| `400` | `{"error": "dimensions must be 1024 or 512"}` | Invalid `dimensions`, `encoding_format`, or empty `input`/`inputs` |
-| `500` | `{"error": "embedding generation failed"}` | TEI inference error; cache error |
-| `503` | — | Not currently emitted by the service; reserved for future restart or startup probing |
+| `400` | Error envelope (`invalid_json`, `input_required`, `dimensions_invalid`, `encoding_format_invalid`, `priority_invalid`) | Invalid JSON, `dimensions`, `encoding_format`, `priority`, or empty `input`/`inputs` |
+| `429` | Error envelope (`rate_limit_exceeded`) + `Retry-After` | Per-IP or shared per-user (`/v1/embeddings`, `/v1/queue`) token bucket exhausted |
+| `500` | Error envelope (`internal_error`) | TEI inference error; cache error |
+| `503` | Error envelope (`model_not_loaded`, `model_overloaded`, `shutting_down`) + `Retry-After` | Warmup incomplete (`Retry-After: 5`), synchronous `FD_MAX_IN_FLIGHT` or queue capacity exhausted (`Retry-After: 5`), or server shutting down (`Retry-After: 30`) |
 
 ### `embedding generation failed` (500)
 

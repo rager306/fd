@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,13 +12,15 @@ import (
 	"testing"
 	"time"
 
+	"fd-api/cache"
+	"fd-api/embed"
 	"fd-api/handlers"
+	"fd-api/lifecycle"
+	"fd-api/middleware"
 	"fd-api/observability"
 	"fd-api/queue"
 
 	"github.com/gin-gonic/gin"
-	"io"
-	"log/slog"
 )
 
 // queueTestEmbedder returns the same count of 1024-dim embeddings as inputs.
@@ -177,4 +182,328 @@ func TestQueuePollReturns404ForUnknownId(t *testing.T) {
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", w.Code)
 	}
+}
+
+func setupMountedQueueRouter(
+	t *testing.T,
+	state *lifecycle.State,
+	emb embed.Embedder,
+	maxInFlight int64,
+	ipLimiter gin.HandlerFunc,
+	userLimiter gin.HandlerFunc,
+	queueCap int,
+	resultMaxEntries int,
+) *gin.Engine {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	local := cache.NewLocalCache(1024, time.Minute)
+	t.Cleanup(func() { _ = local.Close() })
+	tiered := cache.NewTieredCache(local, nil, time.Minute)
+	metrics := observability.NewMetrics()
+
+	r := gin.New()
+	if ipLimiter != nil {
+		r.Use(ipLimiter)
+	}
+	if userLimiter == nil {
+		userLimiter = middleware.UserRateLimit(false, 1000)
+	}
+	r.GET("/metrics", metrics.Handler())
+
+	stopQueue := mountQueueRoutes(r, queueRoutesConfig{
+		queueLimits: queueLimits{
+			queueCap:         queueCap,
+			resultMaxBytes:   queue.DefaultResultMaxBytes,
+			resultMaxEntries: resultMaxEntries,
+			batchMaxSize:     32,
+			batchWindow:      5 * time.Millisecond,
+		},
+		modelID:         lifecycleTestModel,
+		embeddingClient: emb,
+		cache:           tiered,
+		lifecycleState:  state,
+		userRateLimit:   userLimiter,
+		metrics:         metrics,
+		logger:          logger,
+	})
+	t.Cleanup(stopQueue)
+
+	embedHandler := handlers.NewEmbeddingsHandler(emb, tiered, lifecycleTestModel, logger)
+	v1BatchHandler := handlers.NewV1BatchHandler(emb, tiered, logger)
+	batchHandler := handlers.NewBatchHandler(emb, tiered, lifecycleTestModel, logger)
+	mountEmbeddingRoutes(r, userLimiter, state, maxInFlight, embedHandler, v1BatchHandler, batchHandler)
+	return r
+}
+
+func pollQueueUntilOK(t *testing.T, r http.Handler, id string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		req := httptest.NewRequest(http.MethodGet, "/v1/queue/"+id, http.NoBody)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code == http.StatusOK {
+			return
+		}
+		if w.Code != http.StatusAccepted {
+			t.Fatalf("poll %s status = %d; body=%s", id, w.Code, w.Body.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("queue request %s did not reach 200 within 2s", id)
+}
+
+func postJSONRoute(r http.Handler, path, body, remoteAddr string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	if remoteAddr != "" {
+		req.RemoteAddr = remoteAddr
+	}
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	return w
+}
+
+func TestQueueReadinessAndShutdownGating(t *testing.T) {
+	state := lifecycle.NewState()
+	r := setupMountedQueueRouter(t, state, &queueTestEmbedder{}, 0, nil, nil, 8, queue.DefaultResultMaxEntries)
+
+	beforeWarmup := postQueue(r, `{"input":["hello"]}`)
+	if beforeWarmup.Code != http.StatusServiceUnavailable {
+		t.Fatalf("before warmup status = %d, want 503; body=%s", beforeWarmup.Code, beforeWarmup.Body.String())
+	}
+	assertErrorEnvelope(t, beforeWarmup, handlers.CodeModelNotLoaded, "5")
+
+	state.MarkWarmupDone()
+	accepted := postQueue(r, `{"input":["hello"]}`)
+	if accepted.Code != http.StatusAccepted {
+		t.Fatalf("after warmup status = %d, want 202; body=%s", accepted.Code, accepted.Body.String())
+	}
+	id := accepted.Header().Get("X-Request-Id")
+	pollQueueUntilOK(t, r, id)
+
+	state.BeginShutdown()
+	duringShutdown := postQueue(r, `{"input":["world"]}`)
+	if duringShutdown.Code != http.StatusServiceUnavailable {
+		t.Fatalf("during shutdown status = %d, want 503; body=%s", duringShutdown.Code, duringShutdown.Body.String())
+	}
+	assertErrorEnvelope(t, duringShutdown, handlers.CodeShuttingDown, "30")
+
+	// GET /v1/queue/:id remains ungated during shutdown.
+	req := httptest.NewRequest(http.MethodGet, "/v1/queue/"+id, http.NoBody)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("poll during shutdown status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestQueueAcceptedWhenSyncMaxInFlightSaturated(t *testing.T) {
+	state := lifecycle.NewState()
+	state.MarkWarmupDone()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int64
+	emb := &lifecycleTestEmbedder{embedFunc: func(_ context.Context, texts []string) ([][]float32, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		out := make([][]float32, len(texts))
+		for i := range texts {
+			out[i] = make([]float32, 1024)
+		}
+		return out, nil
+	}}
+
+	r := setupMountedQueueRouter(t, state, emb, 1, nil, nil, 8, queue.DefaultResultMaxEntries)
+
+	syncDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		syncDone <- postJSONRoute(r, "/v1/embeddings", `{"input":["sync-block"]}`, "")
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("sync request did not start")
+	}
+
+	syncOverloaded := postJSONRoute(r, "/v1/embeddings", `{"input":["sync-overflow"]}`, "")
+	if syncOverloaded.Code != http.StatusServiceUnavailable {
+		t.Fatalf("saturated sync status = %d, want 503", syncOverloaded.Code)
+	}
+	assertErrorEnvelope(t, syncOverloaded, handlers.CodeModelOverloaded, "5")
+
+	queued := postQueue(r, `{"input":["async-while-sync-full"]}`)
+	if queued.Code != http.StatusAccepted {
+		t.Fatalf("queue submit while sync saturated = %d, want 202; body=%s", queued.Code, queued.Body.String())
+	}
+	id := queued.Header().Get("X-Request-Id")
+
+	close(release)
+	select {
+	case w := <-syncDone:
+		if w.Code != http.StatusOK {
+			t.Fatalf("first sync status = %d, want 200; body=%s", w.Code, w.Body.String())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first sync request did not finish")
+	}
+	pollQueueUntilOK(t, r, id)
+}
+
+func TestQueueSharesUserRateLimitWithEmbeddingsAndBatchUsesIPOnly(t *testing.T) {
+	state := lifecycle.NewState()
+	state.MarkWarmupDone()
+	ipLimiter := middleware.IPRateLimit(true, 5)
+	userLimiter := middleware.UserRateLimit(true, 1)
+	r := setupMountedQueueRouter(t, state, &queueTestEmbedder{}, 0, ipLimiter, userLimiter, 8, queue.DefaultResultMaxEntries)
+
+	const peer = "127.0.0.1:4321"
+	first := postJSONRoute(r, "/v1/embeddings", `{"input":["a"],"user":"alice"}`, peer)
+	if first.Code != http.StatusOK {
+		t.Fatalf("alice /v1/embeddings status = %d, want 200; body=%s", first.Code, first.Body.String())
+	}
+
+	aliceQueue := postJSONRoute(r, "/v1/queue", `{"input":["b"],"user":"alice"}`, peer)
+	if aliceQueue.Code != http.StatusTooManyRequests {
+		t.Fatalf("alice /v1/queue status = %d, want 429; body=%s", aliceQueue.Code, aliceQueue.Body.String())
+	}
+	if aliceQueue.Header().Get("Retry-After") == "" {
+		t.Fatal("alice 429 missing Retry-After header")
+	}
+	var errEnv handlers.ErrorResponse
+	if err := json.Unmarshal(aliceQueue.Body.Bytes(), &errEnv); err != nil {
+		t.Fatalf("unmarshal 429: %v", err)
+	}
+	if errEnv.Error.Code != handlers.CodeRateLimitExceeded {
+		t.Fatalf("error.code = %q, want %q", errEnv.Error.Code, handlers.CodeRateLimitExceeded)
+	}
+
+	bobQueue := postJSONRoute(r, "/v1/queue", `{"input":["c"],"user":"bob"}`, peer)
+	if bobQueue.Code != http.StatusAccepted {
+		t.Fatalf("bob /v1/queue status = %d, want 202; body=%s", bobQueue.Code, bobQueue.Body.String())
+	}
+
+	v1Batch := postJSONRoute(r, "/v1/batch", `{"batches":[["d"]]}`, peer)
+	if v1Batch.Code != http.StatusOK {
+		t.Fatalf("/v1/batch status = %d, want 200; body=%s", v1Batch.Code, v1Batch.Body.String())
+	}
+	legacyBatch := postJSONRoute(r, "/embeddings/batch", `{"inputs":["e"]}`, peer)
+	if legacyBatch.Code != http.StatusOK {
+		t.Fatalf("/embeddings/batch status = %d, want 200; body=%s", legacyBatch.Code, legacyBatch.Body.String())
+	}
+	// 6th request from the same IP exceeds the 5-RPM IP limiter on batch routes.
+	ipLimited := postJSONRoute(r, "/v1/batch", `{"batches":[["f"]]}`, peer)
+	if ipLimited.Code != http.StatusTooManyRequests {
+		t.Fatalf("batch IP-limited status = %d, want 429; body=%s", ipLimited.Code, ipLimited.Body.String())
+	}
+}
+
+func TestQueueMetricsWiredEndToEndOnMetricsScrape(t *testing.T) {
+	state := lifecycle.NewState()
+	state.MarkWarmupDone()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int64
+	emb := &lifecycleTestEmbedder{embedFunc: func(_ context.Context, texts []string) ([][]float32, error) {
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		out := make([][]float32, len(texts))
+		for i := range texts {
+			out[i] = make([]float32, 1024)
+		}
+		return out, nil
+	}}
+
+	// queueCap=1, resultMaxEntries=3 so we can observe depth=1, channel-full
+	// rejection, and worker completion across all 5 fd_queue_* collectors.
+	r := setupMountedQueueRouter(t, state, emb, 0, nil, nil, 1, 3)
+
+	first := postQueue(r, `{"input":["q-item-1"]}`)
+	if first.Code != http.StatusAccepted {
+		t.Fatalf("first submit = %d", first.Code)
+	}
+	id1 := first.Header().Get("X-Request-Id")
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not enter Embed for item 1")
+	}
+
+	// Item 2 sits buffered in queueItems (depth == 1).
+	second := postQueue(r, `{"input":["q-item-2"]}`)
+	if second.Code != http.StatusAccepted {
+		t.Fatalf("second submit = %d", second.Code)
+	}
+	id2 := second.Header().Get("X-Request-Id")
+
+	// Channel is now full (cap=1), so item 3 triggers rejected counter.
+	rejected := postQueue(r, `{"input":["q-item-3"]}`)
+	if rejected.Code != http.StatusServiceUnavailable {
+		t.Fatalf("channel-full submit = %d, want 503", rejected.Code)
+	}
+
+	scrape := func() string {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", http.NoBody))
+		if w.Code != http.StatusOK {
+			t.Fatalf("/metrics status = %d", w.Code)
+		}
+		return w.Body.String()
+	}
+
+	midBody := scrape()
+	if !strings.Contains(midBody, "fd_queue_depth 1") {
+		t.Fatalf("expected fd_queue_depth 1 while item 2 is buffered:\n%s", midBody)
+	}
+
+	close(release)
+	pollQueueUntilOK(t, r, id1)
+	pollQueueUntilOK(t, r, id2)
+
+	// Re-submit an already-cached text to prove queue worker populated L1 cache.
+	cached := postQueue(r, `{"input":["q-item-1"]}`)
+	if cached.Code != http.StatusAccepted {
+		t.Fatalf("cached submit = %d", cached.Code)
+	}
+	pollQueueUntilOK(t, r, cached.Header().Get("X-Request-Id"))
+	if calls.Load() != 2 {
+		t.Fatalf("embed calls = %d, want 2 (third submission should hit L1 cache)", calls.Load())
+	}
+
+	waitForMetricsContains(t, scrape, []string{
+		"fd_queue_depth 0",
+		"fd_queue_drain_total 3",
+		`fd_queue_submit_total{result="accepted"} 3`,
+		`fd_queue_submit_total{result="rejected"} 1`,
+		"fd_queue_batch_size_count 3",
+		"fd_queue_process_duration_seconds_count 3",
+	})
+}
+
+func waitForMetricsContains(t *testing.T, scrape func() string, expected []string) {
+	t.Helper()
+	var finalBody string
+	missing := ""
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		finalBody = scrape()
+		missing = ""
+		for _, want := range expected {
+			if !strings.Contains(finalBody, want) {
+				missing = want
+				break
+			}
+		}
+		if missing == "" {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("final /metrics missing %q within 2s:\n%s", missing, finalBody)
 }

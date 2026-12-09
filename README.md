@@ -234,7 +234,7 @@ Rate-limited responses carry `Retry-After` with the seconds until the next token
 
 `POST /v1/cache/flush` ignores its body and returns the number of L2 keys removed. `POST /v1/cache/delete` accepts `{"input":"text"}` or `{"input":["a","b"]}` (optional `dimensions` 512 or 1024) and evicts the canonical L1 entry plus both `:d1024` and legacy `:d512` L2 keys for each text regardless of the requested dimension; it reports how many inputs it processed, not how many keys existed. Existing `REDIS_CACHE_NO_EXPIRE=true` deployments upgrading from pre-canonical caches should run `/v1/cache/flush` once to reclaim unreferenced legacy `:d512` keys.
 
-The queue is enabled only with `FD_QUEUE_ENABLED=true`. Submit accepts the same body as `/v1/embeddings` and returns `202` with `X-Request-Id`. Terminal results are retained for five minutes after completion; pending requests reserve capacity until they finish. Results are lost on restart; items still queued at shutdown are marked failed when the worker drains them.
+The queue is enabled only with `FD_QUEUE_ENABLED=true`. `POST /v1/queue` accepts the same body as `/v1/embeddings`, enforces readiness/shutdown gating (`503 model_not_loaded` during warmup, `503 shutting_down` during shutdown, independent of `FD_MAX_IN_FLIGHT`) and shares the per-user rate limiter with `/v1/embeddings`, and returns `202` with `X-Request-Id`. `GET /v1/queue/:id` stays ungated so callers can poll existing jobs during shutdown. The queue worker integrates with the shared canonical 1024-d L1/L2 cache: each drain cycle collects up to `FD_QUEUE_BATCH_MAX_SIZE` items and 128 texts (still admitting an oversized single item), completes 100%-cache-hit items immediately without waiting on TEI, sends remaining unique misses in `<=32`-text length-sorted TEI chunks with per-chunk cache backfill, and isolates non-context TEI errors to only the items referencing the failed chunk. Terminal results are retained for five minutes after completion; pending requests reserve capacity until they finish. Results are lost on restart; items still queued at shutdown are marked failed when the worker drains them.
 
 Both queue result limits must be positive integers when configured; invalid values prevent startup when the queue is enabled.
 
@@ -288,7 +288,7 @@ Zero, negative, or unparseable values for any of the three deadlines fall back t
 | `FD_RATE_LIMIT_IP_RPM` | `100` | Per-IP requests per minute. |
 | `FD_RATE_LIMIT_USER_RPM` | `1000` | Per-`user` requests per minute. |
 
-CORS allows `GET, POST, OPTIONS` and the `Content-Type`, `Authorization`, and `X-Request-Id` request headers; preflight returns `204`. The per-IP limiter applies to every route when enabled. The per-user limiter applies to the embedding and batch routes, and only when the request carries `user`.
+CORS allows `GET, POST, OPTIONS` and the `Content-Type`, `Authorization`, and `X-Request-Id` request headers; preflight returns `204`. The per-IP limiter applies to every route when enabled. The per-user limiter uses a single shared token bucket across `POST /v1/embeddings` and `POST /v1/queue` when the request carries `user`; `/v1/batch` and `/embeddings/batch` carry no `user` field and remain governed by per-IP rate limiting.
 
 ### Coalescing, queue, warmup, observability
 
@@ -353,7 +353,7 @@ Logs are structured JSON on stdout; request bodies and secrets are never logged.
 - Lifecycle: `fd_model_loaded`, `fd_in_flight_requests`, `fd_in_flight_capacity`.
 - Cache: `fd_cache_hits_total{result="hit|miss",tier="l1|l2|miss|all"}`, `fd_cache_entries{tier}`, `fd_cache_memory_bytes{tier}`, `fd_cache_lookup_duration_seconds`, `fd_cache_evictions_total` (capacity evictions only, not TTL expiry).
 - TEI: `fd_tei_request_duration_seconds`, `fd_tei_requests_in_flight`, `fd_tei_errors_total{reason="timeout|http_error|circuit_open|model_mismatch|transport"}`, `fd_tei_batch_fill_ratio`.
-- Queue: `fd_queue_depth`, `fd_queue_drain_total`, `fd_queue_submit_total{result}`, `fd_queue_batch_size`, `fd_queue_process_duration_seconds`. These collectors are registered, but this tree does not increment them yet.
+- Queue: `fd_queue_depth` (sampled at scrape time from the channel buffer), `fd_queue_drain_total`, `fd_queue_submit_total{result="accepted|rejected"}`, `fd_queue_batch_size` (items per worker batch cycle), `fd_queue_process_duration_seconds`. Active when `FD_QUEUE_ENABLED=true`.
 
 `fd_cache_entries` and `fd_cache_memory_bytes` are sampled at scrape time. L2 uses `SCAN` over the namespace, so scrape cost grows with key count.
 
