@@ -3,8 +3,11 @@ package embed
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -37,16 +40,34 @@ func makeTestVector(dim int, base float32) []float32 {
 
 func marshalTEIEmbeddings(t *testing.T, vectors ...[]float32) []byte {
 	t.Helper()
-	data := make([]teiEmbeddingObj, len(vectors))
+	data := make([]map[string]any, len(vectors))
 	for i, v := range vectors {
-		data[i] = teiEmbeddingObj{Embedding: v}
+		data[i] = map[string]any{"embedding": v}
 	}
-	payload, err := json.Marshal(teiResponse{
-		Object: ObjectList,
-		Data:   data,
+	payload, err := json.Marshal(map[string]any{
+		"object": ObjectList,
+		"data":   data,
 	})
 	if err != nil {
 		t.Fatalf("marshal TEI response: %v", err)
+	}
+	return payload
+}
+
+func marshalTEIBase64Embeddings(t *testing.T, vectors ...[]float32) []byte {
+	t.Helper()
+	data := make([]map[string]any, len(vectors))
+	for i, v := range vectors {
+		data[i] = map[string]any{
+			"embedding": base64.StdEncoding.EncodeToString(Float32SliceToBytes(v)),
+		}
+	}
+	payload, err := json.Marshal(map[string]any{
+		"object": ObjectList,
+		"data":   data,
+	})
+	if err != nil {
+		t.Fatalf("marshal TEI base64 response: %v", err)
 	}
 	return payload
 }
@@ -58,6 +79,9 @@ func assertCapturedTEIRequest(t *testing.T, captured teiRequest, wantModel strin
 	}
 	if !captured.Truncate {
 		t.Fatal("request truncate = false, want true")
+	}
+	if captured.EncodingFormat != EncodingFormatBase64 {
+		t.Fatalf("request encoding_format = %q, want %q", captured.EncodingFormat, EncodingFormatBase64)
 	}
 	inputs, ok := captured.Input.([]any)
 	if !ok {
@@ -668,4 +692,188 @@ func TestTEIClientEmbedDrainsErrorBodyUpToCapBeforeClose(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTEIClientEmbedDecodesBase64ExactCapacityAndBitIdentity(t *testing.T) {
+	vec0 := makeTestVector(testExpectedDim, -0.5)
+	vec0[7] = 3.1415927
+	vec1 := makeTestVector(testExpectedDim, 0.25)
+	respBody := marshalTEIBase64Embeddings(t, vec0, vec1)
+
+	var captured teiRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&captured); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		w.Header().Set(testContentTypeHdr, testContentTypeJSON)
+		_, _ = w.Write(respBody)
+	}))
+	defer server.Close()
+
+	client := NewTEIClient(server.URL, testTEIModel, server.Client())
+	got, err := client.Embed(context.Background(), []string{testInputFirst, testInputSecond})
+	if err != nil {
+		t.Fatalf("Embed base64 returned error: %v", err)
+	}
+	assertCapturedTEIRequest(t, captured, testTEIModel, testInputFirst, testInputSecond)
+	if len(got) != 2 {
+		t.Fatalf("len(got) = %d, want 2", len(got))
+	}
+	for i, want := range [][]float32{vec0, vec1} {
+		if len(got[i]) != testExpectedDim || cap(got[i]) != testExpectedDim {
+			t.Fatalf("vec[%d] len/cap = (%d, %d), want (%d, %d)", i, len(got[i]), cap(got[i]), testExpectedDim, testExpectedDim)
+		}
+		for j := range want {
+			if math.Float32bits(got[i][j]) != math.Float32bits(want[j]) {
+				t.Fatalf("vec[%d][%d] bits = 0x%08x, want 0x%08x", i, j, math.Float32bits(got[i][j]), math.Float32bits(want[j]))
+			}
+		}
+	}
+}
+
+func TestTEIClientEmbedRejectsBadBase64PayloadsAndNonFiniteFloats(t *testing.T) {
+	encodeBits := func(bits uint32) []byte {
+		raw := make([]byte, testExpectedDim*4)
+		binary.LittleEndian.PutUint32(raw[0:4], bits)
+		b64 := base64.StdEncoding.EncodeToString(raw)
+		payload, err := json.Marshal(map[string]any{
+			"object": ObjectList,
+			"data":   []map[string]any{{"embedding": b64}},
+		})
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		return payload
+	}
+
+	cases := []struct {
+		name        string
+		body        []byte
+		wantErrPart string
+		wantReason  string
+	}{
+		{
+			name:        "base64_dim_0",
+			body:        marshalTEIBase64Embeddings(t, makeTestVector(0, 1)),
+			wantErrPart: "wrong dimension",
+			wantReason:  testErrModelMismatch,
+		},
+		{
+			name:        "base64_dim_512",
+			body:        marshalTEIBase64Embeddings(t, makeTestVector(512, 1)),
+			wantErrPart: "wrong dimension",
+			wantReason:  testErrModelMismatch,
+		},
+		{
+			name:        "base64_dim_1025",
+			body:        marshalTEIBase64Embeddings(t, makeTestVector(1025, 1)),
+			wantErrPart: "wrong dimension",
+			wantReason:  testErrModelMismatch,
+		},
+		{
+			name:        "malformed_base64",
+			body:        []byte(`{"object":"list","data":[{"embedding":"not!!valid!!base64"}]}`),
+			wantErrPart: "decode error",
+			wantReason:  teiErrReasonTransport,
+		},
+		{
+			name:        "misaligned_base64_bytes",
+			body:        []byte(`{"object":"list","data":[{"embedding":"AQID"}]}`),
+			wantErrPart: "decode error",
+			wantReason:  teiErrReasonTransport,
+		},
+		{
+			name:        "null_embedding",
+			body:        []byte(`{"object":"list","data":[{"embedding":null}]}`),
+			wantErrPart: "decode error",
+			wantReason:  teiErrReasonTransport,
+		},
+		{
+			name:        "nan_float32",
+			body:        encodeBits(0x7fc00000),
+			wantErrPart: "non-finite",
+			wantReason:  teiErrReasonTransport,
+		},
+		{
+			name:        "pos_inf_float32",
+			body:        encodeBits(0x7f800000),
+			wantErrPart: "non-finite",
+			wantReason:  teiErrReasonTransport,
+		},
+		{
+			name:        "neg_inf_float32",
+			body:        encodeBits(0xff800000),
+			wantErrPart: "non-finite",
+			wantReason:  teiErrReasonTransport,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set(testContentTypeHdr, testContentTypeJSON)
+				_, _ = w.Write(tc.body)
+			}))
+			defer server.Close()
+
+			var gotReason string
+			client := NewTEIClient(server.URL, testTEIModel, server.Client()).WithObservers(Observers{
+				ObserveError: func(reason string) { gotReason = reason },
+			})
+			_, err := client.Embed(context.Background(), []string{testInputFirst})
+			if err == nil {
+				t.Fatalf("Embed error = nil, want error containing %q", tc.wantErrPart)
+			}
+			if !strings.Contains(err.Error(), tc.wantErrPart) {
+				t.Fatalf("err = %q, want substring %q", err.Error(), tc.wantErrPart)
+			}
+			if gotReason != tc.wantReason {
+				t.Fatalf("error reason = %q, want %q", gotReason, tc.wantReason)
+			}
+		})
+	}
+}
+
+func BenchmarkDecodeTEIEmbeddings(b *testing.B) {
+	const batchSize = 32
+	vectors := make([][]float32, batchSize)
+	for i := range vectors {
+		vectors[i] = makeTestVector(testExpectedDim, float32(i)*0.01)
+	}
+	floatData := make([]map[string]any, batchSize)
+	b64Data := make([]map[string]any, batchSize)
+	for i, v := range vectors {
+		floatData[i] = map[string]any{"embedding": v}
+		b64Data[i] = map[string]any{"embedding": base64.StdEncoding.EncodeToString(Float32SliceToBytes(v))}
+	}
+	floatPayload, err := json.Marshal(map[string]any{"object": ObjectList, "data": floatData})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b64Payload, err := json.Marshal(map[string]any{"object": ObjectList, "data": b64Data})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("Float32JSON_32x1024", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(floatPayload)))
+		for i := 0; i < b.N; i++ {
+			embs, err := decodeTEIEmbeddings(bytes.NewReader(floatPayload), batchSize)
+			if err != nil || len(embs) != batchSize {
+				b.Fatalf("decode failed: len=%d err=%v", len(embs), err)
+			}
+		}
+	})
+
+	b.Run("Base64_32x1024", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(b64Payload)))
+		for i := 0; i < b.N; i++ {
+			embs, err := decodeTEIEmbeddings(bytes.NewReader(b64Payload), batchSize)
+			if err != nil || len(embs) != batchSize {
+				b.Fatalf("decode failed: len=%d err=%v", len(embs), err)
+			}
+		}
+	})
 }
