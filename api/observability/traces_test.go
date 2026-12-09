@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 )
@@ -89,8 +91,48 @@ func TestTraceStoreRingKeepsLastEntries(t *testing.T) {
 
 func TestTraceStoreDisabledRecordsNothing(t *testing.T) {
 	store := NewTraceStore(3, false)
+	if store.entries != nil {
+		t.Fatal("disabled TraceStore should not allocate backing slice")
+	}
 	store.Add(TraceEntry{Path: "/x"})
-	if entries := store.Snapshot(); len(entries) != 0 {
-		t.Fatalf("disabled store entries = %d, want 0", len(entries))
+	entries := store.Snapshot()
+	if entries == nil || len(entries) != 0 {
+		t.Fatalf("disabled store entries = %#v, want non-nil empty slice", entries)
+	}
+}
+
+func TestTraceStoreSkipsProbesAndCapsFieldLengths(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store := NewTraceStore(10, true)
+	r := gin.New()
+	r.Use(store.Middleware("test-model"))
+	for _, probe := range []string{"/live", "/ready", "/health", "/v1/healthcheck", "/metrics"} {
+		r.GET(probe, func(c *gin.Context) { c.Status(http.StatusOK) })
+	}
+	r.GET("/work/*any", func(c *gin.Context) {
+		c.Header("X-Request-Id", strings.Repeat("я", 200))
+		c.Status(http.StatusOK)
+	})
+
+	for _, probe := range []string{"/live", "/ready", "/health", "/v1/healthcheck", "/metrics"} {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, probe, http.NoBody))
+	}
+	if got := len(store.Snapshot()); got != 0 {
+		t.Fatalf("probe requests recorded %d traces, want 0", got)
+	}
+
+	w := httptest.NewRecorder()
+	longPath := "/work/" + strings.Repeat("a", 500)
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, longPath, http.NoBody))
+	entries := store.Snapshot()
+	if len(entries) != 1 {
+		t.Fatalf("entries = %d, want 1", len(entries))
+	}
+	if len(entries[0].RequestID) > maxTraceRequestIDBytes || !utf8.ValidString(entries[0].RequestID) {
+		t.Fatalf("RequestID len=%d valid=%v", len(entries[0].RequestID), utf8.ValidString(entries[0].RequestID))
+	}
+	if len(entries[0].Path) > maxTracePathBytes || !utf8.ValidString(entries[0].Path) {
+		t.Fatalf("Path len=%d valid=%v", len(entries[0].Path), utf8.ValidString(entries[0].Path))
 	}
 }

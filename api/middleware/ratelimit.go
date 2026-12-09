@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"container/list"
 	"math"
 	"os"
 	"strconv"
@@ -27,17 +28,20 @@ const (
 )
 
 type rateBucket struct {
+	key    string
 	tokens float64
 	last   time.Time
 }
 
-// RateLimiter is a concurrency-safe per-key token bucket limiter.
+// RateLimiter is a concurrency-safe per-key token bucket limiter backed by an
+// O(1) LRU list so key churn never scans the full map under lock.
 type RateLimiter struct {
 	limit    int
 	limitStr string
 	now      func() time.Time
 	mu       sync.Mutex
-	items    map[string]*rateBucket
+	items    map[string]*list.Element
+	lru      list.List
 }
 
 // NewRateLimiter constructs a token bucket limiter with rpm capacity/refill.
@@ -46,7 +50,7 @@ func NewRateLimiter(rpm int) *RateLimiter {
 		rpm = defaultIPRateLimitRPM
 	}
 	// ⚡ Bolt: Precompute static limit string to avoid strconv.Itoa heap allocation per request.
-	return &RateLimiter{limit: rpm, limitStr: strconv.Itoa(rpm), now: time.Now, items: make(map[string]*rateBucket)}
+	return &RateLimiter{limit: rpm, limitStr: strconv.Itoa(rpm), now: time.Now, items: make(map[string]*list.Element)}
 }
 
 // IPRateLimitFromEnv returns per-IP rate limiting middleware from env.
@@ -76,6 +80,9 @@ func IPRateLimit(enabled bool, rpm int) gin.HandlerFunc {
 
 // UserRateLimit limits requests by request.user when enabled and present.
 func UserRateLimit(enabled bool, rpm int) gin.HandlerFunc {
+	if rpm <= 0 {
+		rpm = defaultUserRateLimitRPM
+	}
 	limiter := NewRateLimiter(rpm)
 	return func(c *gin.Context) {
 		if !enabled {
@@ -114,16 +121,27 @@ func (l *RateLimiter) allow(c *gin.Context, key string) bool {
 // requests.
 func (l *RateLimiter) take(key string) (allowed bool, remaining, reset, retryAfter int) {
 	now := l.now()
-	bucket := l.items[key]
-	if bucket == nil {
+	elem := l.items[key]
+	var bucket *rateBucket
+	if elem == nil {
 		l.makeRoomForNewKey(now)
-		bucket = &rateBucket{tokens: float64(l.limit), last: now}
-		l.items[key] = bucket
+		bucket = &rateBucket{key: key, tokens: float64(l.limit), last: now}
+		l.items[key] = l.lru.PushFront(bucket)
+	} else {
+		bucket = elem.Value.(*rateBucket)
+		// Move active keys (both allowed and throttled) to front so key churn
+		// evicts oldest inactive entries rather than resetting throttled callers.
+		l.lru.MoveToFront(elem)
 	}
 	refillRate := float64(l.limit) / rateLimitWindowSeconds
 	elapsed := now.Sub(bucket.last).Seconds()
+	if elapsed < 0 {
+		elapsed = 0
+	}
 	bucket.tokens = min(float64(l.limit), bucket.tokens+elapsed*refillRate)
-	bucket.last = now
+	if now.After(bucket.last) {
+		bucket.last = now
+	}
 
 	if bucket.tokens < 1 {
 		retryAfter = int(math.Ceil((1 - bucket.tokens) / refillRate))
@@ -142,35 +160,28 @@ func (l *RateLimiter) makeRoomForNewKey(now time.Time) {
 	if len(l.items) < maxRateLimitKeys {
 		return
 	}
-	l.pruneExpired(now)
+	l.pruneExpiredTail(now)
 	if len(l.items) < maxRateLimitKeys {
 		return
 	}
-	l.evictOldest()
+	if back := l.lru.Back(); back != nil {
+		b := back.Value.(*rateBucket)
+		l.lru.Remove(back)
+		delete(l.items, b.key)
+	}
 }
 
-func (l *RateLimiter) pruneExpired(now time.Time) {
+func (l *RateLimiter) pruneExpiredTail(now time.Time) {
 	expiry := time.Duration(rateLimitWindowSeconds) * time.Second
-	for key, bucket := range l.items {
-		if now.Sub(bucket.last) >= expiry {
-			delete(l.items, key)
+	for back := l.lru.Back(); back != nil; {
+		b := back.Value.(*rateBucket)
+		if now.Sub(b.last) < expiry {
+			return
 		}
-	}
-}
-
-func (l *RateLimiter) evictOldest() {
-	var oldestKey string
-	var oldestTime time.Time
-	first := true
-	for key, bucket := range l.items {
-		if first || bucket.last.Before(oldestTime) {
-			oldestKey = key
-			oldestTime = bucket.last
-			first = false
-		}
-	}
-	if oldestKey != "" {
-		delete(l.items, oldestKey)
+		prev := back.Prev()
+		l.lru.Remove(back)
+		delete(l.items, b.key)
+		back = prev
 	}
 }
 
