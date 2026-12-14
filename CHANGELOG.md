@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Security
+
+- Raised the Go module and CI toolchain minimum (`api/go.mod`, `tests/integration/go.mod`) to Go `1.26.12`, upgraded indirect `golang.org/x/net` to `v0.64.0`, and updated both Docker builders (`api/Dockerfile`, `api/Dockerfile.tests`) to `golang:1.27.5-alpine` to remediate `GO-2026-7049`, `GO-2026-7051`, and `GO-2026-7052`.
+
 ### Added
 
 - Added public `GET /help` self-describing API guide (`api/handlers/help.go`, OpenAPI 3.1 `HelpResponse`, route/auth parity test in `api/openapi_parity_test.go`) returning structured JSON by default or a terminal-friendly plain-text manual via `?format=text` / `Accept: text/plain` (`Vary: Accept`), with live readiness/feature flags, constant-sourced limits, grouped endpoint catalog, headers, error codes, and secret-free `curl` quick-start snippets.

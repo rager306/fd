@@ -1,7 +1,7 @@
 # FD Embedding Service
 
 [![Go Quality](https://github.com/rager306/fd/actions/workflows/go-quality.yml/badge.svg?branch=master)](https://github.com/rager306/fd/actions/workflows/go-quality.yml)
-[![Go](https://img.shields.io/badge/Go-1.26.11-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.26.12-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 [![Version](https://img.shields.io/badge/version-1.0.3-blue)](./CHANGELOG.md)
 [![Contributor Covenant](https://img.shields.io/badge/Contributor%20Covenant-3.0-4baaaa.svg)](./CODE_OF_CONDUCT.md)
@@ -383,7 +383,7 @@ The `api` container is a minimal shell-less non-root `FROM scratch` image (`USER
 
 ## Development
 
-The module lives in `api/` and declares `go 1.26.11`; CI reads the toolchain from `api/go.mod`. Run the full local CI gate from the repository root with `make check`:
+The module lives in `api/` and declares `go 1.26.12`; CI reads the toolchain from `api/go.mod`. Run the full local CI gate from the repository root with `make check`:
 
 ```bash
 make check          # fmt, vet, vet-integration, lint (18 linters), test (-short -race), vuln
