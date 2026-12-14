@@ -4,14 +4,20 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"log/slog"
+	"net"
 	"slices"
 
 	"fd-api/embed"
+
+	"github.com/gin-gonic/gin"
 )
 
 const (
 	batchTEISubBatchSize  = 32
 	canonicalEmbeddingDim = 1024
+	timeoutRetryAfterSec  = "5"
+	logKeyError           = "error"
 )
 
 var errBatchEmbeddingCountMismatch = errors.New("embedding backend returned wrong vector count")
@@ -22,7 +28,62 @@ type uniqueMiss struct {
 	extraSlots []int
 }
 
-func loadBatchEmbeddings(ctx context.Context, cache EmbeddingCache, embedder embed.Embedder, texts []string, dims int) (vectors [][]float32, cacheMissed bool, err error) {
+func normalizeTEISubBatchSize(size int) int {
+	if size <= 0 || size > batchTEISubBatchSize {
+		return batchTEISubBatchSize
+	}
+	return size
+}
+
+func resolveSubBatchSize(provider func() int) int {
+	if provider == nil {
+		return batchTEISubBatchSize
+	}
+	return normalizeTEISubBatchSize(provider())
+}
+
+func isTimeoutError(ctx context.Context, err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	if ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func writeEmbeddingBackendError(ctx context.Context, c *gin.Context, logger *slog.Logger, logMsg string, err error, attrs ...any) {
+	if errors.Is(err, errBatchEmbeddingCountMismatch) || errors.Is(err, embed.ErrWrongEmbeddingCount) {
+		if logger != nil {
+			args := append([]any{logKeyError, err}, attrs...)
+			logger.Error("embedding count mismatch", args...)
+		}
+		WriteError(c, CodeInternalError, "", "embedding generation failed: model returned wrong count")
+		return
+	}
+	if isTimeoutError(ctx, err) {
+		if logger != nil {
+			args := append([]any{logKeyError, err}, attrs...)
+			logger.Warn(logMsg+" timed out", args...)
+		}
+		WriteErrorWithRetryAfter(
+			c,
+			CodeRequestTimeout,
+			"",
+			"embedding backend timed out; retry with a smaller batch or shorter inputs",
+			timeoutRetryAfterSec,
+		)
+		return
+	}
+	if logger != nil {
+		args := append([]any{logKeyError, err}, attrs...)
+		logger.Error(logMsg, args...)
+	}
+	WriteError(c, CodeInternalError, "", "embedding generation failed")
+}
+
+func loadBatchEmbeddings(ctx context.Context, cache EmbeddingCache, embedder embed.Embedder, texts []string, dims, chunkSize int) (vectors [][]float32, cacheMissed bool, err error) {
 	vectors = make([][]float32, len(texts))
 	if len(texts) == 0 {
 		return vectors, false, nil
@@ -38,8 +99,9 @@ func loadBatchEmbeddings(ctx context.Context, cache EmbeddingCache, embedder emb
 		return cmp.Compare(len(a.text), len(b.text))
 	})
 
-	for chunkStart := 0; chunkStart < len(uniqueMisses); chunkStart += batchTEISubBatchSize {
-		chunkEnd := min(chunkStart+batchTEISubBatchSize, len(uniqueMisses))
+	step := normalizeTEISubBatchSize(chunkSize)
+	for chunkStart := 0; chunkStart < len(uniqueMisses); chunkStart += step {
+		chunkEnd := min(chunkStart+step, len(uniqueMisses))
 		if err := embedAndBackfillChunk(ctx, cache, embedder, uniqueMisses[chunkStart:chunkEnd], vectors, dims); err != nil {
 			return nil, true, err
 		}

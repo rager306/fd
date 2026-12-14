@@ -13,24 +13,43 @@ import (
 	"log/slog"
 )
 
+const defaultBatchReqTimeout = 120 * time.Second
+
 // BatchHandler serves the legacy /embeddings/batch endpoint used by
 // FalkorDB integrations that expect base64 vectors by default.
 type BatchHandler struct {
-	teiClient embed.Embedder
-	cache     EmbeddingCache
-	modelID   string
-	logger    *slog.Logger
+	teiClient      embed.Embedder
+	cache          EmbeddingCache
+	modelID        string
+	requestTimeout time.Duration
+	subBatchSizeFn func() int
+	logger         *slog.Logger
 }
 
 // NewBatchHandler wires the embedder, cache, model ID, and logger used by
 // the legacy batch embeddings endpoint.
 func NewBatchHandler(teiClient embed.Embedder, c EmbeddingCache, modelID string, logger *slog.Logger) *BatchHandler {
 	return &BatchHandler{
-		teiClient: teiClient,
-		cache:     c,
-		modelID:   modelID,
-		logger:    logger,
+		teiClient:      teiClient,
+		cache:          c,
+		modelID:        modelID,
+		requestTimeout: defaultBatchReqTimeout,
+		logger:         logger,
 	}
+}
+
+// SetRequestTimeout configures the per-request context deadline for
+// /embeddings/batch. Non-positive values keep the default 120s timeout.
+func (h *BatchHandler) SetRequestTimeout(timeout time.Duration) {
+	if timeout > 0 {
+		h.requestTimeout = timeout
+	}
+}
+
+// SetSubBatchSizeProvider configures a thread-safe provider returning the
+// effective TEI sub-batch size (clamped to [1, 32]). Must be called at startup.
+func (h *BatchHandler) SetSubBatchSizeProvider(fn func() int) {
+	h.subBatchSizeFn = fn
 }
 
 // CreateBatchEmbeddings serves POST /embeddings/batch (legacy FalkorDB endpoint).
@@ -50,13 +69,16 @@ func (h *BatchHandler) CreateBatchEmbeddings(c *gin.Context) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 120*time.Second)
+	timeout := h.requestTimeout
+	if timeout <= 0 {
+		timeout = defaultBatchReqTimeout
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
 	defer cancel()
 
-	vectors, _, err := loadBatchEmbeddings(ctx, h.cache, h.teiClient, req.Inputs, dims)
+	vectors, _, err := loadBatchEmbeddings(ctx, h.cache, h.teiClient, req.Inputs, dims, resolveSubBatchSize(h.subBatchSizeFn))
 	if err != nil {
-		h.logger.Error("batch embedding error", "error", err, "input_count", len(req.Inputs))
-		WriteError(c, CodeInternalError, "", "embedding generation failed")
+		writeEmbeddingBackendError(ctx, c, h.logger, "batch embedding error", err, "input_count", len(req.Inputs))
 		return
 	}
 

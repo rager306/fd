@@ -23,11 +23,16 @@ const (
 // RuntimeHealth describes the active embedding runtime reported by /health.
 // It is metadata only; readiness still requires a smoke embedding request.
 type RuntimeHealth struct {
-	Backend           string `json:"backend"`
-	Model             string `json:"model,omitempty"`
-	Dimensions        int    `json:"dimensions,omitempty"`
-	ProductionDefault bool   `json:"production_default"`
-	CacheNamespace    string `json:"cache_namespace,omitempty"`
+	Backend                string `json:"backend"`
+	Model                  string `json:"model,omitempty"`
+	Dimensions             int    `json:"dimensions,omitempty"`
+	ProductionDefault      bool   `json:"production_default"`
+	CacheNamespace         string `json:"cache_namespace,omitempty"`
+	MaxBatchRequests       int    `json:"max_batch_requests,omitempty"`
+	MaxClientBatchSize     int    `json:"max_client_batch_size,omitempty"`
+	MaxBatchTokens         int    `json:"max_batch_tokens,omitempty"`
+	RecommendedBatchSize   int    `json:"recommended_batch_size,omitempty"`
+	UpstreamTimeoutSeconds int    `json:"upstream_timeout_seconds,omitempty"`
 }
 
 // HealthError describes the latest lifecycle error visible in /health.
@@ -75,6 +80,7 @@ type HealthOptions struct {
 	InFlightCapacity  *int64
 	Dependencies      *DependencyChecks
 	DependencyTimeout time.Duration
+	RuntimeProvider   func() *RuntimeHealth
 }
 
 // DeepHealthResponse is the wire shape returned by GET /health.
@@ -149,6 +155,9 @@ func writeHealth(c *gin.Context, runtime *RuntimeHealth, state *lifecycle.State,
 	}
 	if opts.Dependencies != nil {
 		response.Dependencies = opts.Dependencies.Check(c.Request.Context(), opts.DependencyTimeout)
+	}
+	if opts.RuntimeProvider != nil {
+		response.Runtime = opts.RuntimeProvider()
 	}
 	c.JSON(httpStatus, response)
 }

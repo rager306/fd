@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"time"
 
@@ -15,9 +14,10 @@ import (
 
 const (
 	// HeaderCache reports whether /v1/embeddings used cache HIT or MISS.
-	HeaderCache = "X-Cache"
-	cacheHit    = "HIT"
-	cacheMiss   = "MISS"
+	HeaderCache                 = "X-Cache"
+	cacheHit                    = "HIT"
+	cacheMiss                   = "MISS"
+	defaultEmbeddingsReqTimeout = 30 * time.Second
 )
 
 // EmbeddingCache is the cache surface used by the embeddings and batch handlers.
@@ -39,6 +39,8 @@ type EmbeddingsHandler struct {
 	cache          EmbeddingCache
 	modelID        string
 	cacheNamespace string
+	requestTimeout time.Duration
+	subBatchSizeFn func() int
 	logger         *slog.Logger
 }
 
@@ -46,10 +48,11 @@ type EmbeddingsHandler struct {
 // the OpenAI-compatible /v1/embeddings endpoint.
 func NewEmbeddingsHandler(teiClient embed.Embedder, c EmbeddingCache, modelID string, logger *slog.Logger) *EmbeddingsHandler {
 	return &EmbeddingsHandler{
-		teiClient: teiClient,
-		cache:     c,
-		modelID:   modelID,
-		logger:    logger,
+		teiClient:      teiClient,
+		cache:          c,
+		modelID:        modelID,
+		requestTimeout: defaultEmbeddingsReqTimeout,
+		logger:         logger,
 	}
 }
 
@@ -58,6 +61,20 @@ func NewEmbeddingsHandler(teiClient embed.Embedder, c EmbeddingCache, modelID st
 // Must be called during startup before serving traffic.
 func (h *EmbeddingsHandler) SetCacheNamespace(namespace string) {
 	h.cacheNamespace = namespace
+}
+
+// SetRequestTimeout configures the per-request context deadline for /v1/embeddings.
+// Non-positive values keep the default 30s timeout. Must be called at startup.
+func (h *EmbeddingsHandler) SetRequestTimeout(timeout time.Duration) {
+	if timeout > 0 {
+		h.requestTimeout = timeout
+	}
+}
+
+// SetSubBatchSizeProvider configures a thread-safe provider returning the
+// effective TEI sub-batch size (clamped to [1, 32]). Must be called at startup.
+func (h *EmbeddingsHandler) SetSubBatchSizeProvider(fn func() int) {
+	h.subBatchSizeFn = fn
 }
 
 // CreateEmbedding serves POST /v1/embeddings.
@@ -85,7 +102,11 @@ func (h *EmbeddingsHandler) CreateEmbedding(c *gin.Context) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+	timeout := h.requestTimeout
+	if timeout <= 0 {
+		timeout = defaultEmbeddingsReqTimeout
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
 	defer cancel()
 
 	embeddings, promptTokens, cacheStatus, ok := h.embeddingsFromCacheOrModel(ctx, req.Input, dims, c)
@@ -118,15 +139,9 @@ func embeddingDefaults(req *embed.EmbeddingsRequest) (dims int, encodingFormat s
 }
 
 func (h *EmbeddingsHandler) embeddingsFromCacheOrModel(ctx context.Context, texts []string, dims int, c *gin.Context) (embeddings [][]float32, promptTokens int, cacheStatus string, ok bool) {
-	vectors, cacheMissed, err := loadBatchEmbeddings(ctx, h.cache, h.teiClient, texts, dims)
+	vectors, cacheMissed, err := loadBatchEmbeddings(ctx, h.cache, h.teiClient, texts, dims, resolveSubBatchSize(h.subBatchSizeFn))
 	if err != nil {
-		if errors.Is(err, errBatchEmbeddingCountMismatch) || errors.Is(err, embed.ErrWrongEmbeddingCount) {
-			h.logger.Error("embedding count mismatch", "input_count", len(texts), "error", err)
-			WriteError(c, CodeInternalError, "", "embedding generation failed: model returned wrong count")
-			return nil, 0, "", false
-		}
-		h.logger.Error("embedding error", "error", err, "input_count", len(texts))
-		WriteError(c, CodeInternalError, "", "embedding generation failed")
+		writeEmbeddingBackendError(ctx, c, h.logger, "embedding error", err, "input_count", len(texts))
 		return nil, 0, "", false
 	}
 

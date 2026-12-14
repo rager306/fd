@@ -20,6 +20,7 @@ import (
 const (
 	expectedTEIEmbeddingDim  = 1024
 	maxTEIResponseDrainBytes = 64 << 10
+	maxTEIInfoResponseBytes  = 64 << 10
 	maxTEIResponseBytes      = 16 << 20
 	maxTEIBase64Len          = 64 << 10
 	float32ExpMask           = 0x7f800000
@@ -30,6 +31,14 @@ const (
 	teiErrReasonModelMismatch = "model_mismatch"
 	teiErrReasonTransport     = "transport"
 )
+
+// TEIInfo captures safe batching and token limits reported by TEI GET /info.
+// Local model paths, commit SHAs, and internal URLs are intentionally excluded.
+type TEIInfo struct {
+	MaxBatchRequests   int `json:"max_batch_requests"`
+	MaxClientBatchSize int `json:"max_client_batch_size"`
+	MaxBatchTokens     int `json:"max_batch_tokens"`
+}
 
 // ErrWrongEmbeddingCount is returned when TEI responds with a different number
 // of vectors than requested inputs.
@@ -120,6 +129,36 @@ type teiResponse struct {
 
 type teiEmbeddingObj struct {
 	Embedding json.RawMessage `json:"embedding"`
+}
+
+// FetchInfo queries TEI's lightweight GET /info endpoint to discover active
+// batching and token limits (such as max_batch_requests and max_client_batch_size).
+func (c *TEIClient) FetchInfo(ctx context.Context) (TEIInfo, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/info", http.NoBody)
+	if err != nil {
+		return TEIInfo{}, fmt.Errorf("build TEI /info request: %w", err)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return TEIInfo{}, fmt.Errorf("fetch TEI /info: %w", err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxTEIResponseDrainBytes))
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode != http.StatusOK {
+		return TEIInfo{}, fmt.Errorf("TEI /info returned status %d", resp.StatusCode)
+	}
+
+	var info TEIInfo
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxTEIInfoResponseBytes)).Decode(&info); err != nil {
+		return TEIInfo{}, fmt.Errorf("decode TEI /info: %w", err)
+	}
+	if info.MaxBatchRequests < 0 || info.MaxClientBatchSize < 0 || info.MaxBatchTokens < 0 {
+		return TEIInfo{}, fmt.Errorf("TEI /info returned negative limit")
+	}
+	return info, nil
 }
 
 // Embed sends texts to TEI's OpenAI-compatible embeddings endpoint and

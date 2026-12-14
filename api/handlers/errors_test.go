@@ -71,6 +71,7 @@ func TestAllErrorCodesHaveNonTestEmitters(t *testing.T) {
 		CodeModelNotLoaded:    "CodeModelNotLoaded",
 		CodeModelOverloaded:   "CodeModelOverloaded",
 		CodeShuttingDown:      "CodeShuttingDown",
+		CodeRequestTimeout:    "CodeRequestTimeout",
 		CodeEncodingInvalid:   "CodeEncodingInvalid",
 		CodePriorityInvalid:   "CodePriorityInvalid",
 	}
@@ -112,6 +113,7 @@ func TestErrorEnvelopeShape(t *testing.T) {
 		{CodeModelNotLoaded, "", "model not loaded; retry after 5s", "model_not_loaded", TypeOverloadedError, http.StatusServiceUnavailable},
 		{CodeModelOverloaded, "", "model overloaded; retry after 5s", "model_overloaded", TypeOverloadedError, http.StatusServiceUnavailable},
 		{CodeShuttingDown, "", "service shutting down; retry after 30s", "shutting_down", TypeOverloadedError, http.StatusServiceUnavailable},
+		{CodeRequestTimeout, "", "embedding backend timed out", "request_timeout", TypeTimeoutError, http.StatusGatewayTimeout},
 	}
 
 	for _, tc := range cases {

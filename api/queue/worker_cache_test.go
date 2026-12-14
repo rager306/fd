@@ -646,3 +646,42 @@ func (w *syncWriter) Write(p []byte) (int, error) {
 	defer w.mu.Unlock()
 	return w.buf.Write(p)
 }
+
+func TestWorkerRespectsTEISubBatchSizeFn(t *testing.T) {
+	store := NewResultStore()
+	defer func() { _ = store.Close() }()
+
+	var mu sync.Mutex
+	var chunkSizes []int
+	emb := &scriptedEmbedder{fn: func(_ context.Context, texts []string) ([][]float32, error) {
+		mu.Lock()
+		chunkSizes = append(chunkSizes, len(texts))
+		mu.Unlock()
+		out := make([][]float32, len(texts))
+		for i := range texts {
+			out[i] = canonicalTestVec(float32(i + 1))
+		}
+		return out, nil
+	}}
+
+	items := make(chan Item, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := StartQueueWorker(ctx, store, items, emb, discardLogger(), WorkerConfig{
+		BatchMaxSize:      32,
+		BatchWindow:       5 * time.Millisecond,
+		TEISubBatchSizeFn: func() int { return 4 },
+	})
+
+	item := makeReservedItem(t, store, "0000000000000041", makePrefixedTexts("q", 10))
+	items <- item
+	waitForStoreStatus(t, store, item.ID, StatusCompleted)
+	cancel()
+	waitForChan(t, done, "worker exit after custom TEI sub-batch")
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []int{4, 4, 2}
+	if len(chunkSizes) != len(want) || chunkSizes[0] != 4 || chunkSizes[1] != 4 || chunkSizes[2] != 2 {
+		t.Fatalf("TEI chunk sizes = %v, want %v", chunkSizes, want)
+	}
+}

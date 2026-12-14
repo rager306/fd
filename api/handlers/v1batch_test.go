@@ -252,3 +252,28 @@ func assertV1BatchError(t *testing.T, w *httptest.ResponseRecorder, wantCode str
 		t.Fatalf("error.param = %q, want %q", resp.Error.Param, wantParam)
 	}
 }
+
+func TestV1BatchHandlerTimeoutReturns504AndRespectsSubBatchProvider(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var chunks []int
+	embedder := &mockEmbedder{embedFunc: func(_ context.Context, texts []string) ([][]float32, error) {
+		chunks = append(chunks, len(texts))
+		if len(chunks) == 2 {
+			return nil, context.DeadlineExceeded
+		}
+		vecs := make([][]float32, len(texts))
+		for i, text := range texts {
+			vecs[i] = deterministicTestVector(text)
+		}
+		return vecs, nil
+	}}
+	router := gin.New()
+	handler := NewV1BatchHandler(embedder, &mockEmbeddingCache{}, testLogger())
+	handler.SetSubBatchSizeProvider(func() int { return 4 })
+	router.POST(testV1BatchPath, handler.CreateBatch)
+
+	w := postJSON(router, testV1BatchPath, `{"batches":[["a","b","c"],["d","e","f"]]}`)
+	assertV1BatchError(t, w, CodeRequestTimeout, http.StatusGatewayTimeout, "")
+	assert.Equal(t, "5", w.Header().Get("Retry-After"))
+	assert.Equal(t, []int{4, 2}, chunks)
+}

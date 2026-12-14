@@ -20,14 +20,30 @@ const (
 
 // V1BatchHandler serves the OpenAI-compatible fd extension POST /v1/batch.
 type V1BatchHandler struct {
-	embedder embed.Embedder
-	cache    EmbeddingCache
-	logger   *slog.Logger
+	embedder       embed.Embedder
+	cache          EmbeddingCache
+	requestTimeout time.Duration
+	subBatchSizeFn func() int
+	logger         *slog.Logger
 }
 
 // NewV1BatchHandler wires the embedder/cache/logger used by /v1/batch.
 func NewV1BatchHandler(embedder embed.Embedder, cache EmbeddingCache, logger *slog.Logger) *V1BatchHandler {
-	return &V1BatchHandler{embedder: embedder, cache: cache, logger: logger}
+	return &V1BatchHandler{embedder: embedder, cache: cache, requestTimeout: defaultBatchReqTimeout, logger: logger}
+}
+
+// SetRequestTimeout configures the per-request context deadline for /v1/batch.
+// Non-positive values keep the default 120s timeout.
+func (h *V1BatchHandler) SetRequestTimeout(timeout time.Duration) {
+	if timeout > 0 {
+		h.requestTimeout = timeout
+	}
+}
+
+// SetSubBatchSizeProvider configures a thread-safe provider returning the
+// effective TEI sub-batch size (clamped to [1, 32]). Must be called at startup.
+func (h *V1BatchHandler) SetSubBatchSizeProvider(fn func() int) {
+	h.subBatchSizeFn = fn
 }
 
 type v1BatchRequest struct {
@@ -50,14 +66,17 @@ func (h *V1BatchHandler) CreateBatch(c *gin.Context) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 120*time.Second)
+	timeout := h.requestTimeout
+	if timeout <= 0 {
+		timeout = defaultBatchReqTimeout
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
 	defer cancel()
 
 	flatTexts := slices.Concat(req.Batches...)
-	vectors, _, err := loadBatchEmbeddings(ctx, h.cache, h.embedder, flatTexts, canonicalEmbeddingDim)
+	vectors, _, err := loadBatchEmbeddings(ctx, h.cache, h.embedder, flatTexts, canonicalEmbeddingDim, resolveSubBatchSize(h.subBatchSizeFn))
 	if err != nil {
-		h.logger.Error("v1 batch embedding error", "error", err, "batch_count", len(req.Batches), "input_count", len(flatTexts))
-		WriteError(c, CodeInternalError, "", "embedding generation failed")
+		writeEmbeddingBackendError(ctx, c, h.logger, "v1 batch embedding error", err, "batch_count", len(req.Batches), "input_count", len(flatTexts))
 		return
 	}
 

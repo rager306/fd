@@ -406,7 +406,8 @@
           "413": { "$ref": "#/components/responses/Error" },
           "429": { "$ref": "#/components/responses/Error" },
           "500": { "$ref": "#/components/responses/Error" },
-          "503": { "$ref": "#/components/responses/Error" }
+          "503": { "$ref": "#/components/responses/Error" },
+          "504": { "$ref": "#/components/responses/Error" }
         }
       }
     },
@@ -436,7 +437,8 @@
           "413": { "$ref": "#/components/responses/Error" },
           "429": { "$ref": "#/components/responses/Error" },
           "500": { "$ref": "#/components/responses/Error" },
-          "503": { "$ref": "#/components/responses/Error" }
+          "503": { "$ref": "#/components/responses/Error" },
+          "504": { "$ref": "#/components/responses/Error" }
         }
       }
     },
@@ -466,7 +468,8 @@
           "413": { "$ref": "#/components/responses/Error" },
           "429": { "$ref": "#/components/responses/Error" },
           "500": { "$ref": "#/components/responses/Error" },
-          "503": { "$ref": "#/components/responses/Error" }
+          "503": { "$ref": "#/components/responses/Error" },
+          "504": { "$ref": "#/components/responses/Error" }
         }
       }
     },
@@ -735,7 +738,12 @@
           "model": { "type": "string" },
           "dimensions": { "type": "integer" },
           "production_default": { "type": "boolean" },
-          "cache_namespace": { "type": "string" }
+          "cache_namespace": { "type": "string" },
+          "max_batch_requests": { "type": "integer", "minimum": 1 },
+          "max_client_batch_size": { "type": "integer", "minimum": 1 },
+          "max_batch_tokens": { "type": "integer", "minimum": 1 },
+          "recommended_batch_size": { "type": "integer", "minimum": 1 },
+          "upstream_timeout_seconds": { "type": "integer", "minimum": 1 }
         }
       },
       "HealthError": {

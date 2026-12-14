@@ -284,3 +284,51 @@ func decodeDeepHealth(t *testing.T, w *httptest.ResponseRecorder) DeepHealthResp
 	}
 	return body
 }
+
+func TestHealthRuntimeProviderPopulatesAfterDependencyProbe(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	discovered := false
+	state := lifecycle.NewState()
+	state.MarkWarmupDone()
+	r := gin.New()
+	r.GET("/health", NewHealthHandlerWithOptions(nil, state, HealthOptions{
+		Dependencies: &DependencyChecks{
+			TEI: DependencyProbeFunc(func(_ context.Context) DependencyStatus {
+				discovered = true
+				return DependencyStatus{Reachable: true, LatencyMS: 1.5}
+			}),
+		},
+		RuntimeProvider: func() *RuntimeHealth {
+			maxBatch := 0
+			recommended := 32
+			if discovered {
+				maxBatch = 4
+				recommended = 4
+			}
+			return &RuntimeHealth{
+				Backend:                testTEIBackend,
+				Model:                  testModelID,
+				Dimensions:             1024,
+				ProductionDefault:      true,
+				MaxBatchRequests:       maxBatch,
+				MaxClientBatchSize:     32,
+				MaxBatchTokens:         8192,
+				RecommendedBatchSize:   recommended,
+				UpstreamTimeoutSeconds: 30,
+			}
+		},
+	}))
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/health", http.NoBody))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+	body := decodeDeepHealth(t, w)
+	if body.Runtime == nil {
+		t.Fatal("runtime block missing")
+	}
+	if body.Runtime.MaxBatchRequests != 4 || body.Runtime.MaxClientBatchSize != 32 || body.Runtime.MaxBatchTokens != 8192 || body.Runtime.RecommendedBatchSize != 4 || body.Runtime.UpstreamTimeoutSeconds != 30 {
+		t.Fatalf("unexpected runtime capabilities: %+v", body.Runtime)
+	}
+}

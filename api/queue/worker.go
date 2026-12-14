@@ -58,11 +58,23 @@ func (o WorkerObservers) observeProcessDuration(d time.Duration) {
 // WorkerConfig holds tunable parameters for the queue worker. Zero
 // values fall back to defaults via Normalize.
 type WorkerConfig struct {
-	BatchMaxSize  int
-	BatchMaxTexts int
-	BatchWindow   time.Duration
-	Cache         Cache
-	Observers     WorkerObservers
+	BatchMaxSize      int
+	BatchMaxTexts     int
+	BatchWindow       time.Duration
+	TEISubBatchSizeFn func() int
+	Cache             Cache
+	Observers         WorkerObservers
+}
+
+func resolveQueueTEIChunkSize(fn func() int) int {
+	if fn == nil {
+		return maxQueueTEIChunkSize
+	}
+	n := fn()
+	if n <= 0 || n > maxQueueTEIChunkSize {
+		return maxQueueTEIChunkSize
+	}
+	return n
 }
 
 // Normalize fills unset fields with defaults and clamps invalid values.
@@ -160,7 +172,7 @@ func runQueueWorker(
 		cfg.Observers.observeBatchSize(len(batch))
 
 		started := time.Now()
-		processBatchWithCallback(ctx, batch, emb, cfg.Cache, func(item Item, res Result) {
+		processBatchWithChunkSize(ctx, batch, emb, cfg.Cache, resolveQueueTEIChunkSize(cfg.TEISubBatchSizeFn), func(item Item, res Result) {
 			publishResult(store, item, res, logger)
 		})
 		elapsed := time.Since(started)
@@ -267,8 +279,22 @@ func processBatchWithCallback(
 	cache Cache,
 	onResult func(Item, Result),
 ) {
+	processBatchWithChunkSize(ctx, batch, emb, cache, maxQueueTEIChunkSize, onResult)
+}
+
+func processBatchWithChunkSize(
+	ctx context.Context,
+	batch []Item,
+	emb embed.Embedder,
+	cache Cache,
+	teiChunkSize int,
+	onResult func(Item, Result),
+) {
 	if len(batch) == 0 {
 		return
+	}
+	if teiChunkSize <= 0 || teiChunkSize > maxQueueTEIChunkSize {
+		teiChunkSize = maxQueueTEIChunkSize
 	}
 	if err := ctx.Err(); err != nil {
 		for i := range batch {
@@ -296,12 +322,12 @@ func processBatchWithCallback(
 		return cmp.Compare(len(idx.uniqueTexts[a]), len(idx.uniqueTexts[b]))
 	})
 
-	for chunkStart := 0; chunkStart < len(missIDs); chunkStart += maxQueueTEIChunkSize {
+	for chunkStart := 0; chunkStart < len(missIDs); chunkStart += teiChunkSize {
 		if err := ctx.Err(); err != nil {
 			failRemainingItems(idx.states, err, onResult)
 			return
 		}
-		chunkEnd := min(chunkStart+maxQueueTEIChunkSize, len(missIDs))
+		chunkEnd := min(chunkStart+teiChunkSize, len(missIDs))
 		chunkIDs := missIDs[chunkStart:chunkEnd]
 		if !chunkHasPendingWaiter(chunkIDs, idx.waiters, idx.states) {
 			continue
