@@ -24,6 +24,7 @@ const (
 	CodeModelNotLoaded    = "model_not_loaded"
 	CodeModelOverloaded   = "model_overloaded"
 	CodeShuttingDown      = "shutting_down"
+	CodeRequestTimeout    = "request_timeout"
 	CodeEncodingInvalid   = "encoding_format_invalid"
 	CodePriorityInvalid   = "priority_invalid"
 )
@@ -36,6 +37,7 @@ const (
 	TypeNotFoundError   = "not_found_error"
 	TypeRateLimitError  = "rate_limit_error"
 	TypeOverloadedError = "overloaded_error"
+	TypeTimeoutError    = "timeout_error"
 	TypeInternalError   = "internal_error"
 )
 
@@ -74,6 +76,7 @@ var errorCodeRegistry = map[string]struct {
 	CodeModelNotLoaded:    {TypeOverloadedError, http.StatusServiceUnavailable},
 	CodeModelOverloaded:   {TypeOverloadedError, http.StatusServiceUnavailable},
 	CodeShuttingDown:      {TypeOverloadedError, http.StatusServiceUnavailable},
+	CodeRequestTimeout:    {TypeTimeoutError, http.StatusGatewayTimeout},
 }
 
 // HTTPStatusFor returns the canonical HTTP status for a code, or 500 if unknown.
@@ -133,6 +136,7 @@ func AllErrorCodes() []string {
 		CodeModelNotLoaded,
 		CodeModelOverloaded,
 		CodeShuttingDown,
+		CodeRequestTimeout,
 	}
 }
 

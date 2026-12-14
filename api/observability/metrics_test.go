@@ -384,3 +384,28 @@ func TestMetricsBatchSizeBucketsExtendTo128(t *testing.T) {
 		}
 	}
 }
+
+func TestMetricsMiddlewareRecords504RequestTimeout(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	metrics := NewMetrics()
+	r := gin.New()
+	r.Use(metrics.Middleware())
+	r.POST("/v1/embeddings", func(c *gin.Context) {
+		handlers.WriteErrorWithRetryAfter(c, handlers.CodeRequestTimeout, "", "timed out", "5")
+	})
+	r.GET("/metrics", metrics.Handler())
+
+	w := serveMetricsRequest(r, http.MethodPost, "/v1/embeddings", `{"input":"slow"}`)
+	if w.Code != http.StatusGatewayTimeout {
+		t.Fatalf("status = %d, want 504", w.Code)
+	}
+	body := serveMetricsRequest(r, http.MethodGet, "/metrics", "").Body.String()
+	for _, want := range []string{
+		`fd_requests_total{status="timeout"} 1`,
+		`fd_errors_total{code="request_timeout"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics output missing %q:\n%s", want, body)
+		}
+	}
+}

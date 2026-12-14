@@ -23,12 +23,13 @@ type WarmupRetryPolicy struct {
 // and manual POST /warmup triggers behind a single in-flight guard and a
 // shared process-lifetime context.
 type WarmupController struct {
-	baseCtx    context.Context
-	state      *State
-	model      embed.Embedder
-	timeout    time.Duration
-	logger     *slog.Logger
-	inProgress atomic.Bool
+	baseCtx      context.Context
+	state        *State
+	model        embed.Embedder
+	timeout      time.Duration
+	logger       *slog.Logger
+	onWarmupDone func(context.Context)
+	inProgress   atomic.Bool
 
 	wgMu    sync.Mutex
 	stopped bool
@@ -56,6 +57,16 @@ func NewWarmupController(
 		timeout: timeout,
 		logger:  logger,
 	}
+}
+
+// SetOnWarmupDone registers an optional callback invoked once after PreWarm
+// succeeds and before MarkWarmupDone flips readiness to true. Must be called
+// during startup before starting warmup goroutines.
+func (c *WarmupController) SetOnWarmupDone(fn func(context.Context)) {
+	if c == nil {
+		return
+	}
+	c.onWarmupDone = fn
 }
 
 // State returns the lifecycle state observed and updated by the controller.
@@ -192,6 +203,11 @@ func (c *WarmupController) runAttemptLocked(ctx context.Context) (ran bool, err 
 
 	err = PreWarm(callCtx, c.model)
 	if err == nil {
+		if c.onWarmupDone != nil {
+			hookCtx, hookCancel := context.WithTimeout(ctx, 2*time.Second)
+			c.onWarmupDone(hookCtx)
+			hookCancel()
+		}
 		c.state.MarkWarmupDone()
 		return true, nil
 	}

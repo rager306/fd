@@ -184,3 +184,52 @@ func TestHelpHandlerContentNegotiationAndDisabledQueueState(t *testing.T) {
 		})
 	}
 }
+
+func TestHelpHandlerReflectsLiveRuntimeBatchGuidanceAnd504Error(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/help", NewHelpHandler(HelpOptions{
+		RuntimeProvider: func() *RuntimeHealth {
+			return &RuntimeHealth{
+				Backend:                "tei",
+				Model:                  "deepvk/USER-bge-m3",
+				Dimensions:             1024,
+				MaxBatchRequests:       4,
+				MaxClientBatchSize:     32,
+				RecommendedBatchSize:   4,
+				UpstreamTimeoutSeconds: 30,
+			}
+		},
+	}))
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/help", http.NoBody))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	var resp HelpResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if resp.Runtime.MaxBatchRequests != 4 || resp.Runtime.RecommendedBatchSize != 4 || resp.Runtime.UpstreamTimeoutSeconds != 30 {
+		t.Fatalf("unexpected help runtime guidance: %+v", resp.Runtime)
+	}
+	if resp.Limits.EmbeddingsTEIChunkSize != 4 {
+		t.Fatalf("limits.embeddings_tei_chunk_size = %d, want 4", resp.Limits.EmbeddingsTEIChunkSize)
+	}
+	found504 := false
+	for _, eg := range resp.Errors {
+		if eg.Status == http.StatusGatewayTimeout && slices.Contains(eg.Codes, CodeRequestTimeout) {
+			found504 = true
+		}
+	}
+	if !found504 {
+		t.Fatalf("expected 504 %q in help errors: %+v", CodeRequestTimeout, resp.Errors)
+	}
+
+	wText := httptest.NewRecorder()
+	r.ServeHTTP(wText, httptest.NewRequest(http.MethodGet, "/help?format=text", http.NoBody))
+	if !strings.Contains(wText.Body.String(), "recommended=4 max_batch_requests=4") {
+		t.Fatalf("text help missing batch_guidance: %s", wText.Body.String())
+	}
+}

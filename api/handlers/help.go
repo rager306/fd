@@ -18,6 +18,7 @@ import (
 const (
 	helpAuthPublic       = "public"
 	helpAuthBearer       = "bearer"
+	helpDefaultBackend   = "tei"
 	helpDefaultModelID   = "deepvk/USER-bge-m3"
 	helpPathSelf         = "/help"
 	helpPathDocs         = "/docs"
@@ -34,6 +35,7 @@ const (
 type HelpOptions struct {
 	BuildInfo           buildinfo.Info
 	Runtime             *RuntimeHealth
+	RuntimeProvider     func() *RuntimeHealth
 	State               *lifecycle.State
 	QueueEnabled        bool
 	CoalescingEnabled   bool
@@ -53,17 +55,21 @@ type HelpDocs struct {
 
 // HelpRuntime summarizes active model capabilities and live lifecycle readiness.
 type HelpRuntime struct {
-	Backend               string   `json:"backend"`
-	Model                 string   `json:"model"`
-	Dimensions            []int    `json:"dimensions"`
-	DefaultDimensions     int      `json:"default_dimensions"`
-	EncodingFormats       []string `json:"encoding_formats"`
-	DefaultEncodingFormat string   `json:"default_encoding_format"`
-	MaxInputTokens        int      `json:"max_input_tokens"`
-	CacheNamespace        string   `json:"cache_namespace,omitempty"`
-	Ready                 bool     `json:"ready"`
-	WarmupDone            bool     `json:"warmup_done"`
-	ShuttingDown          bool     `json:"shutting_down"`
+	Backend                string   `json:"backend"`
+	Model                  string   `json:"model"`
+	Dimensions             []int    `json:"dimensions"`
+	DefaultDimensions      int      `json:"default_dimensions"`
+	EncodingFormats        []string `json:"encoding_formats"`
+	DefaultEncodingFormat  string   `json:"default_encoding_format"`
+	MaxInputTokens         int      `json:"max_input_tokens"`
+	CacheNamespace         string   `json:"cache_namespace,omitempty"`
+	MaxBatchRequests       int      `json:"max_batch_requests,omitempty"`
+	MaxClientBatchSize     int      `json:"max_client_batch_size,omitempty"`
+	RecommendedBatchSize   int      `json:"recommended_batch_size,omitempty"`
+	UpstreamTimeoutSeconds int      `json:"upstream_timeout_seconds,omitempty"`
+	Ready                  bool     `json:"ready"`
+	WarmupDone             bool     `json:"warmup_done"`
+	ShuttingDown           bool     `json:"shutting_down"`
 }
 
 // HelpAuth documents the fail-closed Bearer authentication policy.
@@ -169,17 +175,35 @@ func NewHelpHandler(opts HelpOptions) gin.HandlerFunc {
 }
 
 func buildHelpResponse(info buildinfo.Info, opts HelpOptions) HelpResponse {
-	backend := "tei"
+	rt := opts.Runtime
+	if opts.RuntimeProvider != nil {
+		if live := opts.RuntimeProvider(); live != nil {
+			rt = live
+		}
+	}
+	backend := helpDefaultBackend
 	modelID := info.Model
 	cacheNamespace := ""
-	if opts.Runtime != nil {
-		if opts.Runtime.Backend != "" {
-			backend = opts.Runtime.Backend
+	maxBatchRequests := 0
+	maxClientBatchSize := 0
+	recommendedBatchSize := 0
+	upstreamTimeoutSec := 0
+	teiChunkSize := batchTEISubBatchSize
+	if rt != nil {
+		if rt.Backend != "" {
+			backend = rt.Backend
 		}
-		if opts.Runtime.Model != "" {
-			modelID = opts.Runtime.Model
+		if rt.Model != "" {
+			modelID = rt.Model
 		}
-		cacheNamespace = opts.Runtime.CacheNamespace
+		cacheNamespace = rt.CacheNamespace
+		maxBatchRequests = rt.MaxBatchRequests
+		maxClientBatchSize = rt.MaxClientBatchSize
+		recommendedBatchSize = rt.RecommendedBatchSize
+		upstreamTimeoutSec = rt.UpstreamTimeoutSeconds
+		if recommendedBatchSize > 0 {
+			teiChunkSize = normalizeTEISubBatchSize(recommendedBatchSize)
+		}
 	}
 	if modelID == "" {
 		modelID = helpDefaultModelID
@@ -205,17 +229,21 @@ func buildHelpResponse(info buildinfo.Info, opts HelpOptions) HelpResponse {
 			OpenAPI:   helpPathOpenAPI,
 		},
 		Runtime: HelpRuntime{
-			Backend:               backend,
-			Model:                 modelID,
-			Dimensions:            []int{512, 1024},
-			DefaultDimensions:     canonicalEmbeddingDim,
-			EncodingFormats:       []string{embed.EncodingFormatFloat, embed.EncodingFormatBase64},
-			DefaultEncodingFormat: embed.EncodingFormatFloat,
-			MaxInputTokens:        defaultModelMaxInputLengthTokens,
-			CacheNamespace:        cacheNamespace,
-			Ready:                 ready,
-			WarmupDone:            warmupDone,
-			ShuttingDown:          shuttingDown,
+			Backend:                backend,
+			Model:                  modelID,
+			Dimensions:             []int{512, 1024},
+			DefaultDimensions:      canonicalEmbeddingDim,
+			EncodingFormats:        []string{embed.EncodingFormatFloat, embed.EncodingFormatBase64},
+			DefaultEncodingFormat:  embed.EncodingFormatFloat,
+			MaxInputTokens:         defaultModelMaxInputLengthTokens,
+			CacheNamespace:         cacheNamespace,
+			MaxBatchRequests:       maxBatchRequests,
+			MaxClientBatchSize:     maxClientBatchSize,
+			RecommendedBatchSize:   recommendedBatchSize,
+			UpstreamTimeoutSeconds: upstreamTimeoutSec,
+			Ready:                  ready,
+			WarmupDone:             warmupDone,
+			ShuttingDown:           shuttingDown,
 		},
 		Authentication: HelpAuth{
 			Scheme:      "Bearer",
@@ -238,7 +266,7 @@ func buildHelpResponse(info buildinfo.Info, opts HelpOptions) HelpResponse {
 			EmbeddingsMaxInputs:      MaxEmbeddingsBatchSize,
 			EmbeddingsMaxTotalChars:  MaxTotalInputChars,
 			EmbeddingsMaxUserBytes:   MaxUserIDChars,
-			EmbeddingsTEIChunkSize:   batchTEISubBatchSize,
+			EmbeddingsTEIChunkSize:   teiChunkSize,
 			V1BatchMaxGroups:         maxV1BatchGroups,
 			V1BatchMaxInputsPerGroup: maxV1BatchInputs,
 			LegacyBatchMaxInputs:     maxLegacyBatchInputs,
@@ -436,7 +464,7 @@ func helpHeaders() []HelpHeader {
 		{Name: "X-Model-Id / X-Dimensions / X-Cache", Direction: helpDirResponse, Scope: helpPathEmbeddings, Description: "Authoritative model ID, output dimensions (512|1024), and cache status (HIT|MISS)."},
 		{Name: "ETag / Cache-Control", Direction: helpDirResponse, Scope: "/v1/embeddings, /info", Description: "Request-derived ETag on /v1/embeddings and response-body ETag on /info, with Cache-Control: private, max-age=86400."},
 		{Name: "X-RateLimit-Limit/Remaining/Reset", Direction: helpDirResponse, Scope: "Rate-limited routes", Description: "Token-bucket quota state when FD_RATE_LIMIT_ENABLED=true."},
-		{Name: "Retry-After", Direction: helpDirResponse, Scope: "429, 503", Description: "Recommended backoff seconds on rate limit, overload, queue saturation, or shutdown."},
+		{Name: "Retry-After", Direction: helpDirResponse, Scope: "429, 503, 504", Description: "Recommended backoff seconds on rate limit, overload, queue saturation, shutdown, or upstream timeout."},
 		{Name: "Allow", Direction: helpDirResponse, Scope: "405", Description: "Supported HTTP methods for the matched route."},
 	}
 }
@@ -451,6 +479,7 @@ func helpErrors() []HelpErrorGroup {
 		{Status: http.StatusTooManyRequests, Codes: []string{CodeRateLimitExceeded}, Description: "Per-IP or per-user rate limit exceeded (see Retry-After)."},
 		{Status: http.StatusInternalServerError, Codes: []string{CodeInternalError}, Description: "Backend inference, cache, or unexpected internal failure."},
 		{Status: http.StatusServiceUnavailable, Codes: []string{CodeModelNotLoaded, CodeModelOverloaded, CodeShuttingDown}, Description: "Model still warming up, concurrency/queue capacity full, or service shutting down."},
+		{Status: http.StatusGatewayTimeout, Codes: []string{CodeRequestTimeout}, Description: "Embedding backend timed out; retry with a smaller batch or shorter inputs (see Retry-After)."},
 	}
 }
 
@@ -562,6 +591,14 @@ func renderHelpText(resp HelpResponse) string {
 	fmt.Fprintf(&b, "  max_input:       %d tokens (TEI auto-truncates longer inputs)\n", resp.Runtime.MaxInputTokens)
 	if resp.Runtime.CacheNamespace != "" {
 		fmt.Fprintf(&b, "  cache_namespace: %s\n", resp.Runtime.CacheNamespace)
+	}
+	if resp.Runtime.RecommendedBatchSize > 0 || resp.Runtime.MaxBatchRequests > 0 || resp.Runtime.UpstreamTimeoutSeconds > 0 {
+		fmt.Fprintf(&b, "  batch_guidance:  recommended=%d max_batch_requests=%d max_client_batch=%d upstream_timeout=%ds\n",
+			resp.Runtime.RecommendedBatchSize,
+			resp.Runtime.MaxBatchRequests,
+			resp.Runtime.MaxClientBatchSize,
+			resp.Runtime.UpstreamTimeoutSeconds,
+		)
 	}
 
 	fmt.Fprintf(&b, "\nDOCS\n")

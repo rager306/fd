@@ -23,6 +23,13 @@ type CoalesceObservers struct {
 	OnBatchFlush func(jobs, rawInputs, uniqueInputs int)
 }
 
+// CoalesceOptions configures optional observers and adaptive batch cap for
+// CoalescingEmbedder.
+type CoalesceOptions struct {
+	Observers       CoalesceObservers
+	MaxBatchTextsFn func() int
+}
+
 // coalescedJob represents one caller waiting for an embedding result.
 type coalescedJob struct {
 	texts  []string
@@ -41,13 +48,14 @@ type coalescedResult struct {
 // bounded concurrency so in-flight TEI calls do not head-of-line block new
 // arrivals.
 type CoalescingEmbedder struct {
-	inner     Embedder
-	jobs      chan coalescedJob
-	stopCh    chan struct{}
-	runDone   chan struct{}
-	sem       chan struct{}
-	window    time.Duration
-	observers CoalesceObservers
+	inner           Embedder
+	jobs            chan coalescedJob
+	stopCh          chan struct{}
+	runDone         chan struct{}
+	sem             chan struct{}
+	window          time.Duration
+	observers       CoalesceObservers
+	maxBatchTextsFn func() int
 
 	closeOnce sync.Once
 	// ctx bounds the downstream calls issued by the batcher. It is cancelled by
@@ -60,26 +68,33 @@ type CoalescingEmbedder struct {
 // window is the per-batch collection interval. Set to 0 to disable coalescing
 // (Embed calls pass through directly to inner).
 func NewCoalescingEmbedder(inner Embedder, window time.Duration) *CoalescingEmbedder {
-	return NewCoalescingEmbedderWithObservers(inner, window, CoalesceObservers{})
+	return NewCoalescingEmbedderWithOptions(inner, window, CoalesceOptions{})
 }
 
 // NewCoalescingEmbedderWithObservers starts a background batcher with optional
 // observability hooks wired before the collector goroutine begins running.
 func NewCoalescingEmbedderWithObservers(inner Embedder, window time.Duration, obs CoalesceObservers) *CoalescingEmbedder {
+	return NewCoalescingEmbedderWithOptions(inner, window, CoalesceOptions{Observers: obs})
+}
+
+// NewCoalescingEmbedderWithOptions starts a background batcher with optional
+// observers and a dynamic per-batch unique-text cap (clamped to [1, 32]).
+func NewCoalescingEmbedderWithOptions(inner Embedder, window time.Duration, opts CoalesceOptions) *CoalescingEmbedder {
 	if inner == nil {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &CoalescingEmbedder{
-		inner:     inner,
-		jobs:      make(chan coalescedJob),
-		stopCh:    make(chan struct{}),
-		runDone:   make(chan struct{}),
-		sem:       make(chan struct{}, defaultMaxConcurrentFlushes),
-		window:    window,
-		observers: obs,
-		ctx:       ctx,
-		cancel:    cancel,
+		inner:           inner,
+		jobs:            make(chan coalescedJob),
+		stopCh:          make(chan struct{}),
+		runDone:         make(chan struct{}),
+		sem:             make(chan struct{}, defaultMaxConcurrentFlushes),
+		window:          window,
+		observers:       opts.Observers,
+		maxBatchTextsFn: opts.MaxBatchTextsFn,
+		ctx:             ctx,
+		cancel:          cancel,
 	}
 	if window > 0 {
 		go c.run()
@@ -87,6 +102,17 @@ func NewCoalescingEmbedderWithObservers(inner Embedder, window time.Duration, ob
 		close(c.runDone)
 	}
 	return c
+}
+
+func (c *CoalescingEmbedder) effectiveMaxBatchTexts() int {
+	if c.maxBatchTextsFn == nil {
+		return coalesceBatchMaxTexts
+	}
+	n := c.maxBatchTextsFn()
+	if n <= 0 || n > coalesceBatchMaxTexts {
+		return coalesceBatchMaxTexts
+	}
+	return n
 }
 
 // Close shuts down the background batcher idempotently: it stops accepting
@@ -176,20 +202,22 @@ func (c *CoalescingEmbedder) collectAndDispatch(
 	timer *time.Timer,
 	flushWg *sync.WaitGroup,
 ) bool {
-	if len(seen) >= coalesceBatchMaxTexts {
+	maxTexts := c.effectiveMaxBatchTexts()
+	if len(seen) >= maxTexts {
 		return c.dispatch(batch, flushWg)
 	}
 	timer.Reset(c.window)
 	defer timer.Stop()
 
-	for len(seen) < coalesceBatchMaxTexts {
+	for len(seen) < maxTexts {
 		select {
 		case <-c.stopCh:
 			failBatch(batch, context.Canceled)
 			return false
 		case next := <-c.jobs:
+			maxTexts = c.effectiveMaxBatchTexts()
 			added := countNewTexts(seen, localSeen, next.texts)
-			if len(batch) > 0 && len(seen)+added > coalesceBatchMaxTexts {
+			if len(batch) > 0 && len(seen)+added > maxTexts {
 				if !c.dispatch(batch, flushWg) {
 					failBatch([]coalescedJob{next}, context.Canceled)
 					return false
@@ -198,7 +226,7 @@ func (c *CoalescingEmbedder) collectAndDispatch(
 				clear(seen)
 				addTexts(seen, next.texts)
 				timer.Stop()
-				if len(seen) >= coalesceBatchMaxTexts {
+				if len(seen) >= maxTexts {
 					return c.dispatch(batch, flushWg)
 				}
 				timer.Reset(c.window)

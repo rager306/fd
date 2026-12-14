@@ -25,7 +25,12 @@ Returns a JSON object with a `status` field and optional `runtime` metadata bloc
     "model": "deepvk/USER-bge-m3",
     "dimensions": 1024,
     "production_default": true,
-    "cache_namespace": "embed:cache:v2:"
+    "cache_namespace": "embed:cache:v2:",
+    "max_batch_requests": 4,
+    "max_client_batch_size": 32,
+    "max_batch_tokens": 8192,
+    "recommended_batch_size": 4,
+    "upstream_timeout_seconds": 30
   }
 }
 ```
@@ -98,7 +103,8 @@ Earlier milestones evaluated ONNX as a local performance candidate, but ONNX did
 Clients should retry only on:
 
 - **Transport errors** (`ECONNREFUSED`, `ETIMEDOUT`, HTTP 5xx) — transient networking or service startup issues.
-- **HTTP 503** — service is starting or restarting.
+- **HTTP 503** — service is starting, overloaded, or restarting.
+- **HTTP 504** (`request_timeout`) — upstream TEI timed out; honor `Retry-After` and prefer `runtime.recommended_batch_size` or shorter inputs (completed sub-batches are already cached in L1/L2).
 
 Clients should **NOT** retry on:
 
@@ -190,6 +196,7 @@ Any change to `EMBEDDING_BACKEND` requires a service restart.
 | `429` | Error envelope (`rate_limit_exceeded`) + `Retry-After` | Per-IP or shared per-user (`/v1/embeddings`, `/v1/queue`) token bucket exhausted |
 | `500` | Error envelope (`internal_error`) | TEI inference error; cache error |
 | `503` | Error envelope (`model_not_loaded`, `model_overloaded`, `shutting_down`) + `Retry-After` | Warmup incomplete (`Retry-After: 5`), synchronous `FD_MAX_IN_FLIGHT` or queue capacity exhausted (`Retry-After: 5`), or server shutting down (`Retry-After: 30`) |
+| `504` | Error envelope (`request_timeout`) + `Retry-After` | Upstream TEI call or handler deadline exceeded (`Retry-After: 5`); completed sub-batches are already backfilled into L1/L2 cache |
 
 ### `embedding generation failed` (500)
 

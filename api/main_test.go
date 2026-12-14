@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fd-api/buildinfo"
 	"fd-api/cache"
+	"fd-api/embed"
 	"fd-api/handlers"
 	"fd-api/internal/envutil"
 	"fd-api/lifecycle"
@@ -887,5 +889,193 @@ func TestCORSPreflightIncludesStandardResponseHeaders(t *testing.T) {
 	}
 	if got := w.Header().Get("Access-Control-Allow-Methods"); got == "" {
 		t.Fatal("missing Access-Control-Allow-Methods on OPTIONS preflight")
+	}
+}
+
+func TestTEICapabilitiesAutoDiscovery(t *testing.T) {
+	var calls atomic.Int32
+	caps := newTEICapabilities(0, 30*time.Second, func(_ context.Context) (embed.TEIInfo, error) {
+		calls.Add(1)
+		return embed.TEIInfo{
+			MaxBatchRequests:   4,
+			MaxClientBatchSize: 32,
+			MaxBatchTokens:     8192,
+		}, nil
+	}, nil)
+
+	if got := caps.EffectiveSubBatchSize(); got != 32 {
+		t.Fatalf("before refresh EffectiveSubBatchSize = %d, want 32", got)
+	}
+	if !caps.Refresh(context.Background()) {
+		t.Fatal("expected Refresh to succeed")
+	}
+	if !caps.Refresh(context.Background()) || calls.Load() != 1 {
+		t.Fatalf("expected second Refresh to be cached no-op; calls=%d", calls.Load())
+	}
+	if got := caps.EffectiveSubBatchSize(); got != 4 {
+		t.Fatalf("after refresh EffectiveSubBatchSize = %d, want 4", got)
+	}
+
+	base := &handlers.RuntimeHealth{Backend: "tei", Model: testMainModelID, Dimensions: 1024, ProductionDefault: true}
+	rt := caps.RuntimeHealth(base)
+	if base.MaxBatchRequests != 0 {
+		t.Fatal("RuntimeHealth must not mutate base struct")
+	}
+	want := handlers.RuntimeHealth{
+		Backend:                "tei",
+		Model:                  testMainModelID,
+		Dimensions:             1024,
+		ProductionDefault:      true,
+		MaxBatchRequests:       4,
+		MaxClientBatchSize:     32,
+		MaxBatchTokens:         8192,
+		RecommendedBatchSize:   4,
+		UpstreamTimeoutSeconds: 30,
+	}
+	if *rt != want {
+		t.Fatalf("RuntimeHealth = %+v, want %+v", *rt, want)
+	}
+}
+
+func TestTEICapabilitiesOverrideAndEnvClamping(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{"8", 8},
+		{"99", 32},
+		{"-5", 0},
+	} {
+		t.Setenv("FD_TEI_SUB_BATCH_SIZE", tc.raw)
+		if got := teiSubBatchSizeFromEnv(); got != tc.want {
+			t.Fatalf("teiSubBatchSizeFromEnv(%q) = %d, want %d", tc.raw, got, tc.want)
+		}
+	}
+
+	caps := newTEICapabilities(8, 45*time.Second, func(_ context.Context) (embed.TEIInfo, error) {
+		return embed.TEIInfo{MaxBatchRequests: 4, MaxClientBatchSize: 16}, nil
+	}, nil)
+	caps.Refresh(context.Background())
+	if got := caps.EffectiveSubBatchSize(); got != 8 {
+		t.Fatalf("explicit override EffectiveSubBatchSize = %d, want 8", got)
+	}
+	rt := caps.RuntimeHealth(&handlers.RuntimeHealth{Backend: "tei"})
+	if rt.RecommendedBatchSize != 8 || rt.UpstreamTimeoutSeconds != 45 || rt.MaxClientBatchSize != 16 {
+		t.Fatalf("unexpected RuntimeHealth with override: %+v", rt)
+	}
+}
+
+func TestHealthProbeLazilyDiscoversTEIInfo(t *testing.T) {
+	teiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.WriteHeader(http.StatusOK)
+		case "/info":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"max_batch_requests":4,"max_client_batch_size":32,"max_batch_tokens":8192}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer teiServer.Close()
+
+	state := lifecycle.NewState()
+	state.MarkWarmupDone()
+	teiClient := embed.NewTEIClient(teiServer.URL, testMainModelID, teiServer.Client())
+	caps := newTEICapabilities(0, 30*time.Second, teiClient.FetchInfo, nil)
+
+	_, healthHandler := newHealthHandler(healthParams{
+		runtimeConfig:  &embeddingRuntimeConfig{Backend: embeddingBackendTEI},
+		lifecycleState: state,
+		modelID:        testMainModelID,
+		teiURL:         teiServer.URL,
+		httpClient:     teiServer.Client(),
+		tiered:         cache.NewTieredCache(cache.NewLocalCache(10, time.Minute), nil, time.Minute),
+		teiCaps:        caps,
+		logger:         slog.New(slog.DiscardHandler),
+	})
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/health", healthHandler)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/health", http.NoBody))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+	var resp handlers.DeepHealthResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal health: %v", err)
+	}
+	if resp.Runtime == nil || resp.Runtime.MaxBatchRequests != 4 || resp.Runtime.RecommendedBatchSize != 4 || resp.Runtime.MaxBatchTokens != 8192 {
+		t.Fatalf("expected lazily discovered runtime capabilities in /health, got %+v", resp.Runtime)
+	}
+}
+
+func TestTEICapabilitiesTryRefreshNonBlockingAndCooldown(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	caps := newTEICapabilities(0, 30*time.Second, func(_ context.Context) (embed.TEIInfo, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			close(started)
+			<-release
+			return embed.TEIInfo{}, errors.New("temporary /info error")
+		}
+		return embed.TEIInfo{MaxBatchRequests: 4, MaxClientBatchSize: 32}, nil
+	}, nil)
+	caps.now = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+
+	done := make(chan bool, 1)
+	go func() { done <- caps.Refresh(context.Background()) }()
+	<-started
+
+	// TryRefresh must return immediately while Refresh holds the lock.
+	if caps.TryRefresh(context.Background()) {
+		t.Fatal("TryRefresh should return false while another Refresh is in flight")
+	}
+	close(release)
+	if <-done {
+		t.Fatal("first Refresh should fail")
+	}
+
+	// Within cooldown, TryRefresh must not hammer TEI /info.
+	if caps.TryRefresh(context.Background()) || calls.Load() != 1 {
+		t.Fatalf("expected cooldown to skip fetch; calls=%d", calls.Load())
+	}
+
+	// After cooldown elapses, TryRefresh succeeds.
+	nowMu.Lock()
+	now = now.Add(teiInfoFailureCooldown + time.Second)
+	nowMu.Unlock()
+	if !caps.TryRefresh(context.Background()) || calls.Load() != 2 {
+		t.Fatalf("expected refresh after cooldown to succeed; calls=%d", calls.Load())
+	}
+	if got := caps.EffectiveSubBatchSize(); got != 4 {
+		t.Fatalf("EffectiveSubBatchSize = %d, want 4", got)
+	}
+}
+
+func TestNewHTTPServerWithTEITimeoutExpandsDefaultWriteDeadline(t *testing.T) {
+	t.Setenv("FD_HTTP_READ_TIMEOUT", "")
+	t.Setenv("FD_HTTP_WRITE_TIMEOUT", "")
+	t.Setenv("FD_HTTP_IDLE_TIMEOUT", "")
+
+	srvDefault := newHTTPServerWithTEITimeout(":8000", http.NewServeMux(), 30*time.Second, nil)
+	if srvDefault.WriteTimeout != 165*time.Second {
+		t.Fatalf("default WriteTimeout = %s, want 165s", srvDefault.WriteTimeout)
+	}
+
+	srvLongTEI := newHTTPServerWithTEITimeout(":8000", http.NewServeMux(), 180*time.Second, nil)
+	if srvLongTEI.WriteTimeout != 225*time.Second {
+		t.Fatalf("WriteTimeout with 180s TEI timeout = %s, want 225s (35s+180s+10s)", srvLongTEI.WriteTimeout)
 	}
 }

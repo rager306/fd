@@ -375,3 +375,32 @@ func TestWarmupControllerConcurrentLaunchAndWaitRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestWarmupControllerRunsOnWarmupDoneBeforeReady(t *testing.T) {
+	state := NewState()
+	model := warmupModelFunc(func(_ context.Context, _ []string) ([][]float32, error) {
+		return [][]float32{{1}}, nil
+	})
+	ctrl := NewWarmupController(context.Background(), state, model, time.Second, discardLogger())
+
+	hookCalled := false
+	readyDuringHook := false
+	ctrl.SetOnWarmupDone(func(_ context.Context) {
+		hookCalled = true
+		readyDuringHook = state.IsReady()
+	})
+
+	ran, err := ctrl.RunOnce(context.Background())
+	if !ran || err != nil {
+		t.Fatalf("RunOnce = (%v, %v), want (true, nil)", ran, err)
+	}
+	if !hookCalled {
+		t.Fatal("expected onWarmupDone hook to run")
+	}
+	if readyDuringHook {
+		t.Fatal("expected hook to run before state flips to ready")
+	}
+	if !state.IsReady() {
+		t.Fatal("expected state to be ready after RunOnce")
+	}
+}

@@ -125,7 +125,7 @@ Request flow for `POST /v1/embeddings`:
 1. Middleware recovers panics into JSON envelopes, sets `Server`, `X-Content-Type-Options`, and `X-Request-Id` (including on `OPTIONS` preflight), applies CORS, records traces and metrics, authenticates the bearer token, and enforces the per-IP limit using the direct peer IP (trusted proxies are disabled). The route then validates shape and limits, applies the shared per-user rate limit, and checks the lifecycle gate (`FD_MAX_IN_FLIGHT` when set).
 2. The handler computes a deterministic request-derived SHA-256 `ETag` from the inputs, `dimensions`, `encoding_format`, `model`, and active cache namespace. If `If-None-Match` matches, it returns `304 Not Modified` immediately before any cache or TEI work.
 3. Inputs are looked up in L1 by `[32]byte` SHA-256 digest of the text; remaining unique misses are fetched from L2 (single-key `GET` or chunked Valkey `MGET` of at most 128 keys) against canonical `:d1024` entries shared by both 512- and 1024-dimensional requests, with batched L1 backfill.
-4. Remaining unique misses are stably sorted by byte length and sent to TEI in chunks of at most 32 texts using TEI's `encoding_format: "base64"` wire protocol (with JSON float-array fallback) and strict vector-count, 1024-dimension, and finite-value (`NaN`/`±Inf`) validation; the optional coalescer can merge concurrent calls. Each completed chunk backfills immutable 1024-d entries into L1 and flushes one pipelined L2 `SET` batch. The `200 OK` response streams in original caller order (slicing to 512 when requested) without full-body buffering, and `X-Cache` is `HIT` only when every input came from cache.
+4. Remaining unique misses are stably sorted by byte length and sent to TEI in adaptive sub-batch chunks (auto-discovered from TEI `GET /info` `max_batch_requests`, e.g. `4` on CPU TEI 1.9.4, or overridden via `FD_TEI_SUB_BATCH_SIZE`, capped at `32`) using TEI's `encoding_format: "base64"` wire protocol (with JSON float-array fallback) and strict vector-count, 1024-dimension, and finite-value (`NaN`/`±Inf`) validation; the optional coalescer can merge concurrent calls. Each completed chunk immediately backfills immutable 1024-d entries into L1 and flushes one pipelined L2 `SET` batch. The `200 OK` response streams in original caller order (slicing to 512 when requested) without full-body buffering, and `X-Cache` is `HIT` only when every input came from cache.
 
 L1 uses 32 cache-line-padded LRU shards keyed by digest byte 0 to keep lock contention low and avoid stop-the-world TTL sweeps; budgets below 1024 entries or 1 MiB collapse to a single shard to preserve exact global LRU semantics. Independent entry-count and payload-byte budgets bound memory. Each entry maps a 32-byte SHA-256 text digest to an immutable 1024-dimensional `[]float32` slice (`32 + 4 * 1024 = 4128` payload bytes per entry, not Go heap), so raw input text is never held in L1 keys and L1 hits perform zero binary decoding. Each entry lives for `FD_CACHE_LOCAL_TTL` with ±10% jitter. L2 stores canonical 1024-dimensional entries (`:d1024`) with a 2-byte dimension prefix plus `4 * 1024` bytes of little-endian float32; both 512- and 1024-dimensional reads share the same canonical entry. The cache namespace is part of every L2 key. Changing the model, tokenizer, or chunking behavior without changing the namespace can serve incompatible vectors from the old population.
 
@@ -191,7 +191,7 @@ Only `input` is required. It may be a string or an array of up to 128 strings. `
 | Limit | Value | Notes |
 |-------|-------|-------|
 | Request body | 10 MiB (10,485,760 bytes) | A larger declared `Content-Length` is rejected before reading. |
-| Inputs per `/v1/embeddings` | 128 | Each 32-text chunk is one TEI call. |
+| Inputs per `/v1/embeddings` | 128 | Sub-batched to TEI by `max_batch_requests` (4 on CPU TEI 1.9.4, capped at 32). |
 | Total input characters | 1,200,000 | Sum across all inputs. |
 | Per-input tokens (`/v1/embeddings`) | 8192 | Model context limit; TEI truncates longer inputs (auto-truncate is on). |
 | `dimensions` | 512 or 1024 | Default 1024. |
@@ -210,7 +210,7 @@ Only `input` is required. It may be a string or an array of up to 128 strings. `
 | `X-Model-Id`, `X-Dimensions`, `X-Cache` | `/v1/embeddings` | Model ID, `1024`/`512`, `HIT`/`MISS`. |
 | `ETag`, `Cache-Control` | `/v1/embeddings`, `/info` | `private, max-age=86400`; `If-None-Match` returns `304` (pre-cache/TEI on `/v1/embeddings`, response-body on `/info`). |
 | `X-RateLimit-Limit/Remaining/Reset` | Rate-limited routes | `Reset` is seconds until the bucket is full. |
-| `Retry-After` | `429`, warmup/overload `503`, queue full, shutdown | Seconds to wait. |
+| `Retry-After` | `429`, warmup/overload `503`, queue full, shutdown, `504` timeout | Seconds to wait. |
 | `Allow` | `405` | Methods registered for the path. |
 
 ### Errors
@@ -233,6 +233,7 @@ Errors use one envelope; `param` is omitted when no field applies:
 | `429` | `rate_limit_exceeded` |
 | `500` | `internal_error` |
 | `503` | `model_not_loaded`, `model_overloaded`, `shutting_down` |
+| `504` | `request_timeout` |
 
 Rate-limited responses carry `Retry-After` with the seconds until the next token refills; `X-RateLimit-Reset` reports the seconds until the bucket is full.
 
@@ -259,6 +260,8 @@ Variables are read at startup. `.env.example` lists the local compose values; th
 | `EMBEDDING_BACKEND` | `tei` | Only `tei` is supported; any other value fails startup. |
 | `MODEL_ID` | `deepvk/USER-bge-m3` | Model identity in responses and `/health`. |
 | `TEI_URL` | `http://tei:80` | TEI base URL. |
+| `FD_TEI_TIMEOUT` | `30s` | TEI HTTP client timeout and `/v1/embeddings` handler deadline (Go duration). |
+| `FD_TEI_SUB_BATCH_SIZE` | `0` (auto) | Texts per TEI sub-batch call (`1..32`); `0` auto-discovers TEI `GET /info` `max_batch_requests`. |
 | `PORT` | `8000` | API listen port. |
 | `BIND_HOST` | `0.0.0.0` | API bind address. |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error`; JSON logs to stdout. |
@@ -267,7 +270,7 @@ Variables are read at startup. `.env.example` lists the local compose values; th
 | `FD_HTTP_WRITE_TIMEOUT` | `165s` | Write deadline: 35s read + 120s batch handler + 10s response margin. |
 | `FD_HTTP_IDLE_TIMEOUT` | `75s` | Keep-alive idle timeout. |
 
-Zero, negative, or unparseable values for any of the three deadlines fall back to the default. `ReadHeaderTimeout` is fixed at 10s. fd does not set `GOMAXPROCS`: the runtime sizes itself from the container CPU limit, and the resolved value is logged as `gomaxprocs`. The TEI HTTP client has a 30s timeout.
+Zero, negative, or unparseable values for any of the HTTP deadlines or `FD_TEI_TIMEOUT` fall back to the default. `ReadHeaderTimeout` is fixed at 10s. fd does not set `GOMAXPROCS`: the runtime sizes itself from the container CPU limit, and the resolved value is logged as `gomaxprocs`.
 
 ### Cache
 
@@ -328,7 +331,7 @@ TEI starts from the local snapshot path shown in [Quick Start](#quick-start), no
 
 `/health` returns lifecycle state, the `runtime` block, in-flight counts, and concurrent lightweight reachability probes under `dependencies.tei` and `dependencies.valkey` (renamed from `dependencies.redis` during the Valkey migration) with a shared 750ms budget. It does not run inference. `/health` is `503` with `status: degraded` while warming up and `status: down` during shutdown; `last_error` keeps the latest failure visible. `/ready` is `200` only after warmup.
 
-The `runtime` block reports `backend`, `model`, `dimensions`, `production_default`, and `cache_namespace`:
+The `runtime` block reports `backend`, `model`, `dimensions`, `production_default`, `cache_namespace`, `max_batch_requests`, `max_client_batch_size`, `max_batch_tokens`, `recommended_batch_size`, and `upstream_timeout_seconds`:
 
 ```bash
 curl -s http://127.0.0.1:8000/health
@@ -377,6 +380,7 @@ The `api` container is a minimal shell-less non-root `FROM scratch` image (`USER
 | `429 rate_limit_exceeded` | IP or user bucket empty | Read `Retry-After`, then retry after that many seconds. |
 | `503 model_overloaded` | `FD_MAX_IN_FLIGHT` reached, or queue full (`Retry-After: 5`) | Lower concurrency or raise the limit. |
 | `503 model_not_loaded` | Warmup not complete | Wait for `/ready`; inspect warmup logs. |
+| `504 request_timeout` | CPU TEI call exceeded `FD_TEI_TIMEOUT` (oversized batch or very long text) | Retry after `Retry-After` (completed sub-batches are already cached); reduce batch size to `runtime.recommended_batch_size` or split long inputs. |
 | `/health` stays `503 degraded` | TEI still loading or unreachable | Check `docker compose logs tei`; recovery retries automatically. |
 | Embeddings look wrong after a model change | Old vectors in the L2 namespace | Change `EMBEDDING_CACHE_VERSION` or flush the namespace. |
 | `/metrics` returns `401` | It is a protected route | Add the bearer key. |

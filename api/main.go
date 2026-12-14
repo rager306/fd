@@ -16,6 +16,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -188,10 +190,173 @@ const (
 	defaultHTTPWriteTimeout       = 165 * time.Second
 	defaultHTTPIdleTimeout        = 75 * time.Second
 	defaultHTTPReadHeaderTimeout  = 10 * time.Second
+	defaultHTTPWriteMargin        = 10 * time.Second
+	defaultBatchHandlerTimeout    = 120 * time.Second
+	defaultTEITimeout             = 30 * time.Second
+	defaultTEISubBatchSize        = 32
+	teiInfoFailureCooldown        = 5 * time.Second
 	defaultHealthcheckTimeout     = 2 * time.Second
 	maxTEIHealthDrainBytes        = 64 << 10
 	maxLocalHealthcheckDrainBytes = 64 << 10
 )
+
+func teiSubBatchSizeFromEnv() int {
+	v := envutil.Int("FD_TEI_SUB_BATCH_SIZE", 0)
+	if v < 0 {
+		return 0
+	}
+	if v > defaultTEISubBatchSize {
+		return defaultTEISubBatchSize
+	}
+	return v
+}
+
+type teiCapabilities struct {
+	configuredSubBatch int
+	upstreamTimeout    time.Duration
+	fetchFn            func(context.Context) (embed.TEIInfo, error)
+	now                func() time.Time
+	logger             *slog.Logger
+
+	refreshMu    sync.Mutex
+	lastFailedAt time.Time
+	info         atomic.Pointer[embed.TEIInfo]
+}
+
+func newTEICapabilities(
+	configuredSubBatch int,
+	upstreamTimeout time.Duration,
+	fetchFn func(context.Context) (embed.TEIInfo, error),
+	logger *slog.Logger,
+) *teiCapabilities {
+	if upstreamTimeout <= 0 {
+		upstreamTimeout = defaultTEITimeout
+	}
+	if configuredSubBatch < 0 {
+		configuredSubBatch = 0
+	} else if configuredSubBatch > defaultTEISubBatchSize {
+		configuredSubBatch = defaultTEISubBatchSize
+	}
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	return &teiCapabilities{
+		configuredSubBatch: configuredSubBatch,
+		upstreamTimeout:    upstreamTimeout,
+		fetchFn:            fetchFn,
+		now:                time.Now,
+		logger:             logger,
+	}
+}
+
+func (c *teiCapabilities) HasInfo() bool {
+	return c != nil && c.info.Load() != nil
+}
+
+func (c *teiCapabilities) Refresh(ctx context.Context) bool {
+	if c == nil || c.fetchFn == nil {
+		return false
+	}
+	if c.info.Load() != nil {
+		return true
+	}
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	return c.refreshLocked(ctx)
+}
+
+// TryRefresh attempts capability discovery without blocking if another
+// refresh is already in flight or if a recent attempt failed within the
+// cooldown window. Safe for latency-bounded /health probes.
+func (c *teiCapabilities) TryRefresh(ctx context.Context) bool {
+	if c == nil || c.fetchFn == nil {
+		return false
+	}
+	if c.info.Load() != nil {
+		return true
+	}
+	if !c.refreshMu.TryLock() {
+		return false
+	}
+	defer c.refreshMu.Unlock()
+	return c.refreshLocked(ctx)
+}
+
+func (c *teiCapabilities) refreshLocked(ctx context.Context) bool {
+	if c.info.Load() != nil {
+		return true
+	}
+	now := c.now()
+	if !c.lastFailedAt.IsZero() && now.Sub(c.lastFailedAt) < teiInfoFailureCooldown {
+		return false
+	}
+	info, err := c.fetchFn(ctx)
+	if err != nil {
+		c.lastFailedAt = c.now()
+		c.logger.Debug("tei capabilities discovery skipped", "error", err)
+		return false
+	}
+	c.lastFailedAt = time.Time{}
+	c.info.Store(&info)
+	c.logger.Info("tei capabilities discovered",
+		"max_batch_requests", info.MaxBatchRequests,
+		"max_client_batch_size", info.MaxClientBatchSize,
+		"max_batch_tokens", info.MaxBatchTokens,
+		"effective_sub_batch_size", c.subBatchSizeForInfo(&info),
+	)
+	return true
+}
+
+func (c *teiCapabilities) EffectiveSubBatchSize() int {
+	if c == nil {
+		return defaultTEISubBatchSize
+	}
+	return c.subBatchSizeForInfo(c.info.Load())
+}
+
+func (c *teiCapabilities) subBatchSizeForInfo(info *embed.TEIInfo) int {
+	clientCap := defaultTEISubBatchSize
+	if info != nil && info.MaxClientBatchSize > 0 && info.MaxClientBatchSize < clientCap {
+		clientCap = info.MaxClientBatchSize
+	}
+	if c.configuredSubBatch > 0 {
+		return min(c.configuredSubBatch, clientCap)
+	}
+	if info != nil && info.MaxBatchRequests > 0 {
+		return min(info.MaxBatchRequests, clientCap)
+	}
+	return clientCap
+}
+
+func (c *teiCapabilities) RuntimeHealth(base *handlers.RuntimeHealth) *handlers.RuntimeHealth {
+	if base == nil {
+		return nil
+	}
+	out := *base
+	if c == nil {
+		return &out
+	}
+	info := c.info.Load()
+	out.MaxClientBatchSize = defaultTEISubBatchSize
+	out.RecommendedBatchSize = c.subBatchSizeForInfo(info)
+	timeoutSec := int(c.upstreamTimeout / time.Second)
+	if timeoutSec < 1 {
+		timeoutSec = 1
+	}
+	out.UpstreamTimeoutSeconds = timeoutSec
+	if info != nil {
+		if info.MaxBatchRequests > 0 {
+			out.MaxBatchRequests = info.MaxBatchRequests
+		}
+		if info.MaxClientBatchSize > 0 {
+			out.MaxClientBatchSize = info.MaxClientBatchSize
+		}
+		if info.MaxBatchTokens > 0 {
+			out.MaxBatchTokens = info.MaxBatchTokens
+		}
+	}
+	return &out
+}
 
 // positiveDurationFromEnv returns a positive Go duration from the environment,
 // or fallback when the value is unset, malformed, zero, or negative, so a bad
@@ -206,12 +371,27 @@ func positiveDurationFromEnv(key string, fallback time.Duration) time.Duration {
 // newHTTPServer builds the public HTTP server with bounded read, write, and
 // idle deadlines.
 func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return newHTTPServerWithTEITimeout(addr, handler, defaultTEITimeout, nil)
+}
+
+func newHTTPServerWithTEITimeout(addr string, handler http.Handler, teiTimeout time.Duration, logger *slog.Logger) *http.Server {
+	readTimeout := positiveDurationFromEnv("FD_HTTP_READ_TIMEOUT", defaultHTTPReadTimeout)
+	handlerBudget := max(defaultBatchHandlerTimeout, teiTimeout)
+	defaultWrite := max(defaultHTTPWriteTimeout, readTimeout+handlerBudget+defaultHTTPWriteMargin)
+	writeTimeout := positiveDurationFromEnv("FD_HTTP_WRITE_TIMEOUT", defaultWrite)
+	if logger != nil && writeTimeout < readTimeout+handlerBudget {
+		logger.Warn("FD_HTTP_WRITE_TIMEOUT is shorter than read+handler budget; requests may abort before 504 timeout response",
+			"write_timeout", writeTimeout.String(),
+			"read_timeout", readTimeout.String(),
+			"handler_budget", handlerBudget.String(),
+		)
+	}
 	return &http.Server{
 		Addr:              addr,
 		Handler:           handler,
 		ReadHeaderTimeout: defaultHTTPReadHeaderTimeout,
-		ReadTimeout:       positiveDurationFromEnv("FD_HTTP_READ_TIMEOUT", defaultHTTPReadTimeout),
-		WriteTimeout:      positiveDurationFromEnv("FD_HTTP_WRITE_TIMEOUT", defaultHTTPWriteTimeout),
+		ReadTimeout:       readTimeout,
+		WriteTimeout:      writeTimeout,
 		IdleTimeout:       positiveDurationFromEnv("FD_HTTP_IDLE_TIMEOUT", defaultHTTPIdleTimeout),
 	}
 }
@@ -247,16 +427,24 @@ type healthParams struct {
 	httpClient          *http.Client
 	tiered              *cache.TieredCache
 	maxInFlightCapacity int64
+	teiCaps             *teiCapabilities
 	logger              *slog.Logger
 }
 
 // newHealthHandler builds the /health handler and its runtime metadata block.
 // Dependency probes are cheap reachability checks: they never run inference.
 func newHealthHandler(p healthParams) (*handlers.RuntimeHealth, gin.HandlerFunc) {
-	runtimeHealth := p.runtimeConfig.Health(p.modelID, p.valkeyNamespace)
+	baseRuntimeHealth := p.runtimeConfig.Health(p.modelID, p.valkeyNamespace)
 	teiHealthURL := strings.TrimRight(p.teiURL, "/") + "/health"
-	handler := handlers.NewHealthHandlerWithOptions(runtimeHealth, p.lifecycleState, handlers.HealthOptions{
+	var runtimeProvider func() *handlers.RuntimeHealth
+	if p.teiCaps != nil && baseRuntimeHealth != nil {
+		runtimeProvider = func() *handlers.RuntimeHealth {
+			return p.teiCaps.RuntimeHealth(baseRuntimeHealth)
+		}
+	}
+	handler := handlers.NewHealthHandlerWithOptions(baseRuntimeHealth, p.lifecycleState, handlers.HealthOptions{
 		InFlightCapacity: &p.maxInFlightCapacity,
+		RuntimeProvider:  runtimeProvider,
 		Dependencies: &handlers.DependencyChecks{
 			TEI: handlers.DependencyProbeFunc(func(ctx context.Context) handlers.DependencyStatus {
 				started := time.Now()
@@ -279,6 +467,8 @@ func newHealthHandler(p healthParams) (*handlers.RuntimeHealth, gin.HandlerFunc)
 				status := handlers.DependencyStatus{Reachable: reachable, LatencyMS: latencyMS}
 				if !reachable {
 					status.Error = fmt.Sprintf("status %d", resp.StatusCode)
+				} else if p.teiCaps != nil && !p.teiCaps.HasInfo() {
+					p.teiCaps.TryRefresh(ctx)
 				}
 				return status
 			}),
@@ -294,7 +484,7 @@ func newHealthHandler(p healthParams) (*handlers.RuntimeHealth, gin.HandlerFunc)
 		},
 		DependencyTimeout: 750 * time.Millisecond,
 	})
-	return runtimeHealth, handler
+	return baseRuntimeHealth, handler
 }
 
 // elapsedMS reports the time since started in milliseconds with microsecond
@@ -313,13 +503,14 @@ type queueLimits struct {
 
 type queueRoutesConfig struct {
 	queueLimits
-	modelID         string
-	embeddingClient embed.Embedder
-	cache           queue.Cache
-	lifecycleState  *lifecycle.State
-	userRateLimit   gin.HandlerFunc
-	metrics         *observability.Metrics
-	logger          *slog.Logger
+	modelID           string
+	embeddingClient   embed.Embedder
+	cache             queue.Cache
+	lifecycleState    *lifecycle.State
+	userRateLimit     gin.HandlerFunc
+	teiSubBatchSizeFn func() int
+	metrics           *observability.Metrics
+	logger            *slog.Logger
 }
 
 func queueConfigLimitsFromEnv() (queueLimits, error) {
@@ -366,10 +557,11 @@ func mountQueueRoutes(r *gin.Engine, cfg queueRoutesConfig) func() {
 
 	queueCtx, queueCancel := context.WithCancel(context.Background())
 	queueDone := queue.StartQueueWorker(queueCtx, resultStore, queueItems, cfg.embeddingClient, cfg.logger, queue.WorkerConfig{
-		BatchMaxSize: cfg.batchMaxSize,
-		BatchWindow:  cfg.batchWindow,
-		Cache:        cfg.cache,
-		Observers:    workerObservers,
+		BatchMaxSize:      cfg.batchMaxSize,
+		BatchWindow:       cfg.batchWindow,
+		TEISubBatchSizeFn: cfg.teiSubBatchSizeFn,
+		Cache:             cfg.cache,
+		Observers:         workerObservers,
 	})
 	return func() {
 		queueCancel()
@@ -390,6 +582,7 @@ func mountCacheRoutes(r *gin.Engine, cacheHandler *handlers.CacheHandler) {
 type serviceRoutesConfig struct {
 	buildInfo           buildinfo.Info
 	runtimeHealth       *handlers.RuntimeHealth
+	runtimeProvider     func() *handlers.RuntimeHealth
 	lifecycleState      *lifecycle.State
 	metrics             *observability.Metrics
 	traces              *observability.TraceStore
@@ -416,6 +609,7 @@ func mountServiceRoutes(r *gin.Engine, cfg serviceRoutesConfig) func() {
 	r.GET("/help", handlers.NewHelpHandler(handlers.HelpOptions{
 		BuildInfo:           cfg.buildInfo,
 		Runtime:             cfg.runtimeHealth,
+		RuntimeProvider:     cfg.runtimeProvider,
 		State:               cfg.lifecycleState,
 		QueueEnabled:        cfg.queueEnabled,
 		CoalescingEnabled:   cfg.coalescingEnabled,
@@ -514,8 +708,10 @@ func run() error {
 	tiered := cache.NewTieredCache(localCache, valkeyCache, l1TTL)
 	logger.Info("cache configured", "l1_max_entries", l1MaxEntries, "l1_ttl", l1TTL.String(), "l2_namespace", valkeyOptions.Namespace.String())
 
+	teiTimeout := positiveDurationFromEnv("FD_TEI_TIMEOUT", defaultTEITimeout)
+	configuredSubBatch := teiSubBatchSizeFromEnv()
 	httpClient := &http.Client{
-		Timeout: 30 * time.Second,
+		Timeout: teiTimeout,
 		Transport: &http.Transport{
 			MaxIdleConns:        100,
 			MaxIdleConnsPerHost: 10,
@@ -538,6 +734,7 @@ func run() error {
 
 	metrics := observability.NewMetrics()
 	teiClient := embed.NewTEIClient(teiURL, modelID, httpClient)
+	teiCaps := newTEICapabilities(configuredSubBatch, teiTimeout, teiClient.FetchInfo, logger)
 	// M055-ucu1jl Phase 1b (Issue #9): opt-in cross-request coalescing.
 	// When FD_COALESCE_ENABLED=true, wrap the TEI client in CoalescingEmbedder
 	// so concurrent /v1/embeddings requests under burst share a single TEI
@@ -546,10 +743,13 @@ func run() error {
 	coalescingEnabled := envutil.BoolOrDefault("FD_COALESCE_ENABLED", false)
 	if coalescingEnabled {
 		coWindow := envutil.MillisDurationOrDefault("FD_COALESCE_WINDOW_MS", 5*time.Millisecond)
-		co := embed.NewCoalescingEmbedderWithObservers(embeddingClient, coWindow, embed.CoalesceObservers{
-			OnBatchFlush: func(_, rawInputs, uniqueInputs int) {
-				metrics.ObserveCoalesceBatch(rawInputs, uniqueInputs)
+		co := embed.NewCoalescingEmbedderWithOptions(embeddingClient, coWindow, embed.CoalesceOptions{
+			Observers: embed.CoalesceObservers{
+				OnBatchFlush: func(_, rawInputs, uniqueInputs int) {
+					metrics.ObserveCoalesceBatch(rawInputs, uniqueInputs)
+				},
 			},
+			MaxBatchTextsFn: teiCaps.EffectiveSubBatchSize,
 		})
 		defer co.Close()
 		embeddingClient = co
@@ -593,10 +793,17 @@ func run() error {
 	r.NoRoute(handlers.NotFoundMiddleware())
 	r.NoMethod(handlers.MethodNotAllowedMiddleware())
 
+	batchTimeout := max(defaultBatchHandlerTimeout, teiTimeout)
 	embedHandler := handlers.NewEmbeddingsHandler(embeddingClient, tiered, modelID, logger)
 	embedHandler.SetCacheNamespace(valkeyOptions.Namespace.String())
+	embedHandler.SetRequestTimeout(teiTimeout)
+	embedHandler.SetSubBatchSizeProvider(teiCaps.EffectiveSubBatchSize)
 	batchHandler := handlers.NewBatchHandler(embeddingClient, tiered, modelID, logger)
+	batchHandler.SetRequestTimeout(batchTimeout)
+	batchHandler.SetSubBatchSizeProvider(teiCaps.EffectiveSubBatchSize)
 	v1BatchHandler := handlers.NewV1BatchHandler(embeddingClient, tiered, logger)
+	v1BatchHandler.SetRequestTimeout(batchTimeout)
+	v1BatchHandler.SetSubBatchSizeProvider(teiCaps.EffectiveSubBatchSize)
 	cacheHandler := handlers.NewCacheHandler(tiered)
 	cacheHandler.SetOnFlush(l2SizeRefresher.OnFlush)
 	metrics.SetRuntimeObservers(lifecycleState, maxInFlightCapacity, tiered.LocalSize)
@@ -625,11 +832,18 @@ func run() error {
 		httpClient:          httpClient,
 		tiered:              tiered,
 		maxInFlightCapacity: maxInFlightCapacity,
+		teiCaps:             teiCaps,
 		logger:              logger,
 	})
+	runtimeProvider := func() *handlers.RuntimeHealth {
+		return teiCaps.RuntimeHealth(runtimeHealth)
+	}
 	warmupCtx, warmupCancel := context.WithCancel(context.Background())
 	defer warmupCancel()
 	warmupCtrl := lifecycle.NewWarmupController(warmupCtx, lifecycleState, embeddingClient, defaultWarmupTimeout, logger)
+	warmupCtrl.SetOnWarmupDone(func(ctx context.Context) {
+		teiCaps.Refresh(ctx)
+	})
 	warmupHandler := handlers.NewWarmupHandlerWithController(warmupCtrl)
 	userRateLimit := middleware.UserRateLimitFromEnv()
 	queueEnabled := envutil.BoolOrDefault("FD_QUEUE_ENABLED", false)
@@ -640,14 +854,15 @@ func run() error {
 			return err
 		}
 		queueCfg = queueRoutesConfig{
-			queueLimits:     limits,
-			modelID:         modelID,
-			embeddingClient: embeddingClient,
-			cache:           tiered,
-			lifecycleState:  lifecycleState,
-			userRateLimit:   userRateLimit,
-			metrics:         metrics,
-			logger:          logger,
+			queueLimits:       limits,
+			modelID:           modelID,
+			embeddingClient:   embeddingClient,
+			cache:             tiered,
+			lifecycleState:    lifecycleState,
+			userRateLimit:     userRateLimit,
+			teiSubBatchSizeFn: teiCaps.EffectiveSubBatchSize,
+			metrics:           metrics,
+			logger:            logger,
 		}
 	} else {
 		logger.Info("queue disabled (set FD_QUEUE_ENABLED=true to enable)")
@@ -655,6 +870,7 @@ func run() error {
 	stopQueue := mountServiceRoutes(r, serviceRoutesConfig{
 		buildInfo:           buildInfo,
 		runtimeHealth:       runtimeHealth,
+		runtimeProvider:     runtimeProvider,
 		lifecycleState:      lifecycleState,
 		metrics:             metrics,
 		traces:              traces,
@@ -675,7 +891,7 @@ func run() error {
 	defer stopQueue()
 
 	addr := resolveListenAddr(bindHost, port)
-	srv := newHTTPServer(addr, r)
+	srv := newHTTPServerWithTEITimeout(addr, r, teiTimeout, logger)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)

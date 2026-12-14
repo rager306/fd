@@ -987,3 +987,133 @@ func TestCreateBatchEmbeddingsDeduplicatesAndSortsMisses(t *testing.T) {
 	require.Len(t, resp.Embeddings, 4)
 	assert.Equal(t, resp.Embeddings[0], resp.Embeddings[3], "duplicate inputs must produce identical base64 vectors")
 }
+
+func TestCreateEmbeddingTimeoutReturns504AndBackfillsCompletedSubBatches(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	mockCache := &mockEmbeddingCache{}
+	var seen [][]string
+	embedder := &mockEmbedder{embedFunc: func(_ context.Context, texts []string) ([][]float32, error) {
+		seen = append(seen, append([]string(nil), texts...))
+		if len(seen) == 2 {
+			return nil, fmt.Errorf("Post \"http://tei:80/embeddings\": %w", context.DeadlineExceeded)
+		}
+		vecs := make([][]float32, len(texts))
+		for i, text := range texts {
+			vecs[i] = deterministicTestVector(text)
+		}
+		return vecs, nil
+	}}
+
+	handler := NewEmbeddingsHandler(embedder, mockCache, testModelName, testLogger())
+	handler.SetSubBatchSizeProvider(func() int { return 4 })
+	router := gin.New()
+	router.POST(testEmbeddingsPath, handler.CreateEmbedding)
+
+	inputs := []string{"a1", "a2", "a3", "a4", "b1", "b2", "b3", "b4", "c1", "c2"}
+	payload, err := json.Marshal(testEmbeddingsPayload{Model: testModelName, Input: inputs})
+	require.NoError(t, err)
+
+	w := postJSON(router, testEmbeddingsPath, string(payload))
+	require.Equal(t, http.StatusGatewayTimeout, w.Code, "body=%s", w.Body.String())
+	assert.Equal(t, "5", w.Header().Get("Retry-After"))
+	var errResp ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &errResp))
+	assert.Equal(t, CodeRequestTimeout, errResp.Error.Code)
+	assert.Equal(t, TypeTimeoutError, errResp.Error.Type)
+
+	// Chunk 1 (4 items) completed and was backfilled into cache before chunk 2 timed out.
+	require.Len(t, seen, 2)
+	assert.Len(t, seen[0], 4)
+	assert.Len(t, seen[1], 4)
+	assert.Equal(t, 1, mockCache.setManyCalls)
+	for _, cachedText := range seen[0] {
+		_, hit := mockCache.GetIfPresent(context.Background(), cachedText, 1024)
+		assert.True(t, hit, "completed chunk entry %q should be cached before later timeout", cachedText)
+	}
+}
+
+func TestCreateEmbeddingAdaptiveSubBatchSplits32IntoChunksOf4(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	mockCache := &mockEmbeddingCache{}
+	var seen [][]string
+	embedder := newRecordingEmbedder(&seen)
+	handler := NewEmbeddingsHandler(embedder, mockCache, testModelName, testLogger())
+	handler.SetSubBatchSizeProvider(func() int { return 4 })
+	router := gin.New()
+	router.POST(testEmbeddingsPath, handler.CreateEmbedding)
+
+	inputs := make([]string, 10)
+	for i := range inputs {
+		inputs[i] = fmt.Sprintf("clause-%02d", i)
+	}
+	payload, err := json.Marshal(testEmbeddingsPayload{Model: testModelName, Input: inputs})
+	require.NoError(t, err)
+
+	w := postJSON(router, testEmbeddingsPath, string(payload))
+	require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	require.Len(t, seen, 3)
+	assert.Len(t, seen[0], 4)
+	assert.Len(t, seen[1], 4)
+	assert.Len(t, seen[2], 2)
+}
+
+func TestCreateBatchEmbeddingsTimeoutReturns504(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	embedder := &mockEmbedder{embedFunc: func(_ context.Context, _ []string) ([][]float32, error) {
+		return nil, context.DeadlineExceeded
+	}}
+	handler := NewBatchHandler(embedder, &mockEmbeddingCache{}, testModelName, testLogger())
+	router := gin.New()
+	router.POST(testBatchPath, handler.CreateBatchEmbeddings)
+
+	w := postJSON(router, testBatchPath, `{"inputs":["a","b"]}`)
+	require.Equal(t, http.StatusGatewayTimeout, w.Code, "body=%s", w.Body.String())
+	assert.Equal(t, "5", w.Header().Get("Retry-After"))
+	var errResp ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &errResp))
+	assert.Equal(t, CodeRequestTimeout, errResp.Error.Code)
+}
+
+func TestCreateEmbeddingClientCancelDoesNotReturn504(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	embedder := &mockEmbedder{embedFunc: func(_ context.Context, _ []string) ([][]float32, error) {
+		return nil, context.Canceled
+	}}
+	handler := NewEmbeddingsHandler(embedder, &mockEmbeddingCache{}, testModelName, testLogger())
+	router := gin.New()
+	router.POST(testEmbeddingsPath, handler.CreateEmbedding)
+
+	w := postJSON(router, testEmbeddingsPath, helloInputJSON)
+	require.Equal(t, http.StatusInternalServerError, w.Code, "client cancel must not map to 504; body=%s", w.Body.String())
+	assert.Empty(t, w.Header().Get("Retry-After"))
+	var errResp ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &errResp))
+	assert.Equal(t, CodeInternalError, errResp.Error.Code)
+}
+
+func TestCreateEmbeddingHTTPClientTimeoutReturns504(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	release := make(chan struct{})
+	slowTEI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer slowTEI.Close()
+	defer close(release)
+
+	httpClient := &http.Client{Timeout: 25 * time.Millisecond}
+	teiClient := embed.NewTEIClient(slowTEI.URL, testModelName, httpClient)
+	handler := NewEmbeddingsHandler(teiClient, &mockEmbeddingCache{}, testModelName, testLogger())
+	router := gin.New()
+	router.POST(testEmbeddingsPath, handler.CreateEmbedding)
+
+	w := postJSON(router, testEmbeddingsPath, helloInputJSON)
+	require.Equal(t, http.StatusGatewayTimeout, w.Code, "http.Client timeout must map to 504; body=%s", w.Body.String())
+	assert.Equal(t, "5", w.Header().Get("Retry-After"))
+	var errResp ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &errResp))
+	assert.Equal(t, CodeRequestTimeout, errResp.Error.Code)
+}

@@ -412,3 +412,38 @@ func TestCoalescingEmbedderMidBatchCancelIsolatesSibling(t *testing.T) {
 		t.Fatalf("sibling caller B failed after caller A cancelled: %v", err)
 	}
 }
+
+func TestCoalescingEmbedderRespectsDynamicMaxBatchTextsFn(t *testing.T) {
+	inner := &fakeInner{}
+	co := NewCoalescingEmbedderWithOptions(inner, 25*time.Millisecond, CoalesceOptions{
+		MaxBatchTextsFn: func() int { return 4 },
+	})
+	defer co.Close()
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range 6 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			got, err := co.Embed(context.Background(), []string{fmt.Sprintf("item-%d", id)})
+			if err != nil {
+				t.Errorf("Embed(%d) error: %v", id, err)
+				return
+			}
+			if len(got) != 1 {
+				t.Errorf("Embed(%d) len = %d, want 1", id, len(got))
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if calls := inner.calls.Load(); calls < 2 {
+		t.Fatalf("expected >= 2 downstream batches for 6 unique inputs with cap 4, got %d", calls)
+	}
+	if maxBatch := inner.maxBatch.Load(); maxBatch > 4 {
+		t.Fatalf("max downstream batch = %d, exceeds dynamic cap 4", maxBatch)
+	}
+}

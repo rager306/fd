@@ -246,6 +246,23 @@ def run_checks() -> dict[str, Any]:
         and b"QUICK START" in help_text.body
     )
     add("T048", "GET /help returns JSON guide and plain-text terminal view without auth", help_ok, f"json={help_json.status}, text={help_text.status}", help_json.latency_ms)
+    health_check = request("GET", "/health", headers={"Authorization": ""})
+    rt = health_check.json().get("runtime", {}) if health_check.status == 200 else {}
+    max_batch_reqs = rt.get("max_batch_requests")
+    rt_limits_ok = (
+        health_check.status == 200
+        and (max_batch_reqs is None or (isinstance(max_batch_reqs, int) and max_batch_reqs > 0))
+        and isinstance(rt.get("max_client_batch_size"), int) and rt.get("max_client_batch_size", 0) > 0
+        and isinstance(rt.get("recommended_batch_size"), int) and rt.get("recommended_batch_size", 0) > 0
+        and isinstance(rt.get("upstream_timeout_seconds"), int) and rt.get("upstream_timeout_seconds", 0) > 0
+    )
+    add(
+        "T049",
+        "GET /health runtime advertises TEI batch limits and upstream timeout",
+        rt_limits_ok,
+        f"max_batch_requests={rt.get('max_batch_requests')}, recommended={rt.get('recommended_batch_size')}, timeout={rt.get('upstream_timeout_seconds')}s",
+        health_check.latency_ms,
+    )
 
     return {"single_p95_ms": p95, "batch10_p95_ms": batch_p95}
 

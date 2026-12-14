@@ -181,8 +181,19 @@ func TestPublicRuntimeDiagnostics(t *testing.T) {
 	if health["status"] != "ok" {
 		t.Fatalf("expected health status=ok, got %v", health["status"])
 	}
-	if _, ok := health["runtime"].(map[string]any); !ok {
+	runtime, ok := health["runtime"].(map[string]any)
+	if !ok {
 		t.Fatalf("expected health.runtime object, got %T", health["runtime"])
+	}
+	for _, field := range []string{"max_client_batch_size", "recommended_batch_size", "upstream_timeout_seconds"} {
+		if v := intFromJSONNumber(t, runtime[field]); v <= 0 {
+			t.Fatalf("expected positive health.runtime.%s, got %d", field, v)
+		}
+	}
+	if raw, exists := runtime["max_batch_requests"]; exists {
+		if v := intFromJSONNumber(t, raw); v <= 0 {
+			t.Fatalf("expected positive health.runtime.max_batch_requests when present, got %d", v)
+		}
 	}
 	deps, ok := health["dependencies"].(map[string]any)
 	if !ok {
