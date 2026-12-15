@@ -28,6 +28,8 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:8000:8000"
+    volumes:
+      - batch_data:/var/lib/fd/batches
     environment:
       - TEI_URL=http://tei:80
       - VALKEY_HOST=valkey:6379
@@ -71,3 +73,4 @@ services:
 volumes:
   tei_data:
   valkey_data:
+  batch_data:

@@ -3,6 +3,7 @@ package batch
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -109,6 +110,9 @@ func ParseInputFile(r io.Reader, maxRequests int) (*ParsedBatch, []ItemError, er
 		}
 	}
 	if err := scanner.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			return nil, nil, fmt.Errorf("%w: JSONL line exceeds %d bytes", ErrFileTooLarge, DefaultMaxLineBytes)
+		}
 		return nil, nil, fmt.Errorf("read input jsonl: %w", err)
 	}
 	if len(parsed.Requests) == 0 && len(valErrs) == 0 {

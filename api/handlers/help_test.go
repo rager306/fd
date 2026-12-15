@@ -34,6 +34,7 @@ func TestHelpHandlerJSONDefaultAndLiveMetadata(t *testing.T) {
 		},
 		State:               state,
 		QueueEnabled:        true,
+		BatchEnabled:        true,
 		CoalescingEnabled:   true,
 		RateLimitingEnabled: true,
 		TracesEnabled:       true,
@@ -81,6 +82,7 @@ func assertHelpRuntimeAndFeatures(t *testing.T, resp HelpResponse) {
 	}
 	wantFeatures := HelpFeatures{
 		QueueEnabled:        true,
+		BatchEnabled:        true,
 		CoalescingEnabled:   true,
 		RateLimitingEnabled: true,
 		TracesEnabled:       true,

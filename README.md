@@ -19,6 +19,7 @@ The runtime is **TEI-only** with `deepvk/USER-bge-m3`. Vectors are 1024-dimensio
 | Runtime image | Non-root shell-less `scratch` container (`USER 65532:65532`), loopback-only Compose ports (`127.0.0.1`) |
 | Cross-request coalescing | Opt-in, `FD_COALESCE_ENABLED` (default `false`) |
 | Async bulk queue | Opt-in, `FD_QUEUE_ENABLED` (default `false`) |
+| Persistent Batch API | Opt-in, `FD_BATCH_ENABLED` (default `false`), disk Claim-Check + idle-aware local worker + external GPU burst (`tools/burst/fd_burst.py`) |
 | Auth | Bearer `FD_API_KEY`, fail-closed |
 | Observability & docs | Prometheus at `/metrics`, trace ring at `/v1/traces`, public `/help`, `/docs`, `/openapi.json` |
 
@@ -153,6 +154,9 @@ Public routes: `GET /live`, `/ready`, `/health`, `/v1/healthcheck`, `/help`, `/d
 | `POST` | `/v1/cache/delete` | Delete one input or an array; evicts canonical L1 plus both `:d1024` and legacy `:d512` L2 keys. |
 | `POST` | `/v1/queue` | Async submission; `202`, or `503` with `Retry-After: 5` when full. |
 | `GET` | `/v1/queue/:id` | Poll: `202` pending, `200` done, `500` failed, `404` unknown or expired. |
+| `POST` / `GET` / `DELETE` | `/v1/files`, `/v1/files/:id`, `/v1/files/:id/content` | Persistent batch JSONL file upload (multipart or raw/gzip), listing, metadata, streaming download, delete (`FD_BATCH_ENABLED=true`). |
+| `POST` / `GET` | `/v1/batches`, `/v1/batches/:id`, `/v1/batches/:id/cancel` | Persistent OpenAI-compatible async batch jobs with L1/L2 cache dedup, `fd_estimate`, and crash-safe WAL recovery (`FD_BATCH_ENABLED=true`). |
+| `GET` / `POST` | `/v1/batches/:id/misses`, `/v1/batches/:id/ingest` | Vendor-agnostic external GPU burst miss export and Golden-Vector Parity-gated vector ingest (`FD_BATCH_ENABLED=true`). |
 | `GET` | `/help` | Public self-describing guide (JSON default; `?format=text` or `Accept: text/plain` for terminal view). |
 | `GET` | `/openapi.json`, `/docs` | OpenAPI 3.1 document and Swagger UI. |
 
@@ -229,7 +233,9 @@ Errors use one envelope; `param` is omitted when no field applies:
 | `400` | `invalid_json`, `input_required`, `dimensions_invalid`, `encoding_format_invalid`, `priority_invalid` |
 | `401` | `unauthorized` |
 | `404`, `405` | `not_found`, `method_not_allowed` |
+| `409` | `conflict` |
 | `413` | `batch_too_large`, `payload_too_large`, `input_too_long` |
+| `422` | `parity_mismatch` |
 | `429` | `rate_limit_exceeded` |
 | `500` | `internal_error` |
 | `503` | `model_not_loaded`, `model_overloaded`, `shutting_down` |
@@ -299,7 +305,7 @@ Zero, negative, or unparseable values for any of the HTTP deadlines or `FD_TEI_T
 | `FD_RATE_LIMIT_IP_RPM` | `100` | Per-IP requests per minute. |
 | `FD_RATE_LIMIT_USER_RPM` | `1000` | Per-`user` requests per minute. |
 
-CORS allows `GET,POST,OPTIONS` and the `Content-Type,Authorization,X-Request-Id` request headers; preflight returns `204`. Trusted proxies are disabled (`SetTrustedProxies(nil)`), so the per-IP limiter keys on the direct peer IP rather than `X-Forwarded-For` and applies to every route when enabled. The per-user limiter uses a single shared token bucket across `POST /v1/embeddings` and `POST /v1/queue` when the request carries `user`; `/v1/batch` and `/embeddings/batch` carry no `user` field and remain governed by per-IP rate limiting.
+CORS allows `GET,POST,DELETE,OPTIONS` and the `Content-Type,Authorization,X-Request-Id` request headers; preflight returns `204`. Trusted proxies are disabled (`SetTrustedProxies(nil)`), so the per-IP limiter keys on the direct peer IP rather than `X-Forwarded-For` and applies to every route when enabled. The per-user limiter uses a single shared token bucket across `POST /v1/embeddings` and `POST /v1/queue` when the request carries `user`; `/v1/batch` and `/embeddings/batch` carry no `user` field and remain governed by per-IP rate limiting.
 
 ### Coalescing, queue, warmup, observability
 
@@ -313,6 +319,14 @@ CORS allows `GET,POST,OPTIONS` and the `Content-Type,Authorization,X-Request-Id`
 | `FD_QUEUE_RESULT_MAX_ENTRIES` | `4096` | Maximum pending and retained results. |
 | `FD_QUEUE_BATCH_MAX_SIZE` | `32` | Maximum items per worker batch. |
 | `FD_QUEUE_BATCH_WINDOW_MS` | `10ms` | Time the worker waits to fill a batch (Go duration like `10ms` or bare integer milliseconds like `10`). |
+| `FD_BATCH_ENABLED` | `false` | Enables persistent `/v1/files` and `/v1/batches` endpoints, disk Claim-Check storage, and background batch worker. |
+| `FD_BATCH_STORAGE_DIR` | `/var/lib/fd/batches` | Directory for persistent batch files, metadata, and chunk WAL checkpoints (`batch_data` volume in Compose). |
+| `FD_BATCH_MAX_FILE_BYTES` | `209715200` (200 MiB) | Maximum streamed upload size per JSONL batch input file. |
+| `FD_BATCH_MAX_REQUESTS` | `50000` | Maximum JSONL request lines per batch. |
+| `FD_BATCH_RETENTION` | `24h` | Default retention TTL for uploaded/generated batch files and jobs (Go duration). |
+| `FD_BATCH_LOCAL_WORKER_ENABLED` | `true` | Enables the idle-aware local CPU worker (yields while live `/v1/embeddings` calls are in flight). |
+| `FD_BATCH_LOCAL_AUTO_MAX_TEXTS` | `5000` | In `execution_mode: "auto"`, unique cache misses above this threshold wait for an external GPU burst runner (`tools/burst/fd_burst.py`). |
+| `FD_BATCH_IO_TIMEOUT` | `10m` | Per-request read/write deadline extension for streaming `/v1/files`, `/misses`, and `/ingest` endpoints. |
 | `FD_WARMUP_START_MAX_ATTEMPTS` | `5` | Startup attempts before the recovery loop takes over. |
 | `FD_WARMUP_START_BACKOFF_SEC` | `5` | Fixed wait between startup attempts. |
 | `FD_WARMUP_RECOVERY_INTERVAL_SEC` | `30` | Background retry interval. |
@@ -366,6 +380,7 @@ The `api` container is a minimal shell-less non-root `FROM scratch` image (`USER
 - TEI: `fd_tei_request_duration_seconds`, `fd_tei_requests_in_flight`, `fd_tei_errors_total{reason="timeout|http_error|circuit_open|model_mismatch|transport"}`, `fd_tei_batch_fill_ratio`.
 - Coalescer: `fd_coalesce_batches_total`, `fd_coalesce_batch_size`, `fd_coalesce_dedup_saved_total`. Active when `FD_COALESCE_ENABLED=true`.
 - Queue: `fd_queue_depth` (sampled at scrape time from the channel buffer), `fd_queue_drain_total`, `fd_queue_submit_total{result="accepted|rejected"}`, `fd_queue_batch_size` (items per worker batch cycle), `fd_queue_process_duration_seconds`. Active when `FD_QUEUE_ENABLED=true`.
+- Persistent batch: `fd_batch_jobs_total{status}`, `fd_batch_active_jobs` (scrape-time gauge), `fd_batch_chunks_total{runner="local|external",result="success|error"}`, `fd_batch_cache_saved_total`, `fd_batch_parity_checks_total{result="passed|failed"}`. Active when `FD_BATCH_ENABLED=true`.
 
 `fd_cache_entries` and `fd_cache_memory_bytes` are cheap O(1) reads at scrape time: L1 reads the in-process count directly, and L2 reads a cached count refreshed asynchronously in a background goroutine (immediate startup scan, 30s interval, 5s per-scan timeout, flush-epoch guarded on `/v1/cache/flush`) so `/metrics` scrapes never execute synchronous Valkey `SCAN`. Namespace flushes use non-blocking Valkey `UNLINK`.
 
@@ -433,11 +448,11 @@ Cold latency grows steeply with batch size and concurrent load because TEI sched
 ## Repository Layout
 
 ```text
-api/                     Go service: buildinfo/, cache/, embed/, handlers/,
+api/                     Go service: batch/, buildinfo/, cache/, embed/, handlers/,
                          internal/, lifecycle/, middleware/, observability/,
                          openapi/, queue/
 tests/integration/       black-box Go module for a running stack
-tools/                   contract, perf, and model verification scripts
+tools/                   contract, perf, model verification scripts, and burst/ GPU CLI
 docs/                    consumer contract and design notes
 documents/               investigation and closeout reports
 benchmark-results/       committed local benchmark snapshots

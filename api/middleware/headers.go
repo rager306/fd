@@ -3,6 +3,7 @@ package middleware
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"net/http"
 	"strconv"
 
 	"fd-api/buildinfo"
@@ -65,6 +66,12 @@ func (w *headerWriter) Write(data []byte) (int, error) {
 func (w *headerWriter) WriteString(data string) (int, error) {
 	w.setEmbeddingHeaders()
 	return w.ResponseWriter.WriteString(data)
+}
+
+// Unwrap exposes the underlying gin.ResponseWriter so http.NewResponseController
+// can reach the base net/http.ResponseWriter (e.g., SetReadDeadline/SetWriteDeadline).
+func (w *headerWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func (w *headerWriter) setEmbeddingHeaders() {

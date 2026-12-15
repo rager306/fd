@@ -74,6 +74,8 @@ func TestAllErrorCodesHaveNonTestEmitters(t *testing.T) {
 		CodeRequestTimeout:    "CodeRequestTimeout",
 		CodeEncodingInvalid:   "CodeEncodingInvalid",
 		CodePriorityInvalid:   "CodePriorityInvalid",
+		CodeConflict:          "CodeConflict",
+		CodeParityMismatch:    "CodeParityMismatch",
 	}
 
 	for _, code := range AllErrorCodes() {
@@ -114,6 +116,8 @@ func TestErrorEnvelopeShape(t *testing.T) {
 		{CodeModelOverloaded, "", "model overloaded; retry after 5s", "model_overloaded", TypeOverloadedError, http.StatusServiceUnavailable},
 		{CodeShuttingDown, "", "service shutting down; retry after 30s", "shutting_down", TypeOverloadedError, http.StatusServiceUnavailable},
 		{CodeRequestTimeout, "", "embedding backend timed out", "request_timeout", TypeTimeoutError, http.StatusGatewayTimeout},
+		{CodeConflict, "", "file is referenced by an active batch", "conflict", TypeInvalidRequest, http.StatusConflict},
+		{CodeParityMismatch, "embedding", "golden-vector parity gate rejected ingest", "parity_mismatch", TypeInvalidRequest, http.StatusUnprocessableEntity},
 	}
 
 	for _, tc := range cases {

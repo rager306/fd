@@ -27,6 +27,8 @@ const (
 	helpCatProbes        = "probes"
 	helpCatObservability = "observability"
 	helpCatDocs          = "docs"
+	helpCatFiles         = "files"
+	helpCatBatches       = "batches"
 	helpDirResponse      = "response"
 )
 
@@ -38,6 +40,7 @@ type HelpOptions struct {
 	RuntimeProvider     func() *RuntimeHealth
 	State               *lifecycle.State
 	QueueEnabled        bool
+	BatchEnabled        bool
 	CoalescingEnabled   bool
 	RateLimitingEnabled bool
 	TracesEnabled       bool
@@ -84,6 +87,7 @@ type HelpAuth struct {
 // HelpFeatures reflects live optional capability flags configured at startup.
 type HelpFeatures struct {
 	QueueEnabled        bool  `json:"queue_enabled"`
+	BatchEnabled        bool  `json:"batch_enabled"`
 	CoalescingEnabled   bool  `json:"coalescing_enabled"`
 	RateLimitingEnabled bool  `json:"rate_limiting_enabled"`
 	TracesEnabled       bool  `json:"traces_enabled"`
@@ -254,6 +258,7 @@ func buildHelpResponse(info buildinfo.Info, opts HelpOptions) HelpResponse {
 		},
 		Features: HelpFeatures{
 			QueueEnabled:        opts.QueueEnabled,
+			BatchEnabled:        opts.BatchEnabled,
 			CoalescingEnabled:   opts.CoalescingEnabled,
 			RateLimitingEnabled: opts.RateLimitingEnabled,
 			TracesEnabled:       opts.TracesEnabled,
@@ -273,17 +278,21 @@ func buildHelpResponse(info buildinfo.Info, opts HelpOptions) HelpResponse {
 			BatchMaxCharsPerInput:    maxBatchInputChars,
 			CacheDeleteMaxInputs:     MaxEmbeddingsBatchSize,
 		},
-		Endpoints:  helpEndpoints(opts.QueueEnabled),
+		Endpoints:  helpEndpoints(opts.QueueEnabled, opts.BatchEnabled),
 		Headers:    helpHeaders(),
 		Errors:     helpErrors(),
-		QuickStart: helpQuickStart(modelID, opts.QueueEnabled),
+		QuickStart: helpQuickStart(modelID, opts.QueueEnabled, opts.BatchEnabled),
 	}
 }
 
-func helpEndpoints(queueEnabled bool) []HelpEndpoint {
+func helpEndpoints(queueEnabled, batchEnabled bool) []HelpEndpoint {
 	queueNote := "Available when FD_QUEUE_ENABLED=true."
 	if queueEnabled {
 		queueNote = "Enabled on this instance."
+	}
+	batchNote := "Available when FD_BATCH_ENABLED=true."
+	if batchEnabled {
+		batchNote = "Enabled on this instance."
 	}
 	return []HelpEndpoint{
 		{
@@ -330,6 +339,105 @@ func helpEndpoints(queueEnabled bool) []HelpEndpoint {
 			Enabled:  queueEnabled,
 			Summary:  "Poll async queue job status (202 pending, 200 completed, 500 failed, 404 expired/unknown)",
 			Notes:    queueNote + " Remains pollable during graceful shutdown.",
+		},
+		{
+			Category: helpCatFiles,
+			Method:   http.MethodPost,
+			Path:     "/v1/files",
+			Auth:     helpAuthBearer,
+			Enabled:  batchEnabled,
+			Summary:  "Upload a JSONL batch input file (OpenAI multipart/form-data or raw/gzip stream)",
+			Notes:    batchNote + " Streams directly to Claim-Check disk storage without buffering whole files in RAM.",
+		},
+		{
+			Category: helpCatFiles,
+			Method:   http.MethodGet,
+			Path:     "/v1/files",
+			Auth:     helpAuthBearer,
+			Enabled:  batchEnabled,
+			Summary:  "List uploaded and generated batch files (optional ?purpose= filter)",
+			Notes:    batchNote,
+		},
+		{
+			Category: helpCatFiles,
+			Method:   http.MethodGet,
+			Path:     "/v1/files/:id",
+			Auth:     helpAuthBearer,
+			Enabled:  batchEnabled,
+			Summary:  "Retrieve metadata for a batch input, output, or error file",
+			Notes:    batchNote,
+		},
+		{
+			Category: helpCatFiles,
+			Method:   http.MethodGet,
+			Path:     "/v1/files/:id/content",
+			Auth:     helpAuthBearer,
+			Enabled:  batchEnabled,
+			Summary:  "Stream raw JSONL content of a stored batch file",
+			Notes:    batchNote,
+		},
+		{
+			Category: helpCatFiles,
+			Method:   http.MethodDelete,
+			Path:     "/v1/files/:id",
+			Auth:     helpAuthBearer,
+			Enabled:  batchEnabled,
+			Summary:  "Delete a stored file (returns 409 conflict while referenced by an active batch)",
+			Notes:    batchNote,
+		},
+		{
+			Category: helpCatBatches,
+			Method:   http.MethodPost,
+			Path:     "/v1/batches",
+			Auth:     helpAuthBearer,
+			Enabled:  batchEnabled,
+			Summary:  "Create a persistent asynchronous embedding batch from an uploaded input_file_id",
+			Notes:    batchNote + " Deduplicates against L1/L2 cache, returns fd_estimate, and supports execution_mode=auto|local|external.",
+		},
+		{
+			Category: helpCatBatches,
+			Method:   http.MethodGet,
+			Path:     "/v1/batches",
+			Auth:     helpAuthBearer,
+			Enabled:  batchEnabled,
+			Summary:  "List persistent batch jobs ordered newest-first (optional ?limit=N)",
+			Notes:    batchNote,
+		},
+		{
+			Category: helpCatBatches,
+			Method:   http.MethodGet,
+			Path:     "/v1/batches/:id",
+			Auth:     helpAuthBearer,
+			Enabled:  batchEnabled,
+			Summary:  "Inspect persistent batch job status, request counts, output_file_id, and fd_estimate",
+			Notes:    batchNote,
+		},
+		{
+			Category: helpCatBatches,
+			Method:   http.MethodPost,
+			Path:     "/v1/batches/:id/cancel",
+			Auth:     helpAuthBearer,
+			Enabled:  batchEnabled,
+			Summary:  "Cancel a non-terminal persistent batch job",
+			Notes:    batchNote,
+		},
+		{
+			Category: helpCatBatches,
+			Method:   http.MethodGet,
+			Path:     "/v1/batches/:id/misses",
+			Auth:     helpAuthBearer,
+			Enabled:  batchEnabled,
+			Summary:  "Stream golden canary texts and remaining uncached unique texts (NDJSON) for an external GPU worker",
+			Notes:    batchNote,
+		},
+		{
+			Category: helpCatBatches,
+			Method:   http.MethodPost,
+			Path:     "/v1/batches/:id/ingest",
+			Auth:     helpAuthBearer,
+			Enabled:  batchEnabled,
+			Summary:  "Ingest external GPU base64 vectors (optional gzip) gated by Golden-Vector Parity verification",
+			Notes:    batchNote + " Rejects drifted models with 422 parity_mismatch before writing to Valkey.",
 		},
 		{
 			Category: "cache",
@@ -475,7 +583,9 @@ func helpErrors() []HelpErrorGroup {
 		{Status: http.StatusUnauthorized, Codes: []string{CodeUnauthorized}, Description: "Missing, invalid, or unconfigured FD_API_KEY bearer token."},
 		{Status: http.StatusNotFound, Codes: []string{CodeNotFound}, Description: "Unknown route or expired/missing async queue request ID."},
 		{Status: http.StatusMethodNotAllowed, Codes: []string{CodeMethodNotAllowed}, Description: "HTTP method not registered on path (see Allow header)."},
+		{Status: http.StatusConflict, Codes: []string{CodeConflict}, Description: "Resource conflict (deleting a file referenced by an active batch, or invalid batch state transition)."},
 		{Status: http.StatusRequestEntityTooLarge, Codes: []string{CodePayloadTooLarge, CodeBatchTooLarge, CodeInputTooLong}, Description: "Body >10 MiB, aggregate chars >1,200,000, too many inputs, batch input >2048 chars, or user >256 bytes."},
+		{Status: http.StatusUnprocessableEntity, Codes: []string{CodeParityMismatch}, Description: "External GPU batch ingest failed Golden-Vector Parity verification against local TEI."},
 		{Status: http.StatusTooManyRequests, Codes: []string{CodeRateLimitExceeded}, Description: "Per-IP or per-user rate limit exceeded (see Retry-After)."},
 		{Status: http.StatusInternalServerError, Codes: []string{CodeInternalError}, Description: "Backend inference, cache, or unexpected internal failure."},
 		{Status: http.StatusServiceUnavailable, Codes: []string{CodeModelNotLoaded, CodeModelOverloaded, CodeShuttingDown}, Description: "Model still warming up, concurrency/queue capacity full, or service shutting down."},
@@ -483,10 +593,14 @@ func helpErrors() []HelpErrorGroup {
 	}
 }
 
-func helpQuickStart(modelID string, queueEnabled bool) []HelpExample {
+func helpQuickStart(modelID string, queueEnabled, batchEnabled bool) []HelpExample {
 	queueDesc := "Submit a non-blocking bulk job and poll its result (requires FD_QUEUE_ENABLED=true)."
 	if queueEnabled {
 		queueDesc = "Submit a non-blocking bulk job and poll GET /v1/queue/<request_id> for results."
+	}
+	batchDesc := "Upload a JSONL batch file and run a persistent OpenAI-compatible batch job (requires FD_BATCH_ENABLED=true)."
+	if batchEnabled {
+		batchDesc = "Upload a JSONL batch file, create a persistent batch, and download output_file_id when completed."
 	}
 	return []HelpExample{
 		{
@@ -518,6 +632,11 @@ func helpQuickStart(modelID string, queueEnabled bool) []HelpExample {
 			Title:       "Async queue submit and poll",
 			Description: queueDesc,
 			Command:     `ID=$(curl -sS -X POST http://127.0.0.1:8000/v1/queue -H "Authorization: Bearer $FD_API_KEY" -H "Content-Type: application/json" -d '{"input":["асинхронный текст"]}' | jq -r .request_id) && curl -sS -H "Authorization: Bearer $FD_API_KEY" "http://127.0.0.1:8000/v1/queue/$ID"`,
+		},
+		{
+			Title:       "Persistent batch upload and create (/v1/files + /v1/batches)",
+			Description: batchDesc,
+			Command:     `FID=$(curl -sS -X POST http://127.0.0.1:8000/v1/files -H "Authorization: Bearer $FD_API_KEY" -F purpose=batch -F file=@input.jsonl | jq -r .id) && curl -sS -X POST http://127.0.0.1:8000/v1/batches -H "Authorization: Bearer $FD_API_KEY" -H "Content-Type: application/json" -d "{\"input_file_id\":\"$FID\",\"endpoint\":\"/v1/embeddings\"}"`,
 		},
 	}
 }
@@ -612,8 +731,9 @@ func renderHelpText(resp HelpResponse) string {
 	fmt.Fprintf(&b, "  Public paths: %s\n", strings.Join(resp.Authentication.PublicPaths, ", "))
 
 	fmt.Fprintf(&b, "\nFEATURES\n")
-	fmt.Fprintf(&b, "  queue=%v coalescing=%v rate_limiting=%v traces=%v max_in_flight=%d l2_valkey=%v\n",
+	fmt.Fprintf(&b, "  queue=%v batch=%v coalescing=%v rate_limiting=%v traces=%v max_in_flight=%d l2_valkey=%v\n",
 		resp.Features.QueueEnabled,
+		resp.Features.BatchEnabled,
 		resp.Features.CoalescingEnabled,
 		resp.Features.RateLimitingEnabled,
 		resp.Features.TracesEnabled,

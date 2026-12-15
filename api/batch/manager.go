@@ -2,8 +2,10 @@ package batch
 
 import (
 	"bufio"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -20,11 +22,14 @@ import (
 const (
 	defaultWorkerChunkSize  = 4
 	onlineYieldBaseDelay    = 150 * time.Millisecond
+	chunkRetryBaseDelay     = 250 * time.Millisecond
 	gcSweepInterval         = 5 * time.Minute
 	maxIngestLineBytes      = 1 << 20 // 1 MiB per vector JSONL record
 	defaultLocalBurstCap    = 32
 	ewmaSmoothingAlpha      = 0.25
 	maxChunkEmbedRetryCount = 2
+	metricResultSuccess     = "success"
+	metricResultError       = "error"
 )
 
 // MetricsHooks receives production batch lifecycle events for Prometheus.
@@ -45,6 +50,7 @@ type Manager struct {
 	embedder       embed.Embedder
 	cache          *cache.TieredCache
 	inFlightFn     func() int64
+	isReadyFn      func() bool
 	subBatchSizeFn func() int
 	logger         *slog.Logger
 	hooks          MetricsHooks
@@ -55,6 +61,9 @@ type Manager struct {
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
 	stopOnce sync.Once
+
+	batchLocksMu sync.Mutex
+	batchLocks   map[string]*sync.Mutex
 
 	perfMu         sync.Mutex
 	cpuSecsPerText float64
@@ -93,8 +102,27 @@ func NewManager(
 		notifyCh:       make(chan struct{}, 1),
 		ctx:            ctx,
 		cancel:         cancel,
+		batchLocks:     make(map[string]*sync.Mutex),
 		cpuSecsPerText: defaultCPUSecsPerText,
 	}
+}
+
+// SetReadyChecker configures a readiness predicate (e.g. lifecycle.State.IsReady)
+// so the local batch worker waits for TEI warmup before dispatching chunks.
+func (m *Manager) SetReadyChecker(fn func() bool) {
+	m.isReadyFn = fn
+}
+
+func (m *Manager) lockBatch(batchID string) func() {
+	m.batchLocksMu.Lock()
+	mu, ok := m.batchLocks[batchID]
+	if !ok {
+		mu = &sync.Mutex{}
+		m.batchLocks[batchID] = mu
+	}
+	m.batchLocksMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
 }
 
 // Start launches the idle-aware local batch worker (if enabled) and the TTL GC loop.
@@ -154,18 +182,30 @@ func (m *Manager) CreateBatch(ctx context.Context, req CreateBatchRequest) (*Job
 	if err != nil {
 		return nil, err
 	}
+	if execMode == ExecutionLocal && !m.cfg.LocalWorkerEnabled {
+		return nil, fmt.Errorf("%w: execution_mode=local requires FD_BATCH_LOCAL_WORKER_ENABLED=true", ErrInvalidBatchFile)
+	}
+
+	b, ttl, err := m.newBatchJob(req)
+	if err != nil {
+		return nil, err
+	}
+	// Publish StatusValidating under the store lock before opening/parsing
+	// so DeleteFile or SweepExpired cannot remove InputFileID mid-validation.
+	if err := m.store.CreateBatchEntry(b); err != nil {
+		return nil, err
+	}
+
 	f, _, err := m.store.OpenFile(req.InputFileID)
 	if err != nil {
+		m.store.DeleteBatchIfValidating(b.ID)
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
 
 	parsed, valErrs, err := ParseInputFile(f, m.cfg.MaxRequestsPerBatch)
 	if err != nil {
-		return nil, err
-	}
-	b, ttl, err := m.newBatchJob(req)
-	if err != nil {
+		m.store.DeleteBatchIfValidating(b.ID)
 		return nil, err
 	}
 	if len(valErrs) > 0 {
@@ -204,6 +244,7 @@ func (m *Manager) newBatchJob(req CreateBatchRequest) (*Job, time.Duration, erro
 		Endpoint:         EndpointEmbeddings,
 		InputFileID:      req.InputFileID,
 		CompletionWindow: window,
+		Status:           StatusValidating,
 		CreatedAt:        now.Unix(),
 		ExpiresAt:        now.Add(ttl).Unix(),
 		Metadata:         req.Metadata,
@@ -211,14 +252,18 @@ func (m *Manager) newBatchJob(req CreateBatchRequest) (*Job, time.Duration, erro
 }
 
 func (m *Manager) saveValidationFailure(b *Job, valErrs []ItemError) (*Job, error) {
-	b.Status = StatusFailed
-	b.FailedAt = m.now().Unix()
-	b.Errors = &ErrorList{Object: ObjectList, Data: valErrs}
-	if err := m.store.SaveBatch(b); err != nil {
+	now := m.now().Unix()
+	updated, err := m.store.UpdateBatch(b.ID, func(cur *Job) error {
+		cur.Status = StatusFailed
+		cur.FailedAt = now
+		cur.Errors = &ErrorList{Object: ObjectList, Data: valErrs}
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	m.observeJobState(string(StatusFailed))
-	return b, nil
+	return updated, nil
 }
 
 func (m *Manager) scheduleValidatedBatch(ctx context.Context, b *Job, parsed *ParsedBatch, execMode ExecutionMode, ttl time.Duration) (*Job, error) {
@@ -230,8 +275,7 @@ func (m *Manager) scheduleValidatedBatch(ctx context.Context, b *Job, parsed *Pa
 	}
 
 	runner := m.chooseRunner(execMode, misses)
-	b.RequestCounts = RequestCounts{Total: len(parsed.Requests)}
-	b.FDEstimate = &FDEstimate{
+	est := &FDEstimate{
 		TotalTexts:         parsed.TotalTexts,
 		UniqueTexts:        len(parsed.UniqueOrder),
 		CacheHits:          hits,
@@ -242,19 +286,29 @@ func (m *Manager) scheduleValidatedBatch(ctx context.Context, b *Job, parsed *Pa
 		ActiveRunner:       runner,
 	}
 	if misses == 0 {
-		return m.completeFromVectors(b, parsed, cached, ttl)
+		b.FDEstimate = est
+		return m.completeFromVectors(b, StatusValidating, parsed, cached, ttl, 0)
 	}
 
-	b.Status = StatusInProgress
-	b.InProgressAt = m.now().Unix()
-	if err := m.store.SaveBatch(b); err != nil {
+	now := m.now().Unix()
+	updated, err := m.store.UpdateBatch(b.ID, func(cur *Job) error {
+		if cur.Status != StatusValidating {
+			return fmt.Errorf("%w: batch changed to %s during validation", ErrInvalidState, cur.Status)
+		}
+		cur.RequestCounts = RequestCounts{Total: len(parsed.Requests)}
+		cur.FDEstimate = est
+		cur.Status = StatusInProgress
+		cur.InProgressAt = now
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	m.observeJobState(string(StatusInProgress))
 	if runner == RunnerLocal {
 		m.wakeWorker()
 	}
-	return b, nil
+	return updated, nil
 }
 
 // CancelBatch requests cancellation of a non-terminal batch.
@@ -264,7 +318,7 @@ func (m *Manager) CancelBatch(id string) (*Job, error) {
 		if b.Status.IsTerminal() {
 			return fmt.Errorf("%w: batch is already %s", ErrInvalidState, b.Status)
 		}
-		if b.FDEstimate != nil && b.FDEstimate.ActiveRunner == RunnerExternal {
+		if !m.cfg.LocalWorkerEnabled || (b.FDEstimate != nil && b.FDEstimate.ActiveRunner == RunnerExternal) {
 			b.Status = StatusCancelled
 			b.CancelledAt = now
 			return nil
@@ -326,6 +380,9 @@ func (m *Manager) ExportMisses(ctx context.Context, batchID string, w io.Writer)
 // accepting external GPU vectors into Valkey L2 and the batch's durable WAL.
 // Supports both full single-shot and partial chunked ingests.
 func (m *Manager) IngestVectors(ctx context.Context, batchID string, r io.Reader) (*IngestSummary, error) {
+	unlock := m.lockBatch(batchID)
+	defer unlock()
+
 	b, err := m.store.GetBatch(batchID)
 	if err != nil {
 		return nil, err
@@ -340,24 +397,37 @@ func (m *Manager) IngestVectors(ctx context.Context, batchID string, r io.Reader
 
 	candCanary, candMiss, rawMissB64, err := decodeIngestStream(r, parsed.UniqueTexts)
 	if err != nil {
+		m.observeChunk(RunnerExternal, metricResultError)
 		return nil, err
 	}
 
 	refCanary, err := m.getCanaryReference(ctx)
 	if err != nil {
+		m.observeChunk(RunnerExternal, metricResultError)
 		return nil, fmt.Errorf("compute local parity reference: %w", err)
 	}
 	parityReport, parityErr := VerifyParity(refCanary, candCanary, m.cfg.ParityMinCosine, m.cfg.ParityMaxL2Diff)
 	if parityErr != nil {
 		m.observeParity("failed")
+		m.observeChunk(RunnerExternal, metricResultError)
 		return &IngestSummary{BatchID: batchID, Status: b.Status, Parity: parityReport}, parityErr
 	}
 	m.observeParity("passed")
 
+	// Re-verify batch is still in_progress before writing WAL or Valkey in case
+	// CancelBatch or SweepExpired ran while the stream was being decoded.
+	cur, err := m.store.GetBatch(batchID)
+	if err != nil {
+		return nil, err
+	}
+	if cur.Status != StatusInProgress {
+		return nil, fmt.Errorf("%w: batch status changed to %s during ingest", ErrInvalidState, cur.Status)
+	}
+
 	if err := m.persistIngestedVectors(ctx, batchID, parsed, candMiss, rawMissB64); err != nil {
 		return nil, err
 	}
-	return m.finalizeIngestProgress(ctx, b, parsed, parityReport, len(candMiss))
+	return m.finalizeIngestProgress(ctx, cur, parsed, parityReport, len(candMiss))
 }
 
 func (m *Manager) persistIngestedVectors(
@@ -379,9 +449,12 @@ func (m *Manager) persistIngestedVectors(
 		return err
 	}
 	if m.cache != nil && len(cacheTexts) > 0 {
-		m.cache.SetMany(ctx, cacheTexts, CanonicalDim, cacheVecs)
+		for start := 0; start < len(cacheTexts); start += defaultCacheLookupSize {
+			end := min(start+defaultCacheLookupSize, len(cacheTexts))
+			m.cache.SetMany(ctx, cacheTexts[start:end], CanonicalDim, cacheVecs[start:end])
+		}
 	}
-	m.observeChunk(RunnerExternal, "success")
+	m.observeChunk(RunnerExternal, metricResultSuccess)
 	return nil
 }
 
@@ -405,7 +478,7 @@ func (m *Manager) finalizeIngestProgress(
 		RemainingMisses: remaining,
 	}
 	if remaining == 0 {
-		completedBatch, err := m.completeFromVectors(b, parsed, known, m.remainingTTL(b))
+		completedBatch, err := m.completeFromVectors(b, StatusInProgress, parsed, known, m.remainingTTL(b), ingestedCount)
 		if err != nil {
 			return nil, err
 		}
@@ -414,14 +487,30 @@ func (m *Manager) finalizeIngestProgress(
 		summary.CompletedAt = completedBatch.CompletedAt
 		return summary, nil
 	}
-	_, _ = m.store.UpdateBatch(b.ID, func(cur *Job) error {
+	updated, err := m.store.UpdateBatch(b.ID, func(cur *Job) error {
+		if cur.Status != StatusInProgress {
+			return fmt.Errorf("%w: batch status is %s", ErrInvalidState, cur.Status)
+		}
 		if cur.FDEstimate != nil {
 			cur.FDEstimate.IngestedVectors += ingestedCount
 		}
 		cur.RequestCounts.Completed = countCoveredRequests(parsed, known)
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	summary.Status = updated.Status
 	return summary, nil
+}
+
+func allowedCanaryDigestSet() map[string]struct{} {
+	canaries := CanaryTexts()
+	allowed := make(map[string]struct{}, len(canaries))
+	for _, c := range canaries {
+		allowed[c.Digest] = struct{}{}
+	}
+	return allowed
 }
 
 func decodeIngestStream(r io.Reader, allowedTexts map[string]string) (
@@ -430,7 +519,8 @@ func decodeIngestStream(r io.Reader, allowedTexts map[string]string) (
 	missB64 map[string]string,
 	err error,
 ) {
-	canaries = make(map[string][]float32, len(canaryCorpus))
+	allowedCanaries := allowedCanaryDigestSet()
+	canaries = make(map[string][]float32, len(allowedCanaries))
 	misses = make(map[string][]float32)
 	missB64 = make(map[string]string)
 
@@ -451,22 +541,54 @@ func decodeIngestStream(r io.Reader, allowedTexts map[string]string) (
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("%w: line %d: %w", ErrInvalidBatchFile, lineNo, err)
 		}
-		switch rec.Type {
-		case MissRecordCanary:
-			canaries[rec.Digest] = vec
-		case MissRecordMiss, "":
-			if _, ok := allowedTexts[rec.Digest]; ok {
-				misses[rec.Digest] = vec
-				missB64[rec.Digest] = rec.Embedding
-			}
-		default:
-			return nil, nil, nil, fmt.Errorf("%w: unknown record type %q at line %d", ErrInvalidBatchFile, rec.Type, lineNo)
+		if err := recordIngestLine(rec, vec, lineNo, allowedCanaries, allowedTexts, canaries, misses, missB64); err != nil {
+			return nil, nil, nil, err
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, nil, nil, fmt.Errorf("read ingest stream: %w", err)
+		return nil, nil, nil, classifyIngestScanError(err)
 	}
 	return canaries, misses, missB64, nil
+}
+
+func recordIngestLine(
+	rec IngestLine,
+	vec []float32,
+	lineNo int,
+	allowedCanaries map[string]struct{},
+	allowedTexts map[string]string,
+	canaries map[string][]float32,
+	misses map[string][]float32,
+	missB64 map[string]string,
+) error {
+	switch rec.Type {
+	case MissRecordCanary:
+		if _, ok := allowedCanaries[rec.Digest]; ok {
+			canaries[rec.Digest] = vec
+		}
+		return nil
+	case MissRecordMiss, "":
+		if _, ok := allowedTexts[rec.Digest]; ok {
+			misses[rec.Digest] = vec
+			missB64[rec.Digest] = rec.Embedding
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: unknown record type %q at line %d", ErrInvalidBatchFile, rec.Type, lineNo)
+	}
+}
+
+func classifyIngestScanError(err error) error {
+	switch {
+	case errors.Is(err, ErrFileTooLarge):
+		return err
+	case errors.Is(err, bufio.ErrTooLong):
+		return fmt.Errorf("%w: ingest JSONL line exceeds %d bytes", ErrFileTooLarge, maxIngestLineBytes)
+	case errors.Is(err, gzip.ErrChecksum), errors.Is(err, gzip.ErrHeader), errors.Is(err, io.ErrUnexpectedEOF):
+		return fmt.Errorf("%w: corrupt compressed stream", ErrInvalidBatchFile)
+	default:
+		return fmt.Errorf("read ingest stream: %w", err)
+	}
 }
 
 func (m *Manager) workerLoop() {
@@ -532,7 +654,12 @@ func (m *Manager) runLocalBatch(b *Job) {
 	if !m.drainMissingChunks(b.ID, parsed, known) {
 		return
 	}
-	if _, err := m.completeFromVectors(b, parsed, known, m.remainingTTL(b)); err != nil {
+	unlock := m.lockBatch(b.ID)
+	defer unlock()
+	if !m.canContinueLocalBatch(b.ID) {
+		return
+	}
+	if _, err := m.completeFromVectors(b, StatusInProgress, parsed, known, m.remainingTTL(b), 0); err != nil && !errors.Is(err, ErrInvalidState) {
 		m.failBatch(b.ID, "materialize_error", err.Error())
 	}
 }
@@ -540,20 +667,23 @@ func (m *Manager) runLocalBatch(b *Job) {
 func (m *Manager) drainMissingChunks(batchID string, parsed *ParsedBatch, known map[string][]float32) bool {
 	missing := collectMissingDigests(parsed.UniqueOrder, known)
 	for offset := 0; offset < len(missing); {
-		if !m.canContinueLocalBatch(batchID) || !m.waitUntilOnlineIdle() {
+		if !m.canContinueLocalBatch(batchID) || !m.waitUntilReadyAndIdle() {
 			return false
 		}
 		end := min(offset+m.effectiveChunkSize(), len(missing))
 		if err := m.embedAndCheckpointChunk(batchID, missing[offset:end], parsed.UniqueTexts, known); err != nil {
 			if m.ctx.Err() == nil {
-				m.observeChunk(RunnerLocal, "error")
+				m.observeChunk(RunnerLocal, metricResultError)
 				m.failBatch(batchID, "backend_error", err.Error())
 			}
 			return false
 		}
-		m.observeChunk(RunnerLocal, "success")
+		m.observeChunk(RunnerLocal, metricResultSuccess)
 		offset = end
 		_, _ = m.store.UpdateBatch(batchID, func(cur *Job) error {
+			if cur.Status != StatusInProgress {
+				return nil
+			}
 			cur.RequestCounts.Completed = countCoveredRequests(parsed, known)
 			return nil
 		})
@@ -587,10 +717,36 @@ func collectMissingDigests(order []string, known map[string][]float32) []string 
 }
 
 func (m *Manager) remainingTTL(b *Job) time.Duration {
-	if ttl := time.Until(time.Unix(b.ExpiresAt, 0)); ttl > 0 {
+	if ttl := time.Unix(b.ExpiresAt, 0).Sub(m.now()); ttl > 0 {
 		return ttl
 	}
 	return m.cfg.Retention
+}
+
+func (m *Manager) embedChunkWithRetry(texts []string) ([][]float32, error) {
+	var lastErr error
+	for attempt := 0; attempt <= maxChunkEmbedRetryCount; attempt++ {
+		if attempt > 0 {
+			jitter := time.Duration(rand.Int64N(int64(chunkRetryBaseDelay))) //nolint:gosec // G404: non-security backoff jitter
+			delay := time.Duration(attempt)*chunkRetryBaseDelay + jitter
+			timer := time.NewTimer(delay)
+			select {
+			case <-m.ctx.Done():
+				timer.Stop()
+				return nil, m.ctx.Err()
+			case <-timer.C:
+			}
+		}
+		vecs, err := m.embedder.Embed(m.ctx, texts)
+		if err == nil {
+			return vecs, nil
+		}
+		if m.ctx.Err() != nil {
+			return nil, m.ctx.Err()
+		}
+		lastErr = err
+	}
+	return nil, lastErr
 }
 
 func (m *Manager) embedAndCheckpointChunk(
@@ -604,7 +760,7 @@ func (m *Manager) embedAndCheckpointChunk(
 		texts[i] = uniqueTexts[dig]
 	}
 	started := m.now()
-	vecs, err := m.embedder.Embed(m.ctx, texts)
+	vecs, err := m.embedChunkWithRetry(texts)
 	if err != nil {
 		return err
 	}
@@ -636,11 +792,8 @@ func (m *Manager) embedAndCheckpointChunk(
 	return nil
 }
 
-func (m *Manager) waitUntilOnlineIdle() bool {
-	if m.inFlightFn == nil {
-		return true
-	}
-	for m.inFlightFn() > 0 {
+func (m *Manager) waitUntilReadyAndIdle() bool {
+	for (m.isReadyFn != nil && !m.isReadyFn()) || (m.inFlightFn != nil && m.inFlightFn() > 0) {
 		jitter := time.Duration(rand.Int64N(int64(onlineYieldBaseDelay))) //nolint:gosec // G404: non-security backoff jitter
 		timer := time.NewTimer(onlineYieldBaseDelay + jitter)
 		select {
@@ -653,7 +806,14 @@ func (m *Manager) waitUntilOnlineIdle() bool {
 	return true
 }
 
-func (m *Manager) completeFromVectors(b *Job, parsed *ParsedBatch, known map[string][]float32, ttl time.Duration) (*Job, error) {
+func (m *Manager) completeFromVectors(
+	b *Job,
+	expectedStatus Status,
+	parsed *ParsedBatch,
+	known map[string][]float32,
+	ttl time.Duration,
+	ingestedDelta int,
+) (*Job, error) {
 	now := m.now().Unix()
 	outFile, errFile, completed, failed, err := MaterializeOutput(
 		m.store,
@@ -670,26 +830,53 @@ func (m *Manager) completeFromVectors(b *Job, parsed *ParsedBatch, known map[str
 		return nil, err
 	}
 
-	b.Status = StatusCompleted
-	b.FinalizingAt = now
-	b.CompletedAt = now
-	b.RequestCounts = RequestCounts{
-		Total:     len(parsed.Requests),
-		Completed: completed,
-		Failed:    failed,
-	}
-	if outFile != nil {
-		b.OutputFileID = outFile.ID
-	}
-	if errFile != nil {
-		b.ErrorFileID = errFile.ID
-	}
-	if err := m.store.SaveBatch(b); err != nil {
+	var observedStatus Status
+	updated, err := m.store.UpdateBatch(b.ID, func(cur *Job) error {
+		observedStatus = cur.Status
+		if cur.Status != expectedStatus {
+			return fmt.Errorf("%w: batch status is %s, expected %s", ErrInvalidState, cur.Status, expectedStatus)
+		}
+		cur.Status = StatusCompleted
+		cur.FinalizingAt = now
+		cur.CompletedAt = now
+		cur.RequestCounts = RequestCounts{
+			Total:     len(parsed.Requests),
+			Completed: completed,
+			Failed:    failed,
+		}
+		if b.FDEstimate != nil && cur.FDEstimate == nil {
+			est := *b.FDEstimate
+			cur.FDEstimate = &est
+		}
+		if cur.FDEstimate != nil && ingestedDelta > 0 {
+			cur.FDEstimate.IngestedVectors += ingestedDelta
+		}
+		if outFile != nil {
+			cur.OutputFileID = outFile.ID
+		}
+		if errFile != nil {
+			cur.ErrorFileID = errFile.ID
+		}
+		return nil
+	})
+	if err != nil {
+		m.cleanupOrphanFiles(outFile, errFile)
+		if observedStatus == StatusCancelling {
+			m.finalizeCancelled(b.ID)
+		}
 		return nil, err
 	}
 	m.store.RemoveVectorWAL(b.ID)
 	m.observeJobState(string(StatusCompleted))
-	return b, nil
+	return updated, nil
+}
+
+func (m *Manager) cleanupOrphanFiles(files ...*FileObject) {
+	for _, f := range files {
+		if f != nil {
+			_ = m.store.DeleteFile(f.ID)
+		}
+	}
 }
 
 func (m *Manager) finalizeCancelled(batchID string) {
@@ -706,6 +893,9 @@ func (m *Manager) finalizeCancelled(batchID string) {
 func (m *Manager) failBatch(batchID, code, msg string) {
 	now := m.now().Unix()
 	_, _ = m.store.UpdateBatch(batchID, func(b *Job) error {
+		if b.Status.IsTerminal() {
+			return nil
+		}
 		b.Status = StatusFailed
 		b.FailedAt = now
 		b.Errors = &ErrorList{
@@ -714,6 +904,7 @@ func (m *Manager) failBatch(batchID, code, msg string) {
 		}
 		return nil
 	})
+	m.store.RemoveVectorWAL(batchID)
 	m.observeJobState(string(StatusFailed))
 }
 
@@ -726,8 +917,12 @@ func (m *Manager) gcLoop() {
 		case <-m.ctx.Done():
 			return
 		case <-ticker.C:
-			if removed := m.store.SweepExpired(m.now()); removed > 0 {
-				m.logger.Info("expired batch files reaped", "removed", removed)
+			expired, removed := m.store.SweepExpired(m.now())
+			for range expired {
+				m.observeJobState(string(StatusExpired))
+			}
+			if expired > 0 || removed > 0 {
+				m.logger.Info("expired batch sweep completed", "expired_batches", expired, "removed_files", removed)
 			}
 		}
 	}

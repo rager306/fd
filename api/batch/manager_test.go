@@ -22,6 +22,7 @@ type deterministicEmbedder struct {
 	calls       int
 	seenTexts   []string
 	blockAfterN int
+	failFirstN  int
 	onBlock     func()
 	scale       float32
 }
@@ -56,9 +57,13 @@ func (e *deterministicEmbedder) Embed(ctx context.Context, texts []string) ([][]
 	callNo := e.calls
 	e.seenTexts = append(e.seenTexts, texts...)
 	block := e.blockAfterN > 0 && callNo > e.blockAfterN
+	fail := e.failFirstN > 0 && callNo <= e.failFirstN
 	onBlock := e.onBlock
 	e.mu.Unlock()
 
+	if fail {
+		return nil, errors.New("transient tei 503")
+	}
 	if block {
 		if onBlock != nil {
 			onBlock()
@@ -351,5 +356,60 @@ func assertChunkedValidIngestCompletes(t *testing.T, mgr *Manager, emb *determin
 	s2, err := mgr.IngestVectors(context.Background(), batchID, buildIngestPayload(emb, canaries, misses[1:], false))
 	if err != nil || s2.Status != StatusCompleted || s2.RemainingMisses != 0 || s2.OutputFileID == "" || parityPassed.Load() != 2 {
 		t.Fatalf("final ingest err=%v summary=%+v passed=%d", err, s2, parityPassed.Load())
+	}
+}
+
+func TestManagerReadinessGateTransientRetryAndConcurrentIngestCancelRace(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	emb.failFirstN = 1 // first chunk call fails once; retry must recover
+
+	var ready atomic.Bool
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: true}, store, emb, nil, nil, func() int { return 4 }, nil, MetricsHooks{})
+	mgr.SetReadyChecker(ready.Load)
+	mgr.Start()
+	defer func() { _ = mgr.Close() }()
+
+	// Reject execution_mode=local when local worker disabled.
+	disabledMgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = disabledMgr.Close() }()
+	upTmp, _ := disabledMgr.UploadFile("d.jsonl", FilePurposeBatch, strings.NewReader(`{"custom_id":"d1","method":"POST","url":"/v1/embeddings","body":{"input":"x"}}`+"\n"))
+	if _, err := disabledMgr.CreateBatch(context.Background(), CreateBatchRequest{
+		InputFileID: upTmp.ID,
+		Endpoint:    EndpointEmbeddings,
+		FDOptions:   &FDCreateOptions{ExecutionMode: ExecutionLocal},
+	}); !errors.Is(err, ErrInvalidBatchFile) {
+		t.Fatalf("expected ErrInvalidBatchFile for local mode when worker disabled, got %v", err)
+	}
+
+	b := mustUploadAndCreate(t, mgr, "retry.jsonl", `{"custom_id":"r1","method":"POST","url":"/v1/embeddings","body":{"input":"retry-text"}}`+"\n", nil)
+	time.Sleep(100 * time.Millisecond)
+	if emb.callCount() != 0 {
+		t.Fatalf("worker ran before ready=true (calls=%d)", emb.callCount())
+	}
+	ready.Store(true)
+	got := waitForBatchComplete(t, store, b.ID)
+	if got.OutputFileID == "" || emb.callCount() < 2 {
+		t.Fatalf("expected transient retry to complete batch, got=%+v calls=%d", got, emb.callCount())
+	}
+
+	// Concurrent ingest + cancel race check (-race).
+	ext := mustUploadAndCreate(t, mgr, "race.jsonl", `{"custom_id":"rc1","method":"POST","url":"/v1/embeddings","body":{"input":"race-text"}}`+"\n", &FDCreateOptions{ExecutionMode: ExecutionExternal})
+	canaries, misses := readExportedMisses(t, mgr, ext.ID)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = mgr.IngestVectors(context.Background(), ext.ID, buildIngestPayload(emb, canaries, misses, false))
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = mgr.CancelBatch(ext.ID)
+	}()
+	wg.Wait()
+	finalJob, err := store.GetBatch(ext.ID)
+	if err != nil || !finalJob.Status.IsTerminal() {
+		t.Fatalf("expected terminal status after concurrent ingest/cancel, got err=%v job=%+v", err, finalJob)
 	}
 }

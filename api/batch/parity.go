@@ -141,12 +141,12 @@ func VerifyParity(reference, candidate map[string][]float32, minCosine, maxL2Dif
 		candVec, ok := candidate[digest]
 		if !ok {
 			report.Passed = false
-			report.FailureReason = fmt.Sprintf("missing canary digest %s", digest[:12])
+			report.FailureReason = fmt.Sprintf("missing canary digest %s", digest[:min(len(digest), 12)])
 			return report, fmt.Errorf("%w: %s", ErrParityMismatch, report.FailureReason)
 		}
 		if len(candVec) != len(refVec) {
 			report.Passed = false
-			report.FailureReason = fmt.Sprintf("canary %s dim=%d, want %d", digest[:12], len(candVec), len(refVec))
+			report.FailureReason = fmt.Sprintf("canary %s dim=%d, want %d", digest[:min(len(digest), 12)], len(candVec), len(refVec))
 			return report, fmt.Errorf("%w: %s", ErrParityMismatch, report.FailureReason)
 		}
 		cos := CosineSimilarity(refVec, candVec)

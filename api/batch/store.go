@@ -286,19 +286,59 @@ func (s *Store) DeleteFile(id string) error {
 	return nil
 }
 
-// SaveBatch persists a new or updated Job atomically.
+// SaveBatch persists a new or updated Job atomically under the store lock so
+// disk writes and in-memory state cannot interleave with concurrent UpdateBatch.
 func (s *Store) SaveBatch(b *Job) error {
 	if b == nil || !ValidateID(batchIDPrefix, b.ID) {
 		return ErrInvalidID
 	}
 	cp := cloneJob(b)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := writeJSONAtomic(s.batchMetaPath(cp.ID), cp); err != nil {
 		return err
 	}
-	s.mu.Lock()
 	s.batches[cp.ID] = cp
-	s.mu.Unlock()
 	return nil
+}
+
+// CreateBatchEntry atomically verifies that b.InputFileID exists in the store
+// and persists b (in StatusValidating) under s.mu so DeleteFile or SweepExpired
+// cannot remove the input file while validation/cache lookup is running.
+func (s *Store) CreateBatchEntry(b *Job) error {
+	if b == nil || !ValidateID(batchIDPrefix, b.ID) {
+		return ErrInvalidID
+	}
+	if !ValidateID(fileIDPrefix, b.InputFileID) {
+		return ErrInvalidID
+	}
+	cp := cloneJob(b)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.files[cp.InputFileID]; !ok {
+		return ErrNotFound
+	}
+	if err := writeJSONAtomic(s.batchMetaPath(cp.ID), cp); err != nil {
+		return err
+	}
+	s.batches[cp.ID] = cp
+	return nil
+}
+
+// DeleteBatchIfValidating removes an uncommitted validating batch record when
+// CreateBatch aborts early with a client error (e.g. ErrTooManyRequests).
+func (s *Store) DeleteBatchIfValidating(id string) {
+	if !ValidateID(batchIDPrefix, id) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.batches[id]
+	if !ok || cur.Status != StatusValidating {
+		return
+	}
+	delete(s.batches, id)
+	_ = os.Remove(s.batchMetaPath(id))
 }
 
 // UpdateBatch atomically mutates a batch under the store lock and persists it.
@@ -376,6 +416,8 @@ type VectorCheckpoint struct {
 
 // AppendVectors appends computed or ingested digest->base64 vectors to the
 // batch's durable checkpoint WAL and syncs to disk so restarts resume cleanly.
+// If an unclean crash left a torn trailing line without a newline, a separator
+// newline is written first so the next record is never corrupted.
 func (s *Store) AppendVectors(batchID string, records []VectorCheckpoint) error {
 	if !ValidateID(batchIDPrefix, batchID) {
 		return ErrInvalidID
@@ -387,11 +429,15 @@ func (s *Store) AppendVectors(batchID string, records []VectorCheckpoint) error 
 	defer s.mu.Unlock()
 
 	//nolint:gosec // G304: batchID validated strictly by ValidateID above
-	f, err := os.OpenFile(s.batchVectorsPath(batchID), os.O_CREATE|os.O_WRONLY|os.O_APPEND, filePerm)
+	f, err := os.OpenFile(s.batchVectorsPath(batchID), os.O_CREATE|os.O_RDWR, filePerm)
 	if err != nil {
 		return fmt.Errorf("open vector wal for %s: %w", batchID, err)
 	}
 	defer func() { _ = f.Close() }()
+
+	if err := seekWALEndWithNewline(f); err != nil {
+		return fmt.Errorf("prepare vector wal for %s: %w", batchID, err)
+	}
 
 	bw := bufio.NewWriter(f)
 	enc := json.NewEncoder(bw)
@@ -405,6 +451,30 @@ func (s *Store) AppendVectors(batchID string, records []VectorCheckpoint) error 
 	}
 	if err := f.Sync(); err != nil {
 		return fmt.Errorf("sync vector wal: %w", err)
+	}
+	return nil
+}
+
+func seekWALEndWithNewline(f *os.File) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	size := info.Size()
+	if _, err := f.Seek(0, io.SeekEnd); err != nil {
+		return err
+	}
+	if size == 0 {
+		return nil
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], size-1); err != nil {
+		return err
+	}
+	if last[0] != '\n' {
+		if _, err := f.Write([]byte{'\n'}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -456,37 +526,45 @@ func (s *Store) RemoveVectorWAL(batchID string) {
 	if !ValidateID(batchIDPrefix, batchID) {
 		return
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	_ = os.Remove(s.batchVectorsPath(batchID))
 }
 
 // SweepExpired deletes expired files that are not referenced by active batches,
-// and marks active batches past ExpiresAt as expired. Returns removed file count.
-func (s *Store) SweepExpired(now time.Time) int {
+// marks active batches past ExpiresAt as expired, and reaps stray WALs on
+// terminal batches. Returns (expiredBatches, removedFiles).
+func (s *Store) SweepExpired(now time.Time) (expiredBatches, removedFiles int) {
 	unixNow := now.Unix()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	inUse := make(map[string]bool)
 	for _, b := range s.batches {
-		if !b.Status.IsTerminal() && b.ExpiresAt > 0 && unixNow >= b.ExpiresAt {
-			b.Status = StatusExpired
-			b.ExpiredAt = unixNow
-			_ = writeJSONAtomic(s.batchMetaPath(b.ID), b)
+		if b.Status.IsTerminal() {
 			_ = os.Remove(s.batchVectorsPath(b.ID))
 			continue
 		}
-		if !b.Status.IsTerminal() {
-			inUse[b.InputFileID] = true
-			if b.OutputFileID != "" {
-				inUse[b.OutputFileID] = true
+		if b.ExpiresAt > 0 && unixNow >= b.ExpiresAt {
+			next := cloneJob(b)
+			next.Status = StatusExpired
+			next.ExpiredAt = unixNow
+			if err := writeJSONAtomic(s.batchMetaPath(b.ID), next); err == nil {
+				s.batches[b.ID] = next
+				_ = os.Remove(s.batchVectorsPath(b.ID))
+				expiredBatches++
+				continue
 			}
-			if b.ErrorFileID != "" {
-				inUse[b.ErrorFileID] = true
-			}
+		}
+		inUse[b.InputFileID] = true
+		if b.OutputFileID != "" {
+			inUse[b.OutputFileID] = true
+		}
+		if b.ErrorFileID != "" {
+			inUse[b.ErrorFileID] = true
 		}
 	}
 
-	removed := 0
 	for id, f := range s.files {
 		if inUse[id] || f.ExpiresAt == 0 || unixNow < f.ExpiresAt {
 			continue
@@ -494,9 +572,9 @@ func (s *Store) SweepExpired(now time.Time) int {
 		delete(s.files, id)
 		_ = os.Remove(s.fileMetaPath(id))
 		_ = os.Remove(s.fileContentPath(id))
-		removed++
+		removedFiles++
 	}
-	return removed
+	return expiredBatches, removedFiles
 }
 
 func (s *Store) loadAll() error {

@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	corsMethods = "GET,POST,OPTIONS"
+	corsMethods = "GET,POST,DELETE,OPTIONS"
 	corsHeaders = "Content-Type,Authorization,X-Request-Id"
 )
 

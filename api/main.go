@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"fd-api/batch"
 	"fd-api/buildinfo"
 	"fd-api/cache"
 	"fd-api/embed"
@@ -198,6 +199,8 @@ const (
 	defaultHealthcheckTimeout     = 2 * time.Second
 	maxTEIHealthDrainBytes        = 64 << 10
 	maxLocalHealthcheckDrainBytes = 64 << 10
+	defaultBatchStorageDir        = "/var/lib/fd/batches"
+	defaultBatchIOTimeout         = 10 * time.Minute
 )
 
 func teiSubBatchSizeFromEnv() int {
@@ -574,6 +577,110 @@ func mountQueueRoutes(r *gin.Engine, cfg queueRoutesConfig) func() {
 	}
 }
 
+type batchRoutesConfig struct {
+	manager   *batch.Manager
+	ioTimeout time.Duration
+	metrics   *observability.Metrics
+	logger    *slog.Logger
+}
+
+func batchConfigFromEnv(modelID string) (batch.Config, time.Duration) {
+	cfg := batch.Config{
+		StorageDir:          getEnv("FD_BATCH_STORAGE_DIR", defaultBatchStorageDir),
+		ModelID:             modelID,
+		MaxFileBytes:        envutil.Int64("FD_BATCH_MAX_FILE_BYTES", batch.DefaultMaxFileBytes),
+		MaxRequestsPerBatch: envutil.PositiveInt("FD_BATCH_MAX_REQUESTS", batch.DefaultMaxRequestsPerBatch),
+		Retention:           positiveDurationFromEnv("FD_BATCH_RETENTION", batch.DefaultRetention),
+		LocalAutoMaxTexts:   envutil.PositiveInt("FD_BATCH_LOCAL_AUTO_MAX_TEXTS", batch.DefaultLocalAutoMaxTexts),
+		LocalWorkerEnabled:  envutil.BoolOrDefault("FD_BATCH_LOCAL_WORKER_ENABLED", true),
+	}
+	ioTimeout := positiveDurationFromEnv("FD_BATCH_IO_TIMEOUT", defaultBatchIOTimeout)
+	return cfg.Normalized(), ioTimeout
+}
+
+func initBatchRoutesConfig(
+	modelID string,
+	embeddingClient embed.Embedder,
+	tiered *cache.TieredCache,
+	lifecycleState *lifecycle.State,
+	teiCaps *teiCapabilities,
+	metrics *observability.Metrics,
+	logger *slog.Logger,
+) (bool, batchRoutesConfig, error) {
+	if !envutil.BoolOrDefault("FD_BATCH_ENABLED", false) {
+		logger.Info("persistent batch api disabled (set FD_BATCH_ENABLED=true to enable)")
+		return false, batchRoutesConfig{}, nil
+	}
+	cfg, ioTimeout := batchConfigFromEnv(modelID)
+	store, err := batch.NewStore(cfg.StorageDir, cfg.Retention)
+	if err != nil {
+		return false, batchRoutesConfig{}, fmt.Errorf("init batch store: %w", err)
+	}
+	var hooks batch.MetricsHooks
+	if metrics != nil {
+		hooks = batch.MetricsHooks{
+			OnJobState:    metrics.IncBatchJobState,
+			OnChunk:       metrics.IncBatchChunk,
+			OnCacheSaved:  metrics.AddBatchCacheSaved,
+			OnParityCheck: metrics.IncBatchParityCheck,
+		}
+	}
+	mgr := batch.NewManager(
+		cfg,
+		store,
+		embeddingClient,
+		tiered,
+		lifecycleState.InFlightCount,
+		teiCaps.EffectiveSubBatchSize,
+		logger,
+		hooks,
+	)
+	mgr.SetReadyChecker(lifecycleState.IsReady)
+	return true, batchRoutesConfig{
+		manager:   mgr,
+		ioTimeout: ioTimeout,
+		metrics:   metrics,
+		logger:    logger,
+	}, nil
+}
+
+func mountBatchRoutes(r *gin.Engine, cfg batchRoutesConfig) func() {
+	if cfg.manager == nil {
+		return func() {}
+	}
+	if cfg.metrics != nil {
+		cfg.metrics.SetBatchActiveJobsObserver(cfg.manager.ActiveBatchCount)
+	}
+	h := handlers.NewBatchFilesHandler(cfg.manager, cfg.ioTimeout, cfg.logger)
+	r.POST("/v1/files", h.UploadFile)
+	r.GET("/v1/files", h.ListFiles)
+	r.GET("/v1/files/:id", h.GetFile)
+	r.GET("/v1/files/:id/content", h.DownloadFileContent)
+	r.DELETE("/v1/files/:id", h.DeleteFile)
+	r.POST("/v1/batches", middleware.LimitRequestBody(), h.CreateBatch)
+	r.GET("/v1/batches", h.ListBatches)
+	r.GET("/v1/batches/:id", h.GetBatch)
+	r.POST("/v1/batches/:id/cancel", h.CancelBatch)
+	r.GET("/v1/batches/:id/misses", h.ExportMisses)
+	r.POST("/v1/batches/:id/ingest", h.IngestVectors)
+
+	cfg.manager.Start()
+	bcfg := cfg.manager.Config()
+	if cfg.logger != nil {
+		cfg.logger.Info("persistent batch api enabled",
+			"storage_dir", bcfg.StorageDir,
+			"max_file_bytes", bcfg.MaxFileBytes,
+			"max_requests", bcfg.MaxRequestsPerBatch,
+			"retention", bcfg.Retention.String(),
+			"local_worker", bcfg.LocalWorkerEnabled,
+			"local_auto_max_texts", bcfg.LocalAutoMaxTexts,
+		)
+	}
+	return func() {
+		closeResource("batch manager", cfg.manager, cfg.logger)
+	}
+}
+
 func mountCacheRoutes(r *gin.Engine, cacheHandler *handlers.CacheHandler) {
 	r.POST("/v1/cache/flush", cacheHandler.Flush)
 	r.POST("/v1/cache/delete", middleware.LimitRequestBody(), cacheHandler.Delete)
@@ -595,10 +702,12 @@ type serviceRoutesConfig struct {
 	userRateLimit       gin.HandlerFunc
 	maxInFlightCapacity int64
 	queueEnabled        bool
+	batchEnabled        bool
 	coalescingEnabled   bool
 	rateLimitingEnabled bool
 	valkeyConfigured    bool
 	queueConfig         queueRoutesConfig
+	batchConfig         batchRoutesConfig
 }
 
 func mountServiceRoutes(r *gin.Engine, cfg serviceRoutesConfig) func() {
@@ -612,6 +721,7 @@ func mountServiceRoutes(r *gin.Engine, cfg serviceRoutesConfig) func() {
 		RuntimeProvider:     cfg.runtimeProvider,
 		State:               cfg.lifecycleState,
 		QueueEnabled:        cfg.queueEnabled,
+		BatchEnabled:        cfg.batchEnabled,
 		CoalescingEnabled:   cfg.coalescingEnabled,
 		RateLimitingEnabled: cfg.rateLimitingEnabled,
 		TracesEnabled:       cfg.traces.Enabled(),
@@ -630,10 +740,17 @@ func mountServiceRoutes(r *gin.Engine, cfg serviceRoutesConfig) func() {
 	if cfg.queueEnabled {
 		stopQueue = mountQueueRoutes(r, cfg.queueConfig)
 	}
+	stopBatch := func() {}
+	if cfg.batchEnabled {
+		stopBatch = mountBatchRoutes(r, cfg.batchConfig)
+	}
 	r.GET("/health", cfg.healthHandler)
 	r.GET("/v1/healthcheck", cfg.healthHandler)
 	mountEmbeddingRoutes(r, cfg.userRateLimit, cfg.lifecycleState, cfg.maxInFlightCapacity, cfg.embedHandler, cfg.v1BatchHandler, cfg.batchHandler)
-	return stopQueue
+	return func() {
+		stopBatch()
+		stopQueue()
+	}
 }
 
 func mountEmbeddingRoutes(
@@ -867,7 +984,12 @@ func run() error {
 	} else {
 		logger.Info("queue disabled (set FD_QUEUE_ENABLED=true to enable)")
 	}
-	stopQueue := mountServiceRoutes(r, serviceRoutesConfig{
+	batchEnabled, batchCfg, err := initBatchRoutesConfig(modelID, embeddingClient, tiered, lifecycleState, teiCaps, metrics, logger)
+	if err != nil {
+		logger.Error("persistent batch api init failed", "error", err)
+		return err
+	}
+	stopServices := mountServiceRoutes(r, serviceRoutesConfig{
 		buildInfo:           buildInfo,
 		runtimeHealth:       runtimeHealth,
 		runtimeProvider:     runtimeProvider,
@@ -883,12 +1005,14 @@ func run() error {
 		userRateLimit:       userRateLimit,
 		maxInFlightCapacity: maxInFlightCapacity,
 		queueEnabled:        queueEnabled,
+		batchEnabled:        batchEnabled,
 		coalescingEnabled:   coalescingEnabled,
 		rateLimitingEnabled: middleware.RateLimitEnabledFromEnv(),
 		valkeyConfigured:    valkeyCache != nil,
 		queueConfig:         queueCfg,
+		batchConfig:         batchCfg,
 	})
-	defer stopQueue()
+	defer stopServices()
 
 	addr := resolveListenAddr(bindHost, port)
 	srv := newHTTPServerWithTEITimeout(addr, r, teiTimeout, logger)

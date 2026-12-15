@@ -103,11 +103,11 @@ func TestStoreProtectsActiveBatchFilesAndRecoversVectorWAL(t *testing.T) {
 
 	assertWALRecovery(t, store, dir, batchID)
 
-	if removed := store.SweepExpired(now.Add(90 * time.Minute)); removed != 0 {
-		t.Fatalf("SweepExpired while active removed %d, want 0", removed)
+	if expired, removed := store.SweepExpired(now.Add(90 * time.Minute)); expired != 0 || removed != 0 {
+		t.Fatalf("SweepExpired while active = (%d, %d), want (0, 0)", expired, removed)
 	}
-	if removed := store.SweepExpired(now.Add(3 * time.Hour)); removed != 1 {
-		t.Fatalf("SweepExpired after expiry removed %d, want 1", removed)
+	if expired, removed := store.SweepExpired(now.Add(3 * time.Hour)); expired != 1 || removed != 1 {
+		t.Fatalf("SweepExpired after expiry = (%d, %d), want (1, 1)", expired, removed)
 	}
 	expiredBatch, err := store.GetBatch(batchID)
 	if err != nil || expiredBatch.Status != StatusExpired {
@@ -138,5 +138,19 @@ func assertWALRecovery(t *testing.T, store *Store, dir, batchID string) {
 	}
 	if len(vecs) != 2 || vecs["abc"] != "AAAA" || vecs["def"] != "BBBB" {
 		t.Fatalf("loaded vectors = %#v, want 2 intact records", vecs)
+	}
+
+	// Appending after a torn tail without trailing newline must not corrupt the next record.
+	if err := store.AppendVectors(batchID, []VectorCheckpoint{
+		{Digest: "ghi", Embedding: "CCCC"},
+	}); err != nil {
+		t.Fatalf("AppendVectors after torn tail: %v", err)
+	}
+	vecsAfter, err := store.LoadVectors(batchID)
+	if err != nil {
+		t.Fatalf("LoadVectors after re-append: %v", err)
+	}
+	if len(vecsAfter) != 3 || vecsAfter["ghi"] != "CCCC" {
+		t.Fatalf("loaded vectors after torn-tail append = %#v, want 3 intact records including ghi", vecsAfter)
 	}
 }
