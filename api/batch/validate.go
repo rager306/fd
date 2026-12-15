@@ -1,0 +1,387 @@
+package batch
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"fd-api/embed"
+)
+
+const (
+	maxValidationErrors    = 50
+	maxLineInputs          = 128
+	maxLineTotalChars      = 1200000
+	defaultCPUSecsPerText  = 1.2
+	defaultCacheLookupSize = 128
+	paramInput             = "input"
+	errCodeInputRequired   = "input_required"
+)
+
+type rawInputLine struct {
+	CustomID string          `json:"custom_id"`
+	Method   string          `json:"method"`
+	URL      string          `json:"url"`
+	Body     json.RawMessage `json:"body"`
+}
+
+type rawEmbedBody struct {
+	Input          json.RawMessage `json:"input"`
+	Dimensions     *int            `json:"dimensions,omitempty"`
+	EncodingFormat string          `json:"encoding_format,omitempty"`
+}
+
+// ParsedRequest is one validated line from a batch input JSONL file.
+type ParsedRequest struct {
+	LineNumber     int
+	CustomID       string
+	Texts          []string
+	Digests        []string
+	Dims           int
+	EncodingFormat string
+	PromptTokens   int
+}
+
+// ParsedBatch holds all validated lines and their deduplicated unique texts.
+type ParsedBatch struct {
+	Requests        []ParsedRequest
+	UniqueOrder     []string
+	UniqueTexts     map[string]string
+	TotalTexts      int
+	EstimatedTokens int
+}
+
+// ParseInputFile streams and validates an OpenAI Batch JSONL input file using
+// stdlib encoding/json. Validation errors are returned in valErrs (capped at 50)
+// without failing on I/O so the caller can mark the batch failed cleanly.
+func ParseInputFile(r io.Reader, maxRequests int) (*ParsedBatch, []ItemError, error) {
+	if maxRequests <= 0 {
+		maxRequests = DefaultMaxRequestsPerBatch
+	}
+	parsed := &ParsedBatch{
+		UniqueTexts: make(map[string]string),
+	}
+	seenIDs := make(map[string]struct{})
+	var valErrs []ItemError
+	addErr := func(code, param, msg string, line int) {
+		if len(valErrs) < maxValidationErrors {
+			valErrs = append(valErrs, ItemError{
+				Code:    code,
+				Param:   param,
+				Message: msg,
+				Line:    line,
+			})
+		}
+	}
+
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64<<10), DefaultMaxLineBytes)
+	lineNo := 0
+	for scanner.Scan() {
+		lineNo++
+		raw := strings.TrimSpace(scanner.Text())
+		if raw == "" {
+			continue
+		}
+		if len(parsed.Requests) >= maxRequests {
+			return nil, nil, fmt.Errorf("%w: max %d requests", ErrTooManyRequests, maxRequests)
+		}
+		req, bErr := parseOneLine(raw, lineNo, seenIDs)
+		if bErr != nil {
+			addErr(bErr.Code, bErr.Param, bErr.Message, bErr.Line)
+			continue
+		}
+		seenIDs[req.CustomID] = struct{}{}
+		parsed.Requests = append(parsed.Requests, req)
+		parsed.TotalTexts += len(req.Texts)
+		parsed.EstimatedTokens += req.PromptTokens
+		for i, dig := range req.Digests {
+			if _, exists := parsed.UniqueTexts[dig]; !exists {
+				parsed.UniqueTexts[dig] = req.Texts[i]
+				parsed.UniqueOrder = append(parsed.UniqueOrder, dig)
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, nil, fmt.Errorf("read input jsonl: %w", err)
+	}
+	if len(parsed.Requests) == 0 && len(valErrs) == 0 {
+		addErr("empty_file", "input_file_id", "input file contains no batch requests", 0)
+	}
+	return parsed, valErrs, nil
+}
+
+func parseOneLine(raw string, lineNo int, seenIDs map[string]struct{}) (ParsedRequest, *ItemError) {
+	var line rawInputLine
+	if err := json.Unmarshal([]byte(raw), &line); err != nil {
+		return ParsedRequest{}, &ItemError{Code: "invalid_json", Message: "malformed JSONL record", Line: lineNo}
+	}
+	cid := strings.TrimSpace(line.CustomID)
+	if cid == "" {
+		return ParsedRequest{}, &ItemError{Code: "invalid_custom_id", Param: "custom_id", Message: "custom_id is required", Line: lineNo}
+	}
+	if _, dup := seenIDs[cid]; dup {
+		return ParsedRequest{}, &ItemError{Code: "duplicate_custom_id", Param: "custom_id", Message: "duplicate custom_id", Line: lineNo}
+	}
+	if !strings.EqualFold(strings.TrimSpace(line.Method), http.MethodPost) {
+		return ParsedRequest{}, &ItemError{Code: "invalid_method", Param: "method", Message: "method must be POST", Line: lineNo}
+	}
+	if strings.TrimSpace(line.URL) != EndpointEmbeddings {
+		return ParsedRequest{}, &ItemError{Code: "invalid_url", Param: "url", Message: "url must be /v1/embeddings", Line: lineNo}
+	}
+	return parseLineBody(cid, line.Body, lineNo)
+}
+
+func parseLineBody(customID string, rawBody json.RawMessage, lineNo int) (ParsedRequest, *ItemError) {
+	var body rawEmbedBody
+	if err := json.Unmarshal(rawBody, &body); err != nil {
+		return ParsedRequest{}, &ItemError{Code: "invalid_body", Param: "body", Message: "body must be a JSON object", Line: lineNo}
+	}
+	texts, bErr := parseLineInputs(body.Input, lineNo)
+	if bErr != nil {
+		return ParsedRequest{}, bErr
+	}
+	dims := CanonicalDim
+	if body.Dimensions != nil {
+		if *body.Dimensions != 512 && *body.Dimensions != CanonicalDim {
+			return ParsedRequest{}, &ItemError{Code: "dimensions_invalid", Param: "dimensions", Message: "dimensions must be 512 or 1024", Line: lineNo}
+		}
+		dims = *body.Dimensions
+	}
+	encFmt := embed.EncodingFormatFloat
+	if body.EncodingFormat != "" {
+		if body.EncodingFormat != embed.EncodingFormatFloat && body.EncodingFormat != embed.EncodingFormatBase64 {
+			return ParsedRequest{}, &ItemError{Code: "encoding_format_invalid", Param: "encoding_format", Message: "encoding_format must be float or base64", Line: lineNo}
+		}
+		encFmt = body.EncodingFormat
+	}
+
+	digests := make([]string, len(texts))
+	totalRunes := 0
+	for i, text := range texts {
+		digests[i] = DigestHex(text)
+		totalRunes += utf8.RuneCountInString(text)
+	}
+	if totalRunes > maxLineTotalChars {
+		return ParsedRequest{}, &ItemError{Code: "payload_too_large", Param: paramInput, Message: "total input characters exceed 1200000", Line: lineNo}
+	}
+	tokens := totalRunes / 4
+	if tokens < 1 {
+		tokens = 1
+	}
+	return ParsedRequest{
+		LineNumber:     lineNo,
+		CustomID:       customID,
+		Texts:          texts,
+		Digests:        digests,
+		Dims:           dims,
+		EncodingFormat: encFmt,
+		PromptTokens:   tokens,
+	}, nil
+}
+
+func parseLineInputs(raw json.RawMessage, lineNo int) ([]string, *ItemError) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil, &ItemError{Code: errCodeInputRequired, Param: paramInput, Message: "input is required", Line: lineNo}
+	}
+	var texts []string
+	if strings.HasPrefix(trimmed, "\"") {
+		var single string
+		if err := json.Unmarshal(raw, &single); err != nil {
+			return nil, &ItemError{Code: errCodeInputRequired, Param: paramInput, Message: "invalid string input", Line: lineNo}
+		}
+		texts = []string{single}
+	} else {
+		if err := json.Unmarshal(raw, &texts); err != nil {
+			return nil, &ItemError{Code: errCodeInputRequired, Param: paramInput, Message: "input must be a string or array of strings", Line: lineNo}
+		}
+	}
+	if len(texts) == 0 {
+		return nil, &ItemError{Code: errCodeInputRequired, Param: paramInput, Message: "input must be non-empty", Line: lineNo}
+	}
+	if len(texts) > maxLineInputs {
+		return nil, &ItemError{Code: "batch_too_large", Param: paramInput, Message: "input array exceeds 128 items", Line: lineNo}
+	}
+	for _, t := range texts {
+		if strings.TrimSpace(t) == "" {
+			return nil, &ItemError{Code: errCodeInputRequired, Param: paramInput, Message: "input items must be non-empty", Line: lineNo}
+		}
+	}
+	return texts, nil
+}
+
+type outputRecord struct {
+	ID       string          `json:"id"`
+	CustomID string          `json:"custom_id"`
+	Response *outputResponse `json:"response"`
+	Error    *ItemError      `json:"error"`
+}
+
+type outputResponse struct {
+	StatusCode int                      `json:"status_code"`
+	RequestID  string                   `json:"request_id"`
+	Body       embed.EmbeddingsResponse `json:"body"`
+}
+
+type lazyTempStream struct {
+	store     *Store
+	prefix    string
+	f         *os.File
+	bw        *bufio.Writer
+	enc       *json.Encoder
+	committed bool
+}
+
+func (s *lazyTempStream) write(v any) error {
+	if s.f == nil {
+		f, err := s.store.TempFile(s.prefix)
+		if err != nil {
+			return fmt.Errorf("create %s temp file: %w", s.prefix, err)
+		}
+		s.f = f
+		s.bw = bufio.NewWriterSize(f, 64<<10)
+		s.enc = json.NewEncoder(s.bw)
+	}
+	return s.enc.Encode(v)
+}
+
+func (s *lazyTempStream) hasData() bool {
+	return s.f != nil
+}
+
+func (s *lazyTempStream) commit(name, purpose string, ttl time.Duration) (*FileObject, error) {
+	obj, err := finalizeTempFile(s.store, s.f, s.bw, name, purpose, ttl)
+	if err != nil {
+		return nil, err
+	}
+	s.committed = true
+	return obj, nil
+}
+
+func (s *lazyTempStream) cleanup() {
+	if s.f != nil && !s.committed {
+		path := s.f.Name()
+		_ = s.f.Close()
+		_ = os.Remove(path)
+	}
+}
+
+// MaterializeOutput streams OpenAI-compatible output.jsonl (and errors.jsonl if
+// any lines failed) directly to disk and registers the resulting file(s) in store.
+func MaterializeOutput(
+	store *Store,
+	batchID string,
+	parsed *ParsedBatch,
+	resolve func(digest string) ([]float32, bool),
+	modelID string,
+	ttl time.Duration,
+) (outFile, errFile *FileObject, completed, failed int, err error) {
+	outStream := &lazyTempStream{store: store, prefix: "batch-out"}
+	errStream := &lazyTempStream{store: store, prefix: "batch-err"}
+	defer outStream.cleanup()
+	defer errStream.cleanup()
+
+	for idx, req := range parsed.Requests {
+		reqID := fmt.Sprintf("%s_%d", batchID, idx)
+		items, ok := buildLineEmbeddingItems(req, resolve)
+		if !ok {
+			rec := outputRecord{
+				ID:       "batch_req_" + reqID,
+				CustomID: req.CustomID,
+				Error: &ItemError{
+					Code:    "missing_embedding",
+					Message: "embedding could not be computed for one or more inputs",
+					Line:    req.LineNumber,
+				},
+			}
+			if err := errStream.write(rec); err != nil {
+				return nil, nil, 0, 0, fmt.Errorf("write error record: %w", err)
+			}
+			failed++
+			continue
+		}
+		rec := outputRecord{
+			ID:       "batch_req_" + reqID,
+			CustomID: req.CustomID,
+			Response: &outputResponse{
+				StatusCode: http.StatusOK,
+				RequestID:  reqID,
+				Body: embed.EmbeddingsResponse{
+					Object: embed.ObjectList,
+					Model:  modelID,
+					Data:   items,
+					Usage: embed.Usage{
+						PromptTokens: req.PromptTokens,
+						TotalTokens:  req.PromptTokens,
+					},
+				},
+			},
+		}
+		if err := outStream.write(rec); err != nil {
+			return nil, nil, 0, 0, fmt.Errorf("write output record: %w", err)
+		}
+		completed++
+	}
+
+	if outStream.hasData() {
+		outFile, err = outStream.commit(batchID+"_output.jsonl", FilePurposeBatchOutput, ttl)
+		if err != nil {
+			return nil, nil, 0, 0, err
+		}
+	}
+	if errStream.hasData() {
+		errFile, err = errStream.commit(batchID+"_errors.jsonl", FilePurposeBatchError, ttl)
+		if err != nil {
+			return outFile, nil, completed, failed, err
+		}
+	}
+	return outFile, errFile, completed, failed, nil
+}
+
+func buildLineEmbeddingItems(req ParsedRequest, resolve func(string) ([]float32, bool)) ([]embed.EmbeddingObj, bool) {
+	items := make([]embed.EmbeddingObj, len(req.Digests))
+	for i, dig := range req.Digests {
+		vec, ok := resolve(dig)
+		if !ok || len(vec) < req.Dims {
+			return nil, false
+		}
+		sliced := vec[:req.Dims]
+		var encoded any
+		if req.EncodingFormat == embed.EncodingFormatBase64 {
+			encoded = embed.EncodeEmbedding(sliced, embed.EncodingFormatBase64)
+		} else {
+			encoded = sliced
+		}
+		items[i] = embed.EmbeddingObj{
+			Object:     embed.ObjectEmbedding,
+			Index:      i,
+			Dimensions: req.Dims,
+			Embedding:  encoded,
+		}
+	}
+	return items, true
+}
+
+func finalizeTempFile(store *Store, f *os.File, bw *bufio.Writer, name, purpose string, ttl time.Duration) (*FileObject, error) {
+	if err := bw.Flush(); err != nil {
+		return nil, fmt.Errorf("flush %s: %w", name, err)
+	}
+	if err := f.Sync(); err != nil {
+		return nil, fmt.Errorf("sync %s: %w", name, err)
+	}
+	path := f.Name()
+	if err := f.Close(); err != nil {
+		return nil, fmt.Errorf("close %s: %w", name, err)
+	}
+	if err := os.Chmod(path, filePerm); err != nil {
+		return nil, fmt.Errorf("chmod %s: %w", name, err)
+	}
+	return store.CreateGeneratedFile(name, purpose, path, ttl)
+}
