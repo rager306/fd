@@ -1005,3 +1005,66 @@ func TestTEIClientFetchInfoRejectsInvalidResponses(t *testing.T) {
 		})
 	}
 }
+
+func TestTEIClientOmitsModelWhenServedNameDiffers(t *testing.T) {
+	respBody := marshalTEIBase64Embeddings(t, makeTestVector(testExpectedDim, 1))
+
+	for _, tc := range []struct {
+		name      string
+		infoBody  string
+		wantKey   bool
+		wantModel string
+	}{
+		{
+			name:     "local_snapshot_served_model_name_omits_model",
+			infoBody: `{"model_id":"/data/snapshots/abc","served_model_name":"/data/snapshots/abc","max_batch_requests":4,"max_client_batch_size":32,"max_batch_tokens":8192}`,
+			wantKey:  false,
+		},
+		{
+			name:     "local_snapshot_model_id_fallback_omits_model",
+			infoBody: `{"model_id":"/data/snapshots/abc","max_batch_requests":4}`,
+			wantKey:  false,
+		},
+		{
+			name:      "matching_served_model_name_sends_model",
+			infoBody:  `{"model_id":"` + testTEIModel + `","served_model_name":"` + testTEIModel + `","max_batch_requests":4}`,
+			wantKey:   true,
+			wantModel: testTEIModel,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var capturedRaw map[string]any
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set(testContentTypeHdr, testContentTypeJSON)
+				switch r.URL.Path {
+				case "/info":
+					_, _ = w.Write([]byte(tc.infoBody))
+				case "/embeddings":
+					if err := json.NewDecoder(r.Body).Decode(&capturedRaw); err != nil {
+						t.Fatalf("decode /embeddings request: %v", err)
+					}
+					_, _ = w.Write(respBody)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			client := NewTEIClient(server.URL, testTEIModel, server.Client())
+			if _, err := client.FetchInfo(context.Background()); err != nil {
+				t.Fatalf("FetchInfo error: %v", err)
+			}
+			if _, err := client.Embed(context.Background(), []string{testInputFirst}); err != nil {
+				t.Fatalf("Embed error: %v", err)
+			}
+
+			gotVal, hasKey := capturedRaw["model"]
+			if hasKey != tc.wantKey {
+				t.Fatalf("request has model key = %v (val=%#v), want %v", hasKey, gotVal, tc.wantKey)
+			}
+			if tc.wantKey && gotVal != tc.wantModel {
+				t.Fatalf("request model = %#v, want %q", gotVal, tc.wantModel)
+			}
+		})
+	}
+}
