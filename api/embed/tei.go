@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -61,6 +62,7 @@ type TEIClient struct {
 	mu                  sync.Mutex
 	consecutiveFailures int
 	circuitOpenUntil    time.Time
+	omitRequestModel    atomic.Bool
 
 	// Observability hooks — filled by WithObservers, may be nil.
 	metrics struct {
@@ -114,7 +116,7 @@ func NewTEIClient(baseURL, modelID string, client *http.Client) *TEIClient {
 // TEI OpenAI-compatible request
 type teiRequest struct {
 	Input          any    `json:"input"` // string OR []string (OpenAI spec)
-	Model          string `json:"model"`
+	Model          string `json:"model,omitempty"`
 	EncodingFormat string `json:"encoding_format,omitempty"`
 	Truncate       bool   `json:"truncate"`
 }
@@ -151,12 +153,28 @@ func (c *TEIClient) FetchInfo(ctx context.Context) (TEIInfo, error) {
 		return TEIInfo{}, fmt.Errorf("TEI /info returned status %d", resp.StatusCode)
 	}
 
-	var info TEIInfo
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxTEIInfoResponseBytes)).Decode(&info); err != nil {
+	var payload struct {
+		TEIInfo
+		ModelID         string `json:"model_id"`
+		ServedModelName string `json:"served_model_name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxTEIInfoResponseBytes)).Decode(&payload); err != nil {
 		return TEIInfo{}, fmt.Errorf("decode TEI /info: %w", err)
 	}
+	info := payload.TEIInfo
 	if info.MaxBatchRequests < 0 || info.MaxClientBatchSize < 0 || info.MaxBatchTokens < 0 {
 		return TEIInfo{}, fmt.Errorf("TEI /info returned negative limit")
+	}
+	served := strings.TrimSpace(payload.ServedModelName)
+	if served == "" {
+		served = strings.TrimSpace(payload.ModelID)
+	}
+	if served != "" && c.modelID != "" {
+		// TEI logs a WARN on every /embeddings request when "model" does not
+		// match its served_model_name (e.g., local snapshot path under /data)
+		// and recommends omitting "model" for single-model runtimes. Keep the
+		// local path strictly internal and never expose it in TEIInfo.
+		c.omitRequestModel.Store(served != c.modelID)
 	}
 	return info, nil
 }
@@ -179,9 +197,13 @@ func (c *TEIClient) Embed(ctx context.Context, texts []string) ([][]float32, err
 	// input — see S01-R01 for the bug pattern. Fixed 2026-06 when fd v2
 	// raised maxBatchSize from 32 to 128, which made the per-item
 	// chunking in the handler start sending multi-element chunks.
+	model := c.modelID
+	if c.omitRequestModel.Load() {
+		model = ""
+	}
 	reqBody := teiRequest{
 		Input:          texts, // marshal as JSON []string when slice, single string when len==1
-		Model:          c.modelID,
+		Model:          model,
 		EncodingFormat: EncodingFormatBase64,
 		Truncate:       true,
 	}

@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 ### Added
 
 - Added TEI `GET /info` capability discovery (`api/embed/tei.go`), live batch/timeout guidance in `GET /health` (`runtime.max_batch_requests`, `max_client_batch_size`, `max_batch_tokens`, `recommended_batch_size`, `upstream_timeout_seconds`) and `GET /help`, adaptive TEI sub-batching (`FD_TEI_SUB_BATCH_SIZE`, default `0` = auto from TEI `max_batch_requests`; `FD_TEI_TIMEOUT`, default `30s`) across `/v1/embeddings`, `/v1/batch`, `/embeddings/batch`, and `/v1/queue`, and canonical `504 request_timeout` (`Retry-After: 5`) responses on upstream timeouts instead of `500 internal_error` (Closes #560).
+
+### Fixed
+
+- Silenced repeated `fd_tei` `WARN` logs on every cache miss when TEI runs from a local snapshot path (`served_model_name` / `model_id` differs from `MODEL_ID`) by omitting the `model` field in outbound TEI `/embeddings` requests once `/info` discovers a mismatched served name, without exposing local filesystem paths in `TEIInfo` or `/health`.
 - Added public `GET /help` self-describing API guide (`api/handlers/help.go`, OpenAPI 3.1 `HelpResponse`, route/auth parity test in `api/openapi_parity_test.go`) returning structured JSON by default or a terminal-friendly plain-text manual via `?format=text` / `Accept: text/plain` (`Vary: Accept`), with live readiness/feature flags, constant-sourced limits, grouped endpoint catalog, headers, error codes, and secret-free `curl` quick-start snippets.
 - Added root `Makefile` with single-command local CI gate (`make check` running `fmt`, `vet`, `lint`, `test`, and `vuln` with `-tags=go_json`, plus `test-full`, `bench`, and `docker-build`) and aligned `AGENTS.md` with GitNexus and `make check`.
 - Added in-binary `-healthcheck` (and `-healthcheck-url`) CLI mode in `api/main.go` with bounded 2s timeout, proxy-free transport, no-redirect client, and IPv4/IPv6 `PORT`/`BIND_HOST` resolution.
