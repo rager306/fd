@@ -1,0 +1,415 @@
+package batch
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"math"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"fd-api/cache"
+	"fd-api/embed"
+)
+
+type deterministicEmbedder struct {
+	mu          sync.Mutex
+	calls       int
+	seenTexts   []string
+	blockAfterN int
+	failFirstN  int
+	onBlock     func()
+	scale       float32
+}
+
+func newDeterministicEmbedder() *deterministicEmbedder {
+	return &deterministicEmbedder{scale: 1.0}
+}
+
+func (e *deterministicEmbedder) vectorFor(text string) []float32 {
+	d := cache.TextDigest(text)
+	vec := make([]float32, CanonicalDim)
+	var normSq float64
+	for i := range vec {
+		b := d[i%len(d)]
+		v := (float32(b)/127.5 - 1.0) * e.scale
+		if i == 0 {
+			v += 0.5
+		}
+		vec[i] = v
+		normSq += float64(v) * float64(v)
+	}
+	inv := float32(1.0 / math.Sqrt(normSq))
+	for i := range vec {
+		vec[i] *= inv
+	}
+	return vec
+}
+
+func (e *deterministicEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	e.mu.Lock()
+	e.calls++
+	callNo := e.calls
+	e.seenTexts = append(e.seenTexts, texts...)
+	block := e.blockAfterN > 0 && callNo > e.blockAfterN
+	fail := e.failFirstN > 0 && callNo <= e.failFirstN
+	onBlock := e.onBlock
+	e.mu.Unlock()
+
+	if fail {
+		return nil, errors.New("transient tei 503")
+	}
+	if block {
+		if onBlock != nil {
+			onBlock()
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+
+	out := make([][]float32, len(texts))
+	for i, text := range texts {
+		out[i] = e.vectorFor(text)
+	}
+	return out, nil
+}
+
+func (e *deterministicEmbedder) callCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.calls
+}
+
+func TestDecodeBase64VectorRejectsNonFiniteAndWrongDim(t *testing.T) {
+	if _, err := DecodeBase64Vector("not-base64!!!"); err == nil {
+		t.Fatal("expected error for invalid base64")
+	}
+	if _, err := DecodeBase64Vector(embed.EncodeEmbedding(make([]float32, 512), embed.EncodingFormatBase64)); err == nil {
+		t.Fatal("expected error for 512-d vector")
+	}
+	bad := make([]float32, CanonicalDim)
+	bad[17] = float32(math.NaN())
+	if _, err := DecodeBase64Vector(embed.EncodeEmbedding(bad, embed.EncodingFormatBase64)); err == nil {
+		t.Fatal("expected error for NaN value")
+	}
+}
+
+func mustUploadAndCreate(t *testing.T, mgr *Manager, name, content string, opts *FDCreateOptions) *Job {
+	t.Helper()
+	up, err := mgr.UploadFile(name, FilePurposeBatch, strings.NewReader(content))
+	if err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+	b, err := mgr.CreateBatch(context.Background(), CreateBatchRequest{
+		InputFileID: up.ID,
+		Endpoint:    EndpointEmbeddings,
+		FDOptions:   opts,
+	})
+	if err != nil {
+		t.Fatalf("CreateBatch: %v", err)
+	}
+	return b
+}
+
+func readOutputRecords(t *testing.T, store *Store, fileID string) []outputRecord {
+	t.Helper()
+	outFile, _, err := store.OpenFile(fileID)
+	if err != nil {
+		t.Fatalf("OpenFile output: %v", err)
+	}
+	defer func() { _ = outFile.Close() }()
+	var lines []outputRecord
+	scanner := bufio.NewScanner(outFile)
+	for scanner.Scan() {
+		var rec outputRecord
+		if err := json.Unmarshal(scanner.Bytes(), &rec); err != nil {
+			t.Fatalf("unmarshal output line: %v", err)
+		}
+		lines = append(lines, rec)
+	}
+	return lines
+}
+
+func readExportedMisses(t *testing.T, mgr *Manager, batchID string) (canaries, misses []MissLine) {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := mgr.ExportMisses(context.Background(), batchID, &buf); err != nil {
+		t.Fatalf("ExportMisses: %v", err)
+	}
+	scanner := bufio.NewScanner(&buf)
+	for scanner.Scan() {
+		var line MissLine
+		if err := json.Unmarshal(scanner.Bytes(), &line); err != nil {
+			t.Fatalf("unmarshal miss: %v", err)
+		}
+		if line.Type == MissRecordCanary {
+			canaries = append(canaries, line)
+		} else {
+			misses = append(misses, line)
+		}
+	}
+	return canaries, misses
+}
+
+func buildIngestPayload(emb *deterministicEmbedder, canaries, misses []MissLine, corruptFirstCanary bool) *bytes.Buffer {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	for i, c := range canaries {
+		vec := emb.vectorFor(c.Text)
+		if corruptFirstCanary && i == 0 {
+			for j := range vec {
+				vec[j] = -vec[j]
+			}
+		}
+		_ = enc.Encode(IngestLine{Type: MissRecordCanary, Digest: c.Digest, Embedding: embed.EncodeEmbedding(vec, embed.EncodingFormatBase64)})
+	}
+	for _, m := range misses {
+		_ = enc.Encode(IngestLine{Type: MissRecordMiss, Digest: m.Digest, Embedding: embed.EncodeEmbedding(emb.vectorFor(m.Text), embed.EncodingFormatBase64)})
+	}
+	return &buf
+}
+
+func waitForBatchComplete(t *testing.T, store *Store, batchID string) *Job {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		got, err := store.GetBatch(batchID)
+		if err != nil {
+			t.Fatalf("GetBatch: %v", err)
+		}
+		if got.Status == StatusCompleted {
+			return got
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("batch did not resume and complete after restart")
+	return nil
+}
+
+func TestManagerCacheHitCompletesImmediately(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	local := cache.NewLocalCacheWithBudget(1000, 16<<20, time.Minute)
+	defer func() { _ = local.Close() }()
+	tiered := cache.NewTieredCache(local, nil, time.Minute)
+	tiered.SetMany(context.Background(), []string{"alpha", "beta"}, CanonicalDim, [][]float32{
+		emb.vectorFor("alpha"),
+		emb.vectorFor("beta"),
+	})
+
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "deepvk/USER-bge-m3", LocalWorkerEnabled: true}, store, emb, tiered, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	input := `{"custom_id":"r1","method":"POST","url":"/v1/embeddings","body":{"input":"alpha","dimensions":512,"encoding_format":"float"}}` + "\n" +
+		`{"custom_id":"r2","method":"POST","url":"/v1/embeddings","body":{"input":["alpha","beta"],"dimensions":1024,"encoding_format":"base64"}}` + "\n"
+	b := mustUploadAndCreate(t, mgr, "cached.jsonl", input, nil)
+	if b.Status != StatusCompleted || emb.callCount() != 0 || b.OutputFileID == "" {
+		t.Fatalf("status=%q calls=%d out=%q", b.Status, emb.callCount(), b.OutputFileID)
+	}
+	if b.FDEstimate == nil || b.FDEstimate.CacheHits != 2 || b.FDEstimate.ActiveRunner != RunnerCache {
+		t.Fatalf("unexpected estimate: %+v", b.FDEstimate)
+	}
+
+	lines := readOutputRecords(t, store, b.OutputFileID)
+	if len(lines) != 2 || lines[0].CustomID != "r1" || lines[1].CustomID != "r2" {
+		t.Fatalf("unexpected output records: %+v", lines)
+	}
+	if lines[0].Response.Body.Data[0].Dimensions != 512 {
+		t.Fatalf("r1 dimensions = %d, want 512", lines[0].Response.Body.Data[0].Dimensions)
+	}
+	if _, ok := lines[1].Response.Body.Data[1].Embedding.(string); !ok {
+		t.Fatalf("r2 base64 embedding type = %T, want string", lines[1].Response.Body.Data[1].Embedding)
+	}
+}
+
+func TestManagerValidationFailureCreatesFailedBatch(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m"}, store, newDeterministicEmbedder(), nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	bad := `{"custom_id":"dup","method":"POST","url":"/v1/embeddings","body":{"input":"ok"}}` + "\n" +
+		`{"custom_id":"dup","method":"POST","url":"/v1/embeddings","body":{"input":"second"}}` + "\n" +
+		`{"custom_id":"bad-dim","method":"POST","url":"/v1/embeddings","body":{"input":"x","dimensions":256}}` + "\n"
+	b := mustUploadAndCreate(t, mgr, "bad.jsonl", bad, nil)
+	if b.Status != StatusFailed || b.Errors == nil || len(b.Errors.Data) != 2 {
+		t.Fatalf("expected failed batch with 2 validation errors, got status=%s errors=%+v", b.Status, b.Errors)
+	}
+}
+
+func TestManagerLocalWorkerYieldsAndResumesAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	store1 := mustNewTestStore(t, dir, time.Now())
+
+	var inFlight atomic.Int64
+	inFlight.Store(1)
+
+	blockedCh := make(chan struct{}, 1)
+	emb1 := newDeterministicEmbedder()
+	emb1.blockAfterN = 1
+	emb1.onBlock = func() {
+		select {
+		case blockedCh <- struct{}{}:
+		default:
+		}
+	}
+
+	mgr1 := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: true}, store1, emb1, nil, inFlight.Load, func() int { return 2 }, nil, MetricsHooks{})
+	mgr1.Start()
+
+	input := `{"custom_id":"c1","method":"POST","url":"/v1/embeddings","body":{"input":["t1","t2"]}}` + "\n" +
+		`{"custom_id":"c2","method":"POST","url":"/v1/embeddings","body":{"input":["t2","t3","t4"]}}` + "\n"
+	b := mustUploadAndCreate(t, mgr1, "resume.jsonl", input, nil)
+
+	time.Sleep(120 * time.Millisecond)
+	if emb1.callCount() != 0 {
+		t.Fatalf("worker ran while online inFlight=1 (calls=%d)", emb1.callCount())
+	}
+
+	inFlight.Store(0)
+	select {
+	case <-blockedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for chunk 1 checkpoint and chunk 2 block")
+	}
+	_ = mgr1.Close()
+
+	store2 := mustNewTestStore(t, dir, time.Now())
+	emb2 := newDeterministicEmbedder()
+	mgr2 := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: true}, store2, emb2, nil, nil, func() int { return 2 }, nil, MetricsHooks{})
+	mgr2.Start()
+	defer func() { _ = mgr2.Close() }()
+
+	got := waitForBatchComplete(t, store2, b.ID)
+	if got.RequestCounts.Completed != 2 || got.OutputFileID == "" {
+		t.Fatalf("unexpected completed batch: %+v", got)
+	}
+	if emb2.callCount() != 1 || len(emb2.seenTexts) != 2 {
+		t.Fatalf("after restart emb2 calls=%d texts=%v, want 1 call with 2 remaining texts", emb2.callCount(), emb2.seenTexts)
+	}
+}
+
+func TestManagerExternalBurstExportIngestAndParityGate(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	local := cache.NewLocalCacheWithBudget(1000, 16<<20, time.Minute)
+	defer func() { _ = local.Close() }()
+	tiered := cache.NewTieredCache(local, nil, time.Minute)
+
+	var parityPassed, parityFailed atomic.Int32
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: true}, store, emb, tiered, nil, func() int { return 8 }, nil, MetricsHooks{
+		OnParityCheck: func(result string) {
+			if result == "passed" {
+				parityPassed.Add(1)
+			} else {
+				parityFailed.Add(1)
+			}
+		},
+	})
+	mgr.Start()
+	defer func() { _ = mgr.Close() }()
+
+	input := `{"custom_id":"e1","method":"POST","url":"/v1/embeddings","body":{"input":"ext-one"}}` + "\n" +
+		`{"custom_id":"e2","method":"POST","url":"/v1/embeddings","body":{"input":"ext-two"}}` + "\n"
+	b := mustUploadAndCreate(t, mgr, "ext.jsonl", input, &FDCreateOptions{ExecutionMode: ExecutionExternal})
+	if b.FDEstimate.ActiveRunner != RunnerExternal {
+		t.Fatalf("active_runner = %q, want external", b.FDEstimate.ActiveRunner)
+	}
+
+	canaries, misses := readExportedMisses(t, mgr, b.ID)
+	if len(canaries) != len(canaryCorpus) || len(misses) != 2 {
+		t.Fatalf("exported canaries=%d misses=%d, want %d and 2", len(canaries), len(misses), len(canaryCorpus))
+	}
+
+	assertDriftedIngestRejected(t, mgr, emb, tiered, b.ID, canaries, misses, &parityFailed)
+	assertChunkedValidIngestCompletes(t, mgr, emb, tiered, b.ID, canaries, misses, &parityPassed)
+}
+
+func assertDriftedIngestRejected(t *testing.T, mgr *Manager, emb *deterministicEmbedder, tiered *cache.TieredCache, batchID string, canaries, misses []MissLine, parityFailed *atomic.Int32) {
+	t.Helper()
+	drifted := buildIngestPayload(emb, canaries, misses, true)
+	if summary, err := mgr.IngestVectors(context.Background(), batchID, drifted); !errors.Is(err, ErrParityMismatch) || summary.Parity.Passed {
+		t.Fatalf("drifted ingest err=%v summary=%+v, want ErrParityMismatch", err, summary)
+	}
+	if _, hit := tiered.GetIfPresent(context.Background(), "ext-one", CanonicalDim); hit || parityFailed.Load() != 1 {
+		t.Fatal("drifted ingest must not populate cache and must record parity failure")
+	}
+}
+
+func assertChunkedValidIngestCompletes(t *testing.T, mgr *Manager, emb *deterministicEmbedder, tiered *cache.TieredCache, batchID string, canaries, misses []MissLine, parityPassed *atomic.Int32) {
+	t.Helper()
+	s1, err := mgr.IngestVectors(context.Background(), batchID, buildIngestPayload(emb, canaries, misses[:1], false))
+	if err != nil || s1.Status != StatusInProgress || s1.RemainingMisses != 1 || !s1.Parity.Passed {
+		t.Fatalf("partial ingest 1 err=%v summary=%+v", err, s1)
+	}
+	if _, hit := tiered.GetIfPresent(context.Background(), misses[0].Text, CanonicalDim); !hit {
+		t.Fatal("valid ingested vector should backfill tiered cache")
+	}
+
+	s2, err := mgr.IngestVectors(context.Background(), batchID, buildIngestPayload(emb, canaries, misses[1:], false))
+	if err != nil || s2.Status != StatusCompleted || s2.RemainingMisses != 0 || s2.OutputFileID == "" || parityPassed.Load() != 2 {
+		t.Fatalf("final ingest err=%v summary=%+v passed=%d", err, s2, parityPassed.Load())
+	}
+}
+
+func TestManagerReadinessGateTransientRetryAndConcurrentIngestCancelRace(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	emb.failFirstN = 1 // first chunk call fails once; retry must recover
+
+	var ready atomic.Bool
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: true}, store, emb, nil, nil, func() int { return 4 }, nil, MetricsHooks{})
+	mgr.SetReadyChecker(ready.Load)
+	mgr.Start()
+	defer func() { _ = mgr.Close() }()
+
+	// Reject execution_mode=local when local worker disabled.
+	disabledMgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = disabledMgr.Close() }()
+	upTmp, _ := disabledMgr.UploadFile("d.jsonl", FilePurposeBatch, strings.NewReader(`{"custom_id":"d1","method":"POST","url":"/v1/embeddings","body":{"input":"x"}}`+"\n"))
+	if _, err := disabledMgr.CreateBatch(context.Background(), CreateBatchRequest{
+		InputFileID: upTmp.ID,
+		Endpoint:    EndpointEmbeddings,
+		FDOptions:   &FDCreateOptions{ExecutionMode: ExecutionLocal},
+	}); !errors.Is(err, ErrInvalidBatchFile) {
+		t.Fatalf("expected ErrInvalidBatchFile for local mode when worker disabled, got %v", err)
+	}
+
+	b := mustUploadAndCreate(t, mgr, "retry.jsonl", `{"custom_id":"r1","method":"POST","url":"/v1/embeddings","body":{"input":"retry-text"}}`+"\n", nil)
+	time.Sleep(100 * time.Millisecond)
+	if emb.callCount() != 0 {
+		t.Fatalf("worker ran before ready=true (calls=%d)", emb.callCount())
+	}
+	ready.Store(true)
+	got := waitForBatchComplete(t, store, b.ID)
+	if got.OutputFileID == "" || emb.callCount() < 2 {
+		t.Fatalf("expected transient retry to complete batch, got=%+v calls=%d", got, emb.callCount())
+	}
+
+	// Concurrent ingest + cancel race check (-race).
+	ext := mustUploadAndCreate(t, mgr, "race.jsonl", `{"custom_id":"rc1","method":"POST","url":"/v1/embeddings","body":{"input":"race-text"}}`+"\n", &FDCreateOptions{ExecutionMode: ExecutionExternal})
+	canaries, misses := readExportedMisses(t, mgr, ext.ID)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = mgr.IngestVectors(context.Background(), ext.ID, buildIngestPayload(emb, canaries, misses, false))
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = mgr.CancelBatch(ext.ID)
+	}()
+	wg.Wait()
+	finalJob, err := store.GetBatch(ext.ID)
+	if err != nil || !finalJob.Status.IsTerminal() {
+		t.Fatalf("expected terminal status after concurrent ingest/cancel, got err=%v job=%+v", err, finalJob)
+	}
+}

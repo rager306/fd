@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""Vendor-agnostic GPU burst worker CLI for fd persistent batches (/v1/batches).
+
+Workflow:
+  1. Streams golden canary texts + uncached unique texts from
+     GET <fd-url>/v1/batches/<batch-id>/misses (NDJSON).
+  2. Embeds them against any GPU TEI (or OpenAI-compatible) endpoint using
+     identical deepvk/USER-bge-m3 weights (FP32 / BF16 parity-checked).
+  3. Streams gzipped base64 float32 vectors back to
+     POST <fd-url>/v1/batches/<batch-id>/ingest in checkpointed chunks.
+     fd verifies the Golden-Vector Parity Gate before writing anything to Valkey.
+
+Security:
+  - Reads FD_API_KEY (and optional TEI_API_KEY) strictly from environment
+    variables — never from CLI arguments.
+  - Never logs secrets or raw input texts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import gzip
+import json
+import os
+import random
+import struct
+import sys
+import time
+from typing import Any
+import urllib.error
+import urllib.request
+
+
+def encode_float32_base64(vec: list[float]) -> str:
+    """Encode a 1024-d float list to little-endian IEEE-754 float32 base64."""
+    raw = struct.pack(f"<{len(vec)}f", *vec)
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _urlopen_with_retry(
+    req: urllib.request.Request,
+    timeout: float,
+    max_retries: int = 3,
+) -> bytes:
+    last_err: Exception | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            if exc.code in (429, 502, 503, 504) and attempt < max_retries:
+                delay = (0.5 * (2**attempt)) + random.uniform(0.0, 0.25)
+                time.sleep(delay)
+                last_err = exc
+                continue
+            raise RuntimeError(f"HTTP {exc.code} from {req.full_url}: {body[:400]}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if attempt < max_retries:
+                delay = (0.5 * (2**attempt)) + random.uniform(0.0, 0.25)
+                time.sleep(delay)
+                last_err = exc
+                continue
+            raise RuntimeError(f"Transport error calling {req.full_url}: {exc}") from exc
+    raise RuntimeError(f"Request failed after retries: {last_err}")
+
+
+def fetch_misses(fd_url: str, batch_id: str, fd_api_key: str, timeout: float) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    url = f"{fd_url.rstrip('/')}/v1/batches/{batch_id}/misses"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {fd_api_key}",
+            "Accept": "application/x-ndjson",
+        },
+        method="GET",
+    )
+    canaries: list[dict[str, str]] = []
+    misses: list[dict[str, str]] = []
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8").strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                if rec.get("type") == "canary":
+                    canaries.append(rec)
+                else:
+                    misses.append(rec)
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"GET /misses failed (HTTP {exc.code}): {body[:400]}") from exc
+    return canaries, misses
+
+
+def embed_chunk_tei(
+    tei_url: str,
+    texts: list[str],
+    tei_api: str,
+    tei_api_key: str,
+    model_id: str,
+    timeout: float,
+) -> list[str]:
+    base = tei_url.rstrip("/")
+    headers = {"Content-Type": "application/json"}
+    if tei_api_key:
+        headers["Authorization"] = f"Bearer {tei_api_key}"
+
+    if tei_api == "tei":
+        endpoint = f"{base}/embed"
+        payload: dict[str, Any] = {"inputs": texts, "normalize": True, "truncate": True}
+    else:
+        endpoint = f"{base}/v1/embeddings"
+        payload = {"input": texts, "encoding_format": "base64"}
+        if model_id:
+            payload["model"] = model_id
+
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(endpoint, data=data, headers=headers, method="POST")
+    raw = _urlopen_with_retry(req, timeout=timeout)
+    parsed = json.loads(raw.decode("utf-8"))
+
+    if tei_api == "tei":
+        if not isinstance(parsed, list) or len(parsed) != len(texts):
+            raise RuntimeError(f"TEI /embed returned {len(parsed) if isinstance(parsed, list) else type(parsed).__name__}, expected {len(texts)} vectors")
+        return [encode_float32_base64(v) for v in parsed]
+
+    items = parsed.get("data")
+    if not isinstance(items, list) or len(items) != len(texts):
+        raise RuntimeError(f"OpenAI /v1/embeddings returned {len(items) if isinstance(items, list) else 'invalid'} items, expected {len(texts)}")
+    items_sorted = sorted(items, key=lambda x: int(x.get("index", 0)))
+    out: list[str] = []
+    for item in items_sorted:
+        emb = item.get("embedding")
+        if isinstance(emb, str):
+            out.append(emb)
+        elif isinstance(emb, list):
+            out.append(encode_float32_base64(emb))
+        else:
+            raise RuntimeError("Unexpected embedding type in /v1/embeddings response")
+    return out
+
+
+def embed_records(
+    records: list[dict[str, str]],
+    tei_url: str,
+    tei_api: str,
+    tei_api_key: str,
+    model_id: str,
+    chunk_size: int,
+    concurrency: int,
+    timeout: float,
+) -> list[dict[str, str]]:
+    if not records:
+        return []
+    chunks = [records[i : i + chunk_size] for i in range(0, len(records), chunk_size)]
+    results: list[list[dict[str, str]]] = [[] for _ in chunks]
+
+    def _run_chunk(idx: int, chunk: list[dict[str, str]]) -> tuple[int, list[dict[str, str]]]:
+        texts = [rec["text"] for rec in chunk]
+        b64_vecs = embed_chunk_tei(tei_url, texts, tei_api, tei_api_key, model_id, timeout)
+        out_chunk = [
+            {
+                "type": rec.get("type", "miss"),
+                "digest": rec["digest"],
+                "embedding": b64,
+            }
+            for rec, b64 in zip(chunk, b64_vecs, strict=True)
+        ]
+        return idx, out_chunk
+
+    workers = max(1, min(concurrency, len(chunks)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_run_chunk, idx, ch) for idx, ch in enumerate(chunks)]
+        for fut in as_completed(futures):
+            idx, out_chunk = fut.result()
+            results[idx] = out_chunk
+
+    merged: list[dict[str, str]] = []
+    for part in results:
+        merged.extend(part)
+    return merged
+
+
+def post_ingest(
+    fd_url: str,
+    batch_id: str,
+    fd_api_key: str,
+    canary_vectors: list[dict[str, str]],
+    miss_vectors: list[dict[str, str]],
+    use_gzip: bool,
+    timeout: float,
+) -> dict[str, Any]:
+    lines = [json.dumps(rec, separators=(",", ":")) for rec in (*canary_vectors, *miss_vectors)]
+    raw = ("\n".join(lines) + "\n").encode("utf-8")
+    headers = {
+        "Authorization": f"Bearer {fd_api_key}",
+        "Content-Type": "application/x-ndjson",
+    }
+    body = raw
+    if use_gzip:
+        body = gzip.compress(raw, compresslevel=6)
+        headers["Content-Encoding"] = "gzip"
+
+    url = f"{fd_url.rstrip('/')}/v1/batches/{batch_id}/ingest"
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    resp_bytes = _urlopen_with_retry(req, timeout=timeout, max_retries=1)
+    return json.loads(resp_bytes.decode("utf-8"))
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run a vendor-agnostic GPU burst pass for an fd persistent batch (/v1/batches)."
+    )
+    parser.add_argument("--fd-url", default="http://127.0.0.1:8000", help="Base URL of fd API (default: http://127.0.0.1:8000)")
+    parser.add_argument("--batch-id", required=True, help="Target batch_<hex> ID")
+    parser.add_argument("--tei-url", default="", help="GPU TEI or OpenAI-compatible embeddings base URL (required unless --dry-run)")
+    parser.add_argument("--tei-api", choices=("tei", "openai"), default="tei", help="Backend protocol: native TEI /embed (default) or OpenAI /v1/embeddings")
+    parser.add_argument("--model", default="deepvk/USER-bge-m3", help="Model ID for --tei-api=openai")
+    parser.add_argument("--chunk-size", type=int, default=32, help="Texts per GPU backend request (default: 32)")
+    parser.add_argument("--concurrency", type=int, default=4, help="Parallel GPU requests (default: 4)")
+    parser.add_argument("--ingest-every", type=int, default=2000, help="Checkpoint and ingest every N misses (default: 2000)")
+    parser.add_argument("--timeout", type=float, default=60.0, help="HTTP timeout per request in seconds (default: 60)")
+    parser.add_argument("--no-gzip", action="store_true", help="Disable gzip compression on POST /ingest")
+    parser.add_argument("--dry-run", action="store_true", help="Fetch /misses counts only without calling GPU or ingesting")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv if argv is not None else sys.argv[1:])
+    fd_api_key = os.environ.get("FD_API_KEY", "").strip()
+    if not fd_api_key:
+        print("error: FD_API_KEY environment variable is required", file=sys.stderr)
+        return 2
+    if not args.dry_run and not args.tei_url.strip():
+        print("error: --tei-url is required unless --dry-run is set", file=sys.stderr)
+        return 2
+
+    tei_api_key = os.environ.get("TEI_API_KEY", "").strip()
+    started = time.monotonic()
+
+    canaries, misses = fetch_misses(args.fd_url, args.batch_id, fd_api_key, timeout=max(args.timeout, 120.0))
+    print(f"[fd-burst] batch={args.batch_id} canaries={len(canaries)} misses={len(misses)}")
+    if args.dry_run:
+        return 0
+    if not canaries:
+        print("error: /misses stream returned zero golden canaries", file=sys.stderr)
+        return 1
+
+    canary_vecs = embed_records(
+        canaries,
+        tei_url=args.tei_url,
+        tei_api=args.tei_api,
+        tei_api_key=tei_api_key,
+        model_id=args.model,
+        chunk_size=min(max(args.chunk_size, 1), 32),
+        concurrency=1,
+        timeout=args.timeout,
+    )
+
+    if not misses:
+        summary = post_ingest(args.fd_url, args.batch_id, fd_api_key, canary_vecs, [], not args.no_gzip, timeout=max(args.timeout, 120.0))
+        print(f"[fd-burst] done status={summary.get('status')} output_file_id={summary.get('output_file_id', '')}")
+        return 0
+
+    step = max(args.ingest_every, 1)
+    total_ingested = 0
+    last_summary: dict[str, Any] = {}
+    for offset in range(0, len(misses), step):
+        window = misses[offset : offset + step]
+        miss_vecs = embed_records(
+            window,
+            tei_url=args.tei_url,
+            tei_api=args.tei_api,
+            tei_api_key=tei_api_key,
+            model_id=args.model,
+            chunk_size=max(args.chunk_size, 1),
+            concurrency=max(args.concurrency, 1),
+            timeout=args.timeout,
+        )
+        last_summary = post_ingest(
+            args.fd_url,
+            args.batch_id,
+            fd_api_key,
+            canary_vecs,
+            miss_vecs,
+            not args.no_gzip,
+            timeout=max(args.timeout, 180.0),
+        )
+        total_ingested += int(last_summary.get("vectors_ingested", len(miss_vecs)))
+        parity = last_summary.get("parity", {})
+        elapsed = max(time.monotonic() - started, 0.001)
+        print(
+            f"[fd-burst] progress={total_ingested}/{len(misses)} "
+            f"rate={total_ingested/elapsed:.1f} texts/s "
+            f"parity_min_cos={parity.get('min_cosine', 0):.6f} "
+            f"remaining={last_summary.get('remaining_misses', '?')} "
+            f"status={last_summary.get('status', '?')}"
+        )
+
+    print(
+        f"[fd-burst] completed batch={args.batch_id} "
+        f"status={last_summary.get('status')} "
+        f"output_file_id={last_summary.get('output_file_id', '')}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

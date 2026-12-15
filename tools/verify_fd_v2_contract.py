@@ -183,7 +183,7 @@ def run_checks() -> dict[str, Any]:
     cors = request("OPTIONS", "/v1/embeddings", headers={"Origin": "https://example.test", "Access-Control-Request-Method": "POST"})
     cors_ok = (
         cors.status == 204
-        and header(cors, "Access-Control-Allow-Methods") == "GET,POST,OPTIONS"
+        and header(cors, "Access-Control-Allow-Methods") == "GET,POST,DELETE,OPTIONS"
         and header(cors, "Server").startswith("fd/")
         and header(cors, "X-Request-Id") != ""
         and header(cors, "X-Content-Type-Options") == "nosniff"

@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"fd-api/buildinfo"
 	"fd-api/handlers"
@@ -84,6 +85,35 @@ func TestHeadersMiddlewarePreservesRetryAfterOn503(t *testing.T) {
 	}
 	if got := w.Header().Get(HeaderRequestID); got == "" {
 		t.Fatal("X-Request-Id should be present on error response")
+	}
+}
+
+func TestHeadersMiddlewareUnwrapsForResponseControllerDeadlines(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(HeadersMiddleware(buildinfo.Info{Version: "2.0.0"}, headersTestModelID))
+	var readErr, writeErr error
+	r.GET("/deadline", func(c *gin.Context) {
+		rc := http.NewResponseController(c.Writer)
+		deadline := time.Now().Add(time.Minute)
+		readErr = rc.SetReadDeadline(deadline)
+		writeErr = rc.SetWriteDeadline(deadline)
+		c.Status(http.StatusOK)
+	})
+
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/deadline")
+	if err != nil {
+		t.Fatalf("GET /deadline: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if readErr != nil || writeErr != nil {
+		t.Fatalf("ResponseController deadlines failed through HeadersMiddleware: readErr=%v writeErr=%v", readErr, writeErr)
 	}
 }
 

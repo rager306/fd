@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"fd-api/batch"
 	"fd-api/buildinfo"
 	"fd-api/cache"
 	"fd-api/handlers"
@@ -30,8 +31,8 @@ func normalizeGinPathToOpenAPI(path string) string {
 
 func TestOpenAPIRouteAndSecurityParity(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	r, stopQueue := newParityRouter(true)
-	defer stopQueue()
+	r, stopServices := newParityRouter(t, true, true)
+	defer stopServices()
 
 	liveRoutes := make(map[string]string)
 	for _, rt := range r.Routes() {
@@ -54,7 +55,8 @@ func TestOpenAPIRouteAndSecurityParity(t *testing.T) {
 	assertOpenAPIAuthParity(t, r.Routes(), liveRoutes, specOps)
 }
 
-func newParityRouter(queueEnabled bool) (r *gin.Engine, stop func()) {
+func newParityRouter(t *testing.T, queueEnabled, batchEnabled bool) (r *gin.Engine, stop func()) {
+	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	state := lifecycle.NewState()
 	info := buildinfo.New(buildinfo.Info{Version: "2.0.0", Model: lifecycleTestModel})
@@ -62,6 +64,30 @@ func newParityRouter(queueEnabled bool) (r *gin.Engine, stop func()) {
 	traces := observability.NewTraceStore(16, true)
 	tiered := cache.NewTieredCache(nil, nil, time.Second)
 	emb := staticLifecycleEmbedder()
+
+	var batchCfg batchRoutesConfig
+	if batchEnabled {
+		store, err := batch.NewStore(t.TempDir(), time.Hour)
+		if err != nil {
+			t.Fatalf("batch.NewStore: %v", err)
+		}
+		mgr := batch.NewManager(
+			batch.Config{ModelID: lifecycleTestModel, LocalWorkerEnabled: false},
+			store,
+			emb,
+			tiered,
+			state.InFlightCount,
+			func() int { return 4 },
+			logger,
+			batch.MetricsHooks{},
+		)
+		batchCfg = batchRoutesConfig{
+			manager:   mgr,
+			ioTimeout: time.Minute,
+			metrics:   metrics,
+			logger:    logger,
+		}
+	}
 
 	r = gin.New()
 	stop = mountServiceRoutes(r, serviceRoutesConfig{
@@ -79,6 +105,7 @@ func newParityRouter(queueEnabled bool) (r *gin.Engine, stop func()) {
 		userRateLimit:       middleware.UserRateLimitFromEnv(),
 		maxInFlightCapacity: 0,
 		queueEnabled:        queueEnabled,
+		batchEnabled:        batchEnabled,
 		queueConfig: queueRoutesConfig{
 			queueLimits: queueLimits{
 				queueCap:         8,
@@ -95,6 +122,7 @@ func newParityRouter(queueEnabled bool) (r *gin.Engine, stop func()) {
 			metrics:         metrics,
 			logger:          logger,
 		},
+		batchConfig: batchCfg,
 	})
 	return r, stop
 }
@@ -159,8 +187,8 @@ func assertOpenAPIAuthParity(t *testing.T, routes gin.RoutesInfo, liveRoutes map
 
 func TestHelpEndpointCoversAllLiveRoutesAndAuth(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	r, stopQueue := newParityRouter(true)
-	defer stopQueue()
+	r, stopServices := newParityRouter(t, true, true)
+	defer stopServices()
 
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/help", http.NoBody))

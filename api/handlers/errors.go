@@ -27,6 +27,8 @@ const (
 	CodeRequestTimeout    = "request_timeout"
 	CodeEncodingInvalid   = "encoding_format_invalid"
 	CodePriorityInvalid   = "priority_invalid"
+	CodeConflict          = "conflict"
+	CodeParityMismatch    = "parity_mismatch"
 )
 
 // OpenAI-style error types. Values match docs/fd-v2.md Section 3 catalog.
@@ -77,6 +79,8 @@ var errorCodeRegistry = map[string]struct {
 	CodeModelOverloaded:   {TypeOverloadedError, http.StatusServiceUnavailable},
 	CodeShuttingDown:      {TypeOverloadedError, http.StatusServiceUnavailable},
 	CodeRequestTimeout:    {TypeTimeoutError, http.StatusGatewayTimeout},
+	CodeConflict:          {TypeInvalidRequest, http.StatusConflict},
+	CodeParityMismatch:    {TypeInvalidRequest, http.StatusUnprocessableEntity},
 }
 
 // HTTPStatusFor returns the canonical HTTP status for a code, or 500 if unknown.
@@ -137,6 +141,8 @@ func AllErrorCodes() []string {
 		CodeModelOverloaded,
 		CodeShuttingDown,
 		CodeRequestTimeout,
+		CodeConflict,
+		CodeParityMismatch,
 	}
 }
 

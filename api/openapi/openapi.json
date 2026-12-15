@@ -537,6 +537,323 @@
           "500": { "$ref": "#/components/responses/Error" }
         }
       }
+    },
+    "/v1/files": {
+      "post": {
+        "summary": "Upload batch input file",
+        "description": "Upload a JSONL batch file via multipart/form-data or raw/gzip stream when FD_BATCH_ENABLED=true",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": ["file"],
+                "properties": {
+                  "purpose": { "type": "string", "enum": ["batch"] },
+                  "file": { "type": "string", "format": "binary" }
+                }
+              }
+            },
+            "application/jsonl": {
+              "schema": { "type": "string", "format": "binary" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Uploaded",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FileObject" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "413": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "get": {
+        "summary": "List batch files",
+        "description": "List stored batch input, output, and error files when FD_BATCH_ENABLED=true",
+        "parameters": [
+          {
+            "name": "purpose",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "enum": ["batch", "batch_output", "batch_error"] }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FileListResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/files/{id}": {
+      "get": {
+        "summary": "Get file metadata",
+        "description": "Retrieve metadata for a stored batch file when FD_BATCH_ENABLED=true",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FileObject" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "delete": {
+        "summary": "Delete batch file",
+        "description": "Delete a stored batch file unless referenced by an active batch when FD_BATCH_ENABLED=true",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FileDeleteResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "409": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/files/{id}/content": {
+      "get": {
+        "summary": "Download file content",
+        "description": "Stream raw JSONL content for a stored batch file when FD_BATCH_ENABLED=true",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/jsonl": {
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/batches": {
+      "post": {
+        "summary": "Create persistent batch job",
+        "description": "Validate an uploaded JSONL file, deduplicate against L1/L2 cache, and schedule local or external GPU batch execution when FD_BATCH_ENABLED=true",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateBatchRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BatchObject" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "413": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "get": {
+        "summary": "List persistent batch jobs",
+        "description": "List persistent batch jobs ordered newest-first when FD_BATCH_ENABLED=true",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "integer", "minimum": 1, "maximum": 100 }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BatchListResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/batches/{id}": {
+      "get": {
+        "summary": "Get persistent batch job",
+        "description": "Inspect status, progress, output_file_id, and fd_estimate of a persistent batch job when FD_BATCH_ENABLED=true",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BatchObject" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/batches/{id}/cancel": {
+      "post": {
+        "summary": "Cancel persistent batch job",
+        "description": "Cancel a non-terminal persistent batch job when FD_BATCH_ENABLED=true",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cancelling or cancelled",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BatchObject" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "409": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/batches/{id}/misses": {
+      "get": {
+        "summary": "Export batch cache misses",
+        "description": "Stream golden canary corpus and uncached unique texts (NDJSON) for an external GPU burst worker when FD_BATCH_ENABLED=true",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "NDJSON miss stream",
+            "content": {
+              "application/x-ndjson": {
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "409": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/batches/{id}/ingest": {
+      "post": {
+        "summary": "Ingest external GPU vectors",
+        "description": "Verify Golden-Vector Parity against local TEI and backfill external base64 vectors into Valkey and batch output when FD_BATCH_ENABLED=true",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-ndjson": {
+              "schema": { "type": "string" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Ingested",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/IngestSummary" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "409": { "$ref": "#/components/responses/Error" },
+          "413": { "$ref": "#/components/responses/Error" },
+          "422": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" }
+        }
+      }
     }
   },
   "components": {
@@ -703,6 +1020,101 @@
         "properties": {
           "status": { "type": "string" },
           "request_id": { "type": "string" }
+        }
+      },
+      "FileObject": {
+        "type": "object",
+        "required": ["id", "object", "bytes", "created_at", "filename", "purpose", "status"],
+        "properties": {
+          "id": { "type": "string" },
+          "object": { "type": "string" },
+          "bytes": { "type": "integer" },
+          "created_at": { "type": "integer" },
+          "expires_at": { "type": "integer" },
+          "filename": { "type": "string" },
+          "purpose": { "type": "string" },
+          "status": { "type": "string" }
+        }
+      },
+      "FileListResponse": {
+        "type": "object",
+        "properties": {
+          "object": { "type": "string" },
+          "data": { "type": "array", "items": { "$ref": "#/components/schemas/FileObject" } }
+        }
+      },
+      "FileDeleteResponse": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "object": { "type": "string" },
+          "deleted": { "type": "boolean" }
+        }
+      },
+      "CreateBatchRequest": {
+        "type": "object",
+        "required": ["input_file_id", "endpoint"],
+        "properties": {
+          "input_file_id": { "type": "string" },
+          "endpoint": { "type": "string", "enum": ["/v1/embeddings"] },
+          "completion_window": { "type": "string" },
+          "metadata": { "type": "object", "additionalProperties": { "type": "string" } },
+          "fd_options": {
+            "type": "object",
+            "properties": {
+              "execution_mode": { "type": "string", "enum": ["auto", "local", "external"] },
+              "output_ttl_seconds": { "type": "integer" }
+            }
+          }
+        }
+      },
+      "BatchObject": {
+        "type": "object",
+        "required": ["id", "object", "endpoint", "input_file_id", "status", "created_at", "request_counts"],
+        "properties": {
+          "id": { "type": "string" },
+          "object": { "type": "string" },
+          "endpoint": { "type": "string" },
+          "errors": { "type": "object", "additionalProperties": true },
+          "input_file_id": { "type": "string" },
+          "completion_window": { "type": "string" },
+          "status": { "type": "string", "enum": ["validating", "in_progress", "finalizing", "completed", "failed", "expired", "cancelling", "cancelled"] },
+          "output_file_id": { "type": "string" },
+          "error_file_id": { "type": "string" },
+          "created_at": { "type": "integer" },
+          "in_progress_at": { "type": "integer" },
+          "expires_at": { "type": "integer" },
+          "finalizing_at": { "type": "integer" },
+          "completed_at": { "type": "integer" },
+          "failed_at": { "type": "integer" },
+          "expired_at": { "type": "integer" },
+          "cancelling_at": { "type": "integer" },
+          "cancelled_at": { "type": "integer" },
+          "request_counts": { "type": "object", "additionalProperties": { "type": "integer" } },
+          "metadata": { "type": "object", "additionalProperties": { "type": "string" } },
+          "fd_estimate": { "type": "object", "additionalProperties": true }
+        }
+      },
+      "BatchListResponse": {
+        "type": "object",
+        "properties": {
+          "object": { "type": "string" },
+          "data": { "type": "array", "items": { "$ref": "#/components/schemas/BatchObject" } },
+          "first_id": { "type": "string" },
+          "last_id": { "type": "string" },
+          "has_more": { "type": "boolean" }
+        }
+      },
+      "IngestSummary": {
+        "type": "object",
+        "properties": {
+          "batch_id": { "type": "string" },
+          "status": { "type": "string" },
+          "parity": { "type": "object", "additionalProperties": true },
+          "vectors_ingested": { "type": "integer" },
+          "remaining_misses": { "type": "integer" },
+          "output_file_id": { "type": "string" },
+          "completed_at": { "type": "integer" }
         }
       },
       "WarmupResponse": {

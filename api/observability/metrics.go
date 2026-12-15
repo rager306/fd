@@ -55,12 +55,19 @@ type Metrics struct {
 	coalesceBatchSize       prometheus.Histogram
 	coalesceDedupSavedTotal prometheus.Counter
 
+	batchJobsTotal         *prometheus.CounterVec
+	batchActiveJobs        prometheus.Gauge
+	batchChunksTotal       *prometheus.CounterVec
+	batchCacheSavedTotal   prometheus.Counter
+	batchParityChecksTotal *prometheus.CounterVec
+
 	runtimeMu         sync.RWMutex
 	runtimeState      *lifecycle.State
 	runtimeCapacity   int64
 	localCacheSizeFn  func() int
 	valkeyCacheSizeFn func() int
 	queueDepthFn      func() int
+	batchActiveJobsFn func() int
 }
 
 // NewMetrics creates an isolated Prometheus registry with fd collectors.
@@ -172,6 +179,26 @@ func NewMetrics() *Metrics {
 			Name: "fd_coalesce_dedup_saved_total",
 			Help: "Total duplicate inputs eliminated inside coalesced batches before calling TEI.",
 		}),
+		batchJobsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "fd_batch_jobs_total",
+			Help: "Total persistent /v1/batches job transitions by status.",
+		}, []string{"status"}),
+		batchActiveJobs: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "fd_batch_active_jobs",
+			Help: "Current number of non-terminal persistent /v1/batches jobs.",
+		}),
+		batchChunksTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "fd_batch_chunks_total",
+			Help: "Total persistent batch embedding chunks processed by runner and result.",
+		}, []string{"runner", metricLabelResult}),
+		batchCacheSavedTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "fd_batch_cache_saved_total",
+			Help: "Total unique persistent batch texts satisfied directly from shared L1/L2 cache.",
+		}),
+		batchParityChecksTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "fd_batch_parity_checks_total",
+			Help: "Total external batch ingest golden-vector parity gate checks by result.",
+		}, []string{metricLabelResult}),
 	}
 	metrics.registry.MustRegister(
 		metrics.requestsTotal,
@@ -198,6 +225,11 @@ func NewMetrics() *Metrics {
 		metrics.coalesceBatchesTotal,
 		metrics.coalesceBatchSize,
 		metrics.coalesceDedupSavedTotal,
+		metrics.batchJobsTotal,
+		metrics.batchActiveJobs,
+		metrics.batchChunksTotal,
+		metrics.batchCacheSavedTotal,
+		metrics.batchParityChecksTotal,
 	)
 	// init label series for cache_memory_bytes so the gauge appears at
 	// startup rather than only after first data point, keeping /metrics
@@ -230,6 +262,18 @@ func (m *Metrics) initLabelSeries() {
 	// Async /v1/queue: submit outcome label cardinality.
 	for _, result := range []string{"accepted", "rejected"} {
 		m.queueSubmitTotal.WithLabelValues(result)
+	}
+	// Persistent /v1/batches label cardinality.
+	for _, status := range []string{"in_progress", "completed", "failed", "cancelled", "expired"} {
+		m.batchJobsTotal.WithLabelValues(status)
+	}
+	for _, runner := range []string{"local", "external"} {
+		for _, result := range []string{requestStatusSuccess, requestStatusError} {
+			m.batchChunksTotal.WithLabelValues(runner, result)
+		}
+	}
+	for _, result := range []string{"passed", "failed"} {
+		m.batchParityChecksTotal.WithLabelValues(result)
 	}
 }
 
@@ -319,6 +363,14 @@ func (m *Metrics) SetQueueDepthObserver(fn func() int) {
 	m.queueDepthFn = fn
 }
 
+// SetBatchActiveJobsObserver registers a scrape-time callback returning the
+// count of non-terminal persistent /v1/batches jobs. Safe to leave nil.
+func (m *Metrics) SetBatchActiveJobsObserver(fn func() int) {
+	m.runtimeMu.Lock()
+	defer m.runtimeMu.Unlock()
+	m.batchActiveJobsFn = fn
+}
+
 // Approximate memory used per embedding cache entry: 4096 bytes for
 // 1024-dim float32 (1024 * 4) + a small overhead for hash key + LRU bookkeeping.
 const approxEmbeddingBytes = 4096
@@ -330,6 +382,7 @@ func (m *Metrics) observeRuntimeGauges() {
 	localCacheSizeFn := m.localCacheSizeFn
 	valkeyCacheSizeFn := m.valkeyCacheSizeFn
 	queueDepthFn := m.queueDepthFn
+	batchActiveJobsFn := m.batchActiveJobsFn
 	m.runtimeMu.RUnlock()
 	if state != nil {
 		m.inFlightRequests.Set(float64(state.InFlightCount()))
@@ -353,6 +406,11 @@ func (m *Metrics) observeRuntimeGauges() {
 	}
 	if queueDepthFn != nil {
 		m.SetQueueDepth(queueDepthFn())
+	}
+	if batchActiveJobsFn != nil {
+		m.batchActiveJobs.Set(float64(batchActiveJobsFn()))
+	} else {
+		m.batchActiveJobs.Set(0)
 	}
 }
 
@@ -469,4 +527,26 @@ func (m *Metrics) ObserveCoalesceBatch(rawInputs, uniqueInputs int) {
 	if saved := rawInputs - uniqueInputs; saved > 0 {
 		m.coalesceDedupSavedTotal.Add(float64(saved))
 	}
+}
+
+// IncBatchJobState increments fd_batch_jobs_total for a persistent batch status.
+func (m *Metrics) IncBatchJobState(status string) {
+	m.batchJobsTotal.WithLabelValues(status).Inc()
+}
+
+// IncBatchChunk increments fd_batch_chunks_total for a runner and outcome.
+func (m *Metrics) IncBatchChunk(runner, result string) {
+	m.batchChunksTotal.WithLabelValues(runner, result).Inc()
+}
+
+// AddBatchCacheSaved adds cache-satisfied persistent batch texts to fd_batch_cache_saved_total.
+func (m *Metrics) AddBatchCacheSaved(n int) {
+	if n > 0 {
+		m.batchCacheSavedTotal.Add(float64(n))
+	}
+}
+
+// IncBatchParityCheck increments fd_batch_parity_checks_total ("passed" or "failed").
+func (m *Metrics) IncBatchParityCheck(result string) {
+	m.batchParityChecksTotal.WithLabelValues(result).Inc()
 }

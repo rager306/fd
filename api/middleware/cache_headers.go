@@ -125,6 +125,11 @@ func (w *cacheHeaderWriter) Flush() {
 	}
 }
 
+// Unwrap exposes the underlying gin.ResponseWriter for http.NewResponseController.
+func (w *cacheHeaderWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func (w *cacheHeaderWriter) prepareDirectWrite(incoming int) bool {
 	if w.streaming {
 		w.ensureHeaderWritten()

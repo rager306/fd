@@ -14,8 +14,9 @@ ARG VERSION=dev
 ARG BUILD_HASH=unknown
 ARG BUILD_DATE=unknown
 
-# Build — static binary (no CGO, no libc deps)
-RUN CGO_ENABLED=0 GOOS=linux go build \
+# Build — static binary (no CGO, no libc deps) and empty writable batch dir
+RUN install -d -m 0700 -o 65532 -g 65532 /var/lib/fd/batches && \
+    CGO_ENABLED=0 GOOS=linux go build \
     -tags=go_json \
     -ldflags="-s -w -X main.Version=${VERSION} -X main.BuildHash=${BUILD_HASH} -X main.BuildDate=${BUILD_DATE}" \
     -trimpath \
@@ -25,6 +26,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
 FROM scratch
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder /app/api /api
+COPY --from=builder --chown=65532:65532 /var/lib/fd /var/lib/fd
 USER 65532:65532
 ENV GIN_MODE=release
 HEALTHCHECK --interval=5s --timeout=5s --start-period=10s --retries=10 CMD ["/api", "-healthcheck"]

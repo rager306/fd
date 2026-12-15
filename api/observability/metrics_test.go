@@ -409,3 +409,40 @@ func TestMetricsMiddlewareRecords504RequestTimeout(t *testing.T) {
 		}
 	}
 }
+
+func TestMetricsPersistentBatchCollectorsAndActiveGauge(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	metrics := NewMetrics()
+	active := 2
+	metrics.SetBatchActiveJobsObserver(func() int { return active })
+	metrics.IncBatchJobState("in_progress")
+	metrics.IncBatchJobState("completed")
+	metrics.IncBatchChunk("local", "success")
+	metrics.IncBatchChunk("external", "success")
+	metrics.AddBatchCacheSaved(42)
+	metrics.IncBatchParityCheck("passed")
+	metrics.IncBatchParityCheck("failed")
+
+	r := gin.New()
+	r.GET("/metrics", metrics.Handler())
+	body := serveMetricsRequest(r, http.MethodGet, "/metrics", "").Body.String()
+	for _, want := range []string{
+		"fd_batch_active_jobs 2",
+		`fd_batch_jobs_total{status="in_progress"} 1`,
+		`fd_batch_jobs_total{status="completed"} 1`,
+		`fd_batch_chunks_total{result="success",runner="local"} 1`,
+		`fd_batch_chunks_total{result="success",runner="external"} 1`,
+		"fd_batch_cache_saved_total 42",
+		`fd_batch_parity_checks_total{result="passed"} 1`,
+		`fd_batch_parity_checks_total{result="failed"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics output missing %q:\n%s", want, body)
+		}
+	}
+	active = 0
+	body = serveMetricsRequest(r, http.MethodGet, "/metrics", "").Body.String()
+	if !strings.Contains(body, "fd_batch_active_jobs 0") {
+		t.Fatalf("expected fd_batch_active_jobs 0 after update:\n%s", body)
+	}
+}
