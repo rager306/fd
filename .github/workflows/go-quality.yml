@@ -71,6 +71,11 @@ jobs:
         # M043 S01/S02: this step now runs 18 linters (M040 baseline 7 +
         # Tier 1 5 + Tier 2 6). All in fail mode. See .golangci.yml.
 
+      - name: Run Python tooling unit tests
+        run: |
+          python3 -m unittest discover -s tools/burst -p 'test_*.py' -v
+          python3 -m unittest discover -s tools/model_ab -p 'test_*.py' -v
+
       - name: Run govulncheck
         working-directory: api
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -tags=go_json ./...

@@ -5,6 +5,8 @@
 **fd current version**: observed 2026-06-13 at `http://127.0.0.1:8000` (local dev).
 **fd upstream repo**: separate from daily-archive; not modified by daily-archive code.
 
+> **Status note (current contract):** This document is the original M062 baseline requirements specification. The live authoritative API contract—including `GET /help`, optional `/v1/queue*`, and optional persistent Batch API (`/v1/files*`, `/v1/batches*`)—is maintained in [docs/same-host-embedding-service-contract.md](./same-host-embedding-service-contract.md) and served dynamically by `GET /openapi.json` and `GET /help`.
+
 ---
 
 ## 0. Контекст
@@ -343,8 +345,8 @@ fd_model_loaded 1
 - 401 если отсутствует/wrong.
 
 **R-P1-9**: CORS headers (для web clients)
-- `Access-Control-Allow-Origin: *` (или из config)
-- `Access-Control-Allow-Methods: GET, POST, OPTIONS`
+- `Access-Control-Allow-Origin: *` (или из config `FD_CORS_ORIGINS`)
+- `Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS`
 - `Access-Control-Allow-Headers: Content-Type, Authorization, X-Request-Id`
 
 ### 2.7 P2 — nice-to-have (COULD ADD)
@@ -382,24 +384,29 @@ fd_model_loaded 1
 |---|---|---|---|---|
 | 400 | `input_required` | `invalid_request_error` | `input` field missing | `input is required` |
 | 413 | `input_too_long` | `invalid_request_error` | backend tokenizer reports input[i] > 8192 tokens | `input exceeds model max length 8192 tokens` |
-| 400 | `batch_too_large` | `invalid_request_error` | `len(input)` > 32 | `batch size {N} exceeds max 32; split into smaller batches` |
+| 413 | `batch_too_large` | `invalid_request_error` | `len(input)` > max batch cap (`128` on `/v1/embeddings`, `FD_BATCH_MAX_REQUESTS` on `/v1/batches`) | `batch size {N} exceeds max {MAX}; split into smaller batches` |
 | 400 | `dimensions_invalid` | `invalid_request_error` | `dimensions` not 512/1024 | `dimensions must be 1024 or 512, got {N}` |
-| 400 | `dimensions_required` | `invalid_request_error` | `dimensions` missing AND required | `dimensions is required` |
+| 400 | `encoding_format_invalid` | `invalid_request_error` | `encoding_format` not `float`/`base64` | `encoding_format must be "float" or "base64"` |
+| 400 | `priority_invalid` | `invalid_request_error` | `priority` not `low`/`normal`/`high` | `priority must be "low", "normal", or "high"` |
 | 400 | `invalid_json` | `invalid_request_error` | body malformed | `invalid JSON: {parser_error}` |
-| 401 | `unauthorized` | `authentication_error` | `Authorization` missing/wrong (если R-P1-8) | `missing or invalid API key` |
-| 404 | `not_found` | `not_found_error` | unknown path | `path {path} not found` |
-| 405 | `method_not_allowed` | (no error envelope) | wrong HTTP method | (HTTP status only, no body) |
-| 413 | `payload_too_large` | `invalid_request_error` | body size > MAX_BODY_SIZE (e.g., 10MB) | `request body {N} bytes exceeds max {MAX_BODY_SIZE} bytes` |
+| 401 | `unauthorized` | `authentication_error` | `Authorization` missing/wrong (fail-closed) | `missing or invalid API key` |
+| 404 | `not_found` | `not_found_error` | unknown path or resource ID | `path {path} not found` |
+| 405 | `method_not_allowed` | `invalid_request_error` | wrong HTTP method | `method not allowed` |
+| 409 | `conflict` | `invalid_request_error` | active-batch file deletion or invalid batch state transition | `batch resource conflict` |
+| 413 | `payload_too_large` | `invalid_request_error` | body/stream size > configured limit | `request body exceeds max {MAX_BODY_SIZE} bytes` |
+| 422 | `parity_mismatch` | `invalid_request_error` | external GPU vectors failed Golden-Vector Parity Gate on `/v1/batches/{id}/ingest` | `golden-vector parity gate rejected ingest (...)` |
 | 429 | `rate_limit_exceeded` | `rate_limit_error` | rate limit hit | `rate limit exceeded; retry after {seconds}s` |
 | 500 | `internal_error` | `internal_error` | unexpected server bug | `internal server error; request_id={X-Request-Id}` |
 | 503 | `model_not_loaded` | `overloaded_error` | model not loaded yet | `model not loaded; retry after {seconds}s` |
 | 503 | `model_overloaded` | `overloaded_error` | model overloaded | `model overloaded; retry after {seconds}s` |
 | 503 | `shutting_down` | `overloaded_error` | SIGTERM received | `service shutting down; retry after {seconds}s` |
-| 504 | `request_timeout` | `overloaded_error` | inference > REQUEST_TIMEOUT | `request timed out after {seconds}s` |
+| 504 | `request_timeout` | `timeout_error` | upstream TEI call or handler deadline exceeded (`Retry-After: 5`) | `request timed out after {seconds}s` |
 
 ---
 
-## 4. OpenAPI 3.1 spec (sketch)
+## 4. OpenAPI 3.1 spec (baseline sketch)
+
+> The complete live OpenAPI 3.1 schema (including `/help`, `/v1/queue*`, `/v1/files*`, `/v1/batches*`, and typed health/error schemas) lives in [`api/openapi/openapi.json`](../api/openapi/openapi.json) and is served at `GET /openapi.json`.
 
 ```yaml
 openapi: 3.1.0
@@ -470,7 +477,7 @@ paths:
                 input:
                   type: array
                   minItems: 1
-                  maxItems: 32
+                  maxItems: 128
                   items:
                     type: string
                 dimensions:
@@ -634,7 +641,7 @@ Caller: retries with backoff
 **F-3: Request timeout (long inference)**
 ```
 Server: inference > REQUEST_TIMEOUT
-Server: cancel inference, return 504, code=request_timeout, Retry-After: 1
+Server: cancel inference, return 504, code=request_timeout, type=timeout_error, Retry-After: 5
 ```
 
 **F-4: Cache miss, then hit**

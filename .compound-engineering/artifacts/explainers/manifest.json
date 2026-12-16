@@ -1,0 +1,40 @@
+{
+  "schema": "repo-analyze.manifest/v1",
+  "latest_review_id": "review-16-12-2026",
+  "latest_date": "2026-12-16",
+  "latest_sha": "3a2380e",
+  "latest_md": "review-16-12-2026.md",
+  "latest_jsonl": "review-16-12-2026.jsonl",
+  "reviews": [
+    {
+      "review_id": "review-09-12-2026",
+      "date": "2026-12-09",
+      "dd_mm_yyyy": "09-12-2026",
+      "head_sha": "a3da559",
+      "branch": "master",
+      "focus": "full",
+      "score_total": 18,
+      "score_max": 24,
+      "p0_open": 2,
+      "p1_open": 5,
+      "md_path": "review-09-12-2026.md",
+      "jsonl_path": "review-09-12-2026.jsonl",
+      "prev_review_id": null
+    },
+    {
+      "review_id": "review-16-12-2026",
+      "date": "2026-12-16",
+      "dd_mm_yyyy": "16-12-2026",
+      "head_sha": "3a2380e",
+      "branch": "master",
+      "focus": "full",
+      "score_total": 21,
+      "score_max": 24,
+      "p0_open": 0,
+      "p1_open": 4,
+      "md_path": "review-16-12-2026.md",
+      "jsonl_path": "review-16-12-2026.jsonl",
+      "prev_review_id": "review-09-12-2026"
+    }
+  ]
+}

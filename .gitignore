@@ -71,6 +71,9 @@ coverage/
 .cache/
 tmp/
 
-# Compound Engineering local config
-.compound-engineering/
+# Compound Engineering local config & handoffs (keep longitudinal explainers tracked)
+.compound-engineering/*
+!.compound-engineering/artifacts/
+.compound-engineering/artifacts/*
+!.compound-engineering/artifacts/explainers/
 .context/compound-engineering/

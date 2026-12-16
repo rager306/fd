@@ -405,13 +405,14 @@ The `api` container is a minimal shell-less non-root `FROM scratch` image (`USER
 The module lives in `api/` and declares `go 1.26.12`; CI reads the toolchain from `api/go.mod`. Run the full local CI gate from the repository root with `make check`:
 
 ```bash
-make check          # fmt, vet, vet-integration, lint (18 linters), test (-short -race), vuln
+make check          # fmt, vet, vet-integration, lint (18 linters), test (-short -race), test-python, vuln
 make test-full      # full Go test suite (-race -count=1 -tags=go_json)
+make test-python    # offline Python unit tests (tools/burst, tools/model_ab)
 make bench          # Go benchmarks under api/ (-benchmem -count=3)
 make docker-build   # build the production scratch fd-api image
 ```
 
-Individual targets (`make fmt`, `make fmt-fix`, `make vet`, `make vet-integration`, `make lint`, `make test`, `make vuln`) mirror `.github/workflows/go-quality.yml` using `-tags=go_json`, `golangci-lint@v2.12.2` with `.golangci.yml`, and `govulncheck@v1.10.0`. Use `-race` for changes that touch `cache`, `embed` (the coalescer), `lifecycle`, or `queue`. TEI on CPU can take minutes for the first load, so do not restart the API repeatedly during that window.
+Individual targets (`make fmt`, `make fmt-fix`, `make vet`, `make vet-integration`, `make lint`, `make test`, `make test-python`, `make vuln`) mirror `.github/workflows/go-quality.yml` using `-tags=go_json`, `golangci-lint@v2.12.2` with `.golangci.yml`, and `govulncheck@v1.10.0`. Use `-race` for changes that touch `cache`, `embed` (the coalescer), `lifecycle`, or `queue`. TEI on CPU can take minutes for the first load, so do not restart the API repeatedly during that window.
 
 Run black-box integration and contract checks against a running local stack:
 
@@ -425,7 +426,7 @@ Without `FD_INTEGRATION_API_KEY`, the Go integration suite checks public diagnos
 
 ### CI and review
 
-- `Go Quality` runs on every pull request to `master` and on pushes to `master`. Its job `Go tests and lint` is a required check: `gofmt` on `api` and `tests/integration`, `go test -tags=go_json ./... -short -race -count=1`, `go vet -tags=go_json`, `tests/integration` vet and compile check, `golangci-lint@v2.12.2` (`--build-tags=go_json`), and `govulncheck@v1.10.0 -tags=go_json`. There are no path filters, so a documentation-only PR still reports the check.
+- `Go Quality` runs on every pull request to `master` and on pushes to `master`. Its job `Go tests and lint` is a required check: `gofmt` on `api` and `tests/integration`, `go test -tags=go_json ./... -short -race -count=1`, `go vet -tags=go_json`, `tests/integration` vet and compile check, `golangci-lint@v2.12.2` (`--build-tags=go_json`), offline Python unit tests (`tools/burst`, `tools/model_ab`), and `govulncheck@v1.10.0 -tags=go_json`. There are no path filters, so a documentation-only PR still reports the check.
 - `Release notes` runs on a `v*` tag and generates the GitHub release notes with `cliff.toml`; `CHANGELOG.md` stays authoritative.
 - CodeRabbit is configured in `.coderabbit.yaml` and checks diffs against `CODING_STANDARDS.md`, `REVIEW.md`, and `AGENTS.md`. Comment `@coderabbitai review` on a pull request to request a review if automatic review is skipped.
 
@@ -506,7 +507,7 @@ Only `api/` is compiled into the service. Everything else is tooling, documentat
 
 ## Contributing
 
-Read [CONTRIBUTING.md](./CONTRIBUTING.md) before opening a pull request. One logical change per PR; `make check` (`gofmt`, `go vet -tags=go_json`, `tests/integration` vet/compile, `golangci-lint@v2.12.2`, `go test -tags=go_json ./... -short -race -count=1`, and `govulncheck@v1.10.0`) must be clean; user-visible changes need a `CHANGELOG.md` entry under `[Unreleased]`; new configuration must be documented here and in `.env.example`. The [issue chooser](https://github.com/rager306/fd/issues/new/choose) has forms for bugs and feature requests.
+Read [CONTRIBUTING.md](./CONTRIBUTING.md) before opening a pull request. One logical change per PR; `make check` (`gofmt`, `go vet -tags=go_json`, `tests/integration` vet/compile, `golangci-lint@v2.12.2`, `go test -tags=go_json ./... -short -race -count=1`, `test-python`, and `govulncheck@v1.10.0`) must be clean; user-visible changes need a `CHANGELOG.md` entry under `[Unreleased]`; new configuration must be documented here and in `.env.example`. The [issue chooser](https://github.com/rager306/fd/issues/new/choose) has forms for bugs and feature requests.
 
 ## Security
 
