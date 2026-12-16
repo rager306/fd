@@ -16,8 +16,8 @@ Use **GitNexus** (`gitnexus` CLI/MCP, store in `.gitnexus/`, kept out of git by 
 | Caller / blast-radius check | `node .gitnexus/run.cjs impact <symbol>` (confirm with `git grep -n <symbol>`) |
 | Symbol context | `node .gitnexus/run.cjs context <symbol>` |
 | Pre-commit change analysis | `node .gitnexus/run.cjs detect_changes` |
-| Single-command local CI gate | `make check` (`fmt`, `vet`, `lint`, `test`, `vuln` with `-tags=go_json`) |
-| Individual gates | `make fmt`, `make vet`, `make lint`, `make test`, `make test-full`, `make vuln` |
+| Single-command local CI gate | `make check` (`fmt`, `vet`, `vet-integration`, `lint`, `test`, `test-python`, `vuln` with `-tags=go_json`) |
+| Individual gates | `make fmt`, `make vet`, `make vet-integration`, `make lint`, `make test`, `make test-full`, `make test-python`, `make vuln` |
 | Benchmarks / slim image build | `make bench`, `make docker-build` |
 
 ## Always Do
@@ -37,7 +37,8 @@ Use **GitNexus** (`gitnexus` CLI/MCP, store in `.gitnexus/`, kept out of git by 
 
 ## Workflow and Knowledge Notes
 
-- `docs/solutions/` — documented solutions to past problems (bugs, best practices, workflow patterns), organized by category with YAML frontmatter (`module`, `tags`, `problem_type`); relevant when implementing or debugging in a documented area.
+- `docs/solutions/` — created on demand when `ce-compound` records a verified solution note (YAML frontmatter `module`, `tags`, `problem_type`); check it if present when implementing or debugging in a documented area.
+- `.compound-engineering/artifacts/explainers/` — tracked longitudinal repository audit reports (`review-DD-MM-YYYY.md`/`.jsonl` and `manifest.json`).
 - `CODING_STANDARDS.md` — rules for code defect classes in this repository; read before writing or reviewing code, and update when a change establishes or retires a rule.
 - `REVIEW.md` — review policy and required evidence for this repository; read before reviewing code, and update when review expectations change.
 - After a solved, verified problem, automatically invoke the `ce-compound` skill with `mode:non-interactive` at the completion checkpoint when the work corrected a wrong belief about how something behaves: an approach that failed, a review finding that exposed a real defect, or an assumption, document, or first diagnosis that turned out wrong. A naming, style, or preference change does not count. Work that went as first planned does not need it. Do not judge whether the lesson deserves a document: `ce-compound` decides whether it qualifies and what holds it (a test, a lint rule, a coding standard, or a learning), and writes nothing when nothing qualifies. Capture at the checkpoint so what it writes can ship in the PR that produced it, and only where the repository treats captured learnings as tracked, committed knowledge.

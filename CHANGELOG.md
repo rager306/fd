@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Changed
 
+- Synced consumer contracts (`docs/same-host-embedding-service-contract.md`, `docs/fd-v2.md`) and OpenAPI 3.1 (`api/openapi/openapi.json` + `TestOpenAPIBatchRoutesDocumentServerAndConflictErrors`) to cover `/help`, persistent `/v1/files*` & `/v1/batches*`, `409`/`422`/`500` error responses, and `DELETE` CORS; wired offline Python unit tests (`tools/burst`, `tools/model_ab`) into `Makefile` (`make test-python` / `make check`) and `.github/workflows/go-quality.yml`; and unignored `.compound-engineering/artifacts/explainers/` in `.gitignore` for longitudinal audit tracking.
 - **Zero-allocation stack base64 encoding, batched L2-to-L1 backfill, OpenAPI/CI parity, and expanded live E2E.**
   - `embed.EncodeEmbedding` now encodes `<=1024`-d float32 vectors through stack-allocated raw/base64 buffers instead of allocating intermediate byte slices, cutting per-vector allocations from `3 → 1` (`-62.5%` bytes/op).
   - `TieredCache.backfillFromL2` now populates L1 in one batched `LocalCache.SetMany` call instead of per-key `Set` loops, and `getSingleIfPresent` uses `ValkeyCache.getByDigest` (`GET`) instead of a single-key `MGET`.

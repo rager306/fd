@@ -242,3 +242,44 @@ func TestHelpEndpointCoversAllLiveRoutesAndAuth(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenAPIBatchRoutesDocumentServerAndConflictErrors(t *testing.T) {
+	specOps := collectOpenAPIOps(t, openapi.Spec())
+	conflictOps := map[string]bool{
+		"DELETE /v1/files/{id}":        true,
+		"POST /v1/batches":             true,
+		"POST /v1/batches/{id}/cancel": true,
+		"GET /v1/batches/{id}/misses":  true,
+		"POST /v1/batches/{id}/ingest": true,
+	}
+
+	batchOpCount := 0
+	for key, op := range specOps {
+		if !strings.Contains(key, " /v1/files") && !strings.Contains(key, " /v1/batches") {
+			continue
+		}
+		batchOpCount++
+		responses, ok := op["responses"].(map[string]any)
+		if !ok {
+			t.Fatalf("operation %q missing responses object", key)
+		}
+		for _, code := range []string{"401", "429", "500"} {
+			if _, has := responses[code]; !has {
+				t.Errorf("operation %q must document %s error response in openapi.json", key, code)
+			}
+		}
+		if conflictOps[key] {
+			if _, has := responses["409"]; !has {
+				t.Errorf("operation %q must document 409 conflict response in openapi.json", key)
+			}
+		}
+		if key == "POST /v1/batches/{id}/ingest" {
+			if _, has := responses["422"]; !has {
+				t.Errorf("operation %q must document 422 parity_mismatch response in openapi.json", key)
+			}
+		}
+	}
+	if batchOpCount < 10 {
+		t.Fatalf("expected at least 10 batch/file operations in openapi.json, got %d", batchOpCount)
+	}
+}

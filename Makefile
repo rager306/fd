@@ -1,15 +1,16 @@
 GO ?= go
+PYTHON ?= python3
 GO_TAGS ?= go_json
 GOLANGCI_LINT_VERSION ?= v2.12.2
 GOLANGCI_LINT ?= $(if $(shell golangci-lint version 2>/dev/null | grep -F "$(patsubst v%,%,$(GOLANGCI_LINT_VERSION))"),golangci-lint,$(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION))
 GOVULNCHECK_VERSION ?= v1.10.0
 GOVULNCHECK ?= $(if $(shell command -v govulncheck 2>/dev/null),govulncheck,$(GO) run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION))
 
-.PHONY: help fmt fmt-fix vet vet-integration lint test test-full vuln check bench docker-build
+.PHONY: help fmt fmt-fix vet vet-integration lint test test-full test-python vuln check bench docker-build
 
 help:
 	@echo "Targets:"
-	@echo "  make check        Run all local CI gates (fmt, vet, lint, test, vuln)"
+	@echo "  make check        Run all local CI gates (fmt, vet, lint, test, test-python, vuln)"
 	@echo "  make fmt          Verify Go formatting without modifying files"
 	@echo "  make fmt-fix      Format Go files under api/ in place"
 	@echo "  make vet              Run go vet -tags=$(GO_TAGS)"
@@ -17,6 +18,7 @@ help:
 	@echo "  make lint         Run golangci-lint v2 with --build-tags=$(GO_TAGS)"
 	@echo "  make test         Run unit tests (-short -race -count=1 -tags=$(GO_TAGS))"
 	@echo "  make test-full    Run full Go test suite (-race -count=1 -tags=$(GO_TAGS))"
+	@echo "  make test-python  Run offline Python unit tests (tools/burst, tools/model_ab)"
 	@echo "  make vuln         Run govulncheck -tags=$(GO_TAGS)"
 	@echo "  make bench        Run Go benchmarks under api/ (-count=3)"
 	@echo "  make docker-build Build the production fd-api Docker image"
@@ -47,10 +49,14 @@ test:
 test-full:
 	cd api && $(GO) test -tags=$(GO_TAGS) ./... -race -count=1
 
+test-python:
+	$(PYTHON) -m unittest discover -s tools/burst -p 'test_*.py' -v
+	$(PYTHON) -m unittest discover -s tools/model_ab -p 'test_*.py' -v
+
 vuln:
 	cd api && $(GOVULNCHECK) -tags=$(GO_TAGS) ./...
 
-check: fmt vet vet-integration lint test vuln
+check: fmt vet vet-integration lint test test-python vuln
 
 bench:
 	cd api && $(GO) test -tags=$(GO_TAGS) -run='^$$' -bench='.' -benchmem -count=3 ./...
