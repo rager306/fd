@@ -294,3 +294,27 @@ func TestStoreWALQuotaReloadSweepAndTerminalReject(t *testing.T) {
 		t.Fatalf("AppendVectors on expired batch err = %v, want ErrInvalidState", err)
 	}
 }
+
+func TestStoreReserveStorageBytesEnforcesQuotaAndReleases(t *testing.T) {
+	store, err := NewStoreWithQuota(t.TempDir(), time.Hour, 100)
+	if err != nil {
+		t.Fatalf("NewStoreWithQuota: %v", err)
+	}
+	if err := store.ReserveStorageBytes(60); err != nil {
+		t.Fatalf("ReserveStorageBytes(60): %v", err)
+	}
+	if err := store.ReserveStorageBytes(50); !errors.Is(err, ErrStorageQuotaExceeded) {
+		t.Fatalf("ReserveStorageBytes(50) with 40 available err = %v, want ErrStorageQuotaExceeded", err)
+	}
+	if got := store.UsedStorageBytes(); got != 60 {
+		t.Fatalf("UsedStorageBytes after rejected reserve = %d, want 60", got)
+	}
+	store.ReleaseStorageBytes(60)
+	if err := store.ReserveStorageBytes(50); err != nil {
+		t.Fatalf("ReserveStorageBytes(50) after release: %v", err)
+	}
+	store.ReleaseStorageBytes(50)
+	if got := store.UsedStorageBytes(); got != 0 {
+		t.Fatalf("UsedStorageBytes after release = %d, want 0", got)
+	}
+}

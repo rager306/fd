@@ -668,6 +668,10 @@ func (m *Manager) drainMissingChunks(batchID string, parsed *ParsedBatch, known 
 					Embedding: embed.EncodeEmbedding(chunk.Vectors[i], embed.EncodingFormatBase64),
 				}
 			}
+			// Hold the per-batch lock so an external ingest's WAL rollback cannot
+			// truncate this chunk's checkpoint after it was appended.
+			unlock := m.lockBatch(batchID)
+			defer unlock()
 			return m.store.AppendVectors(batchID, recs)
 		},
 		OnChunkResolved: func(chunk embedkit.Chunk) {

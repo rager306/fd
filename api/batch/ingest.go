@@ -21,12 +21,13 @@ const ingestWindowSize = 128
 // parity-gate contract (nothing is persisted before every canary passes)
 // without retaining the request window's vectors in memory.
 type ingestSpool struct {
-	f      *os.File
-	bw     *bufio.Writer
-	enc    *json.Encoder
-	n      int
-	est    int64 // bytes Store.AppendVectors will charge for the spooled records
-	maxEst int64 // spool budget from the remaining WAL quota; negative means unlimited
+	f        *os.File
+	bw       *bufio.Writer
+	enc      *json.Encoder
+	store    *Store
+	n        int
+	est      int64 // bytes Store.AppendVectors will charge for the spooled records
+	reserved int64 // bytes currently reserved against the global storage quota
 }
 
 func newIngestSpool(store *Store) (*ingestSpool, error) {
@@ -34,24 +35,23 @@ func newIngestSpool(store *Store) (*ingestSpool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create ingest spool: %w", err)
 	}
-	spool := &ingestSpool{f: f, bw: bufio.NewWriterSize(f, 64<<10), maxEst: -1}
+	spool := &ingestSpool{f: f, bw: bufio.NewWriterSize(f, 64<<10), store: store}
 	spool.enc = json.NewEncoder(spool.bw)
-	if store.MaxStorageBytes() > 0 {
-		spool.maxEst = store.RemainingVectorWALBytes()
-	}
 	return spool, nil
 }
 
 func (s *ingestSpool) append(rec VectorCheckpoint) error {
 	recEst := int64(len(rec.Digest)+len(rec.Embedding)) + vectorWALRecordOverhead
-	if s.maxEst >= 0 && s.est+recEst > s.maxEst {
-		return fmt.Errorf("%w: ingest stream exceeds the %d byte spool budget", ErrStorageQuotaExceeded, s.maxEst)
+	if err := s.store.ReserveStorageBytes(recEst); err != nil {
+		return fmt.Errorf("ingest spool: %w", err)
 	}
 	if err := s.enc.Encode(rec); err != nil {
+		s.store.ReleaseStorageBytes(recEst)
 		return fmt.Errorf("spool ingest record: %w", err)
 	}
 	s.n++
 	s.est += recEst
+	s.reserved += recEst
 	return nil
 }
 
@@ -76,6 +76,10 @@ func (s *ingestSpool) cleanup() {
 	_ = s.f.Close()
 	_ = os.Remove(name)
 	s.f = nil
+	if s.reserved > 0 {
+		s.store.ReleaseStorageBytes(s.reserved)
+		s.reserved = 0
+	}
 }
 
 // decodeIngestToSpool validates every JSONL record, collects the canary vectors

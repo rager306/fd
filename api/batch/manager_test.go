@@ -632,8 +632,14 @@ func TestManagerIngestReplayRollsBackFailedWindow(t *testing.T) {
 	if err != nil || len(digests) != 0 {
 		t.Fatalf("failed replay left %d WAL records (err=%v), want rollback", len(digests), err)
 	}
+	// Rollback must release the written WAL bytes; only the still-open spool's
+	// reservation remains until cleanup removes it.
+	if used := store.UsedStorageBytes(); used != spool.reserved {
+		t.Fatalf("failed replay accounted %d bytes, want only %d reserved for the spool", used, spool.reserved)
+	}
+	spool.cleanup()
 	if used := store.UsedStorageBytes(); used != 0 {
-		t.Fatalf("failed replay left %d accounted bytes, want 0", used)
+		t.Fatalf("failed replay left %d accounted bytes after spool cleanup, want 0", used)
 	}
 }
 
@@ -735,7 +741,7 @@ func TestManagerIngestZeroRemainingQuotaRejectedWhileSpooling(t *testing.T) {
 	if !errors.Is(err, ErrStorageQuotaExceeded) {
 		t.Fatalf("zero-budget ingest err = %v, want ErrStorageQuotaExceeded", err)
 	}
-	if !strings.Contains(err.Error(), "spool budget") {
+	if !strings.Contains(err.Error(), "ingest spool") {
 		t.Fatalf("zero-budget ingest err = %v, want rejection while spooling rather than at replay", err)
 	}
 	digests, err := store.LoadVectorDigests(b.ID)
@@ -743,6 +749,97 @@ func TestManagerIngestZeroRemainingQuotaRejectedWhileSpooling(t *testing.T) {
 		t.Fatalf("zero-budget ingest wrote %d WAL records (err=%v), want none", len(digests), err)
 	}
 	assertNoIngestSpoolFiles(t, store)
+}
+
+func TestIngestSpoolReservesSharedQuotaAndReleasesOnCleanup(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStoreWithQuota(dir, time.Hour, 5<<10)
+	if err != nil {
+		t.Fatalf("NewStoreWithQuota: %v", err)
+	}
+	base := store.UsedStorageBytes()
+	rec := VectorCheckpoint{Digest: "d1", Embedding: strings.Repeat("A", 3<<10)}
+
+	first, err := newIngestSpool(store)
+	if err != nil {
+		t.Fatalf("newIngestSpool(first): %v", err)
+	}
+	if err := first.append(rec); err != nil {
+		t.Fatalf("first.append: %v", err)
+	}
+	if got := store.UsedStorageBytes(); got <= base {
+		t.Fatalf("spooled record did not reserve quota: base=%d used=%d", base, got)
+	}
+
+	// A concurrent ingest for another batch must see the reserved bytes and be
+	// rejected during spooling instead of overcommitting the shared quota.
+	second, err := newIngestSpool(store)
+	if err != nil {
+		first.cleanup()
+		t.Fatalf("newIngestSpool(second): %v", err)
+	}
+	if err := second.append(rec); !errors.Is(err, ErrStorageQuotaExceeded) {
+		first.cleanup()
+		second.cleanup()
+		t.Fatalf("second.append err = %v, want ErrStorageQuotaExceeded", err)
+	}
+	second.cleanup()
+	first.cleanup()
+	if got := store.UsedStorageBytes(); got != base {
+		t.Fatalf("UsedStorageBytes after spool cleanup = %d, want %d", got, base)
+	}
+	assertNoIngestSpoolFiles(t, store)
+}
+
+func TestLocalCheckpointSerializesWithBatchLock(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	// LocalWorkerEnabled permits ExecutionLocal batches; Start is not called so
+	// the test drives the drain directly under a held batch lock.
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: true}, store, emb, nil, nil, func() int { return 4 }, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	b := mustUploadAndCreate(t, mgr, "local-lock.jsonl",
+		`{"custom_id":"c1","method":"POST","url":"/v1/embeddings","body":{"input":"lock-one"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionLocal})
+	parsed, err := mgr.parseStoredInput(b.InputFileID)
+	if err != nil {
+		t.Fatalf("parseStoredInput: %v", err)
+	}
+
+	// Hold the per-batch lock as IngestVectors does across its WAL baseline and
+	// rollback; a local checkpoint append must wait instead of racing it.
+	unlock := mgr.lockBatch(b.ID)
+	done := make(chan bool, 1)
+	go func() { done <- mgr.drainMissingChunks(b.ID, parsed, map[string]struct{}{}) }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for emb.callCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if emb.callCount() == 0 {
+		unlock()
+		t.Fatal("embedder was never called")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if digests, err := store.LoadVectorDigests(b.ID); err != nil || len(digests) != 0 {
+		unlock()
+		t.Fatalf("local checkpoint appended while batch lock held: %d records (err=%v)", len(digests), err)
+	}
+	unlock()
+
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("drainMissingChunks returned false")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("drainMissingChunks did not finish after lock release")
+	}
+	if digests, err := store.LoadVectorDigests(b.ID); err != nil || len(digests) == 0 {
+		t.Fatalf("local checkpoint missing after lock release: %d records (err=%v)", len(digests), err)
+	}
 }
 
 func TestManagerLazyWALMaterializationAcrossWindowsWithoutCache(t *testing.T) {

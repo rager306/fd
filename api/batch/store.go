@@ -118,6 +118,36 @@ func (s *Store) RemainingVectorWALBytes() int64 {
 	return s.remainingQuotaLocked()
 }
 
+// ReserveStorageBytes atomically charges n bytes against the global storage
+// quota for a temporary buffer that is not tracked as a stored file, such as
+// an in-flight ingest spool. It returns ErrStorageQuotaExceeded when the
+// reservation would exceed the quota; callers must release the charge via
+// ReleaseStorageBytes when the buffer is removed.
+func (s *Store) ReserveStorageBytes(n int64) error {
+	if n <= 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.maxStorageBytes > 0 {
+		if available := max(s.maxStorageBytes-s.usedBytes, 0); n > available {
+			return fmt.Errorf("%w: %d bytes requested, %d available", ErrStorageQuotaExceeded, n, available)
+		}
+	}
+	s.usedBytes += n
+	return nil
+}
+
+// ReleaseStorageBytes returns bytes previously charged by ReserveStorageBytes.
+func (s *Store) ReleaseStorageBytes(n int64) {
+	if n <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.usedBytes = max(s.usedBytes-n, 0)
+}
+
 // RemainingStorageForBatch returns the byte budget available for materializing
 // output/error files for batchID, crediting back batchID's WAL bytes because
 // the WAL is deleted immediately upon completion. Returns 0 when no quota is set.
