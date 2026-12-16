@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -29,26 +30,40 @@ const (
 // files, batch job metadata, and per-digest vector checkpoints using atomic
 // POSIX temp+fsync+rename writes (zero CGO, zero external dependencies).
 type Store struct {
-	rootDir    string
-	filesDir   string
-	batchesDir string
-	retention  time.Duration
-	now        func() time.Time
+	rootDir         string
+	filesDir        string
+	batchesDir      string
+	retention       time.Duration
+	maxStorageBytes int64
+	now             func() time.Time
 
-	mu      sync.RWMutex
-	files   map[string]*FileObject
-	batches map[string]*Job
+	mu        sync.RWMutex
+	files     map[string]*FileObject
+	batches   map[string]*Job
+	walBytes  map[string]int64
+	usedBytes int64
 }
 
-// NewStore opens or initializes a persistent batch store under rootDir,
-// cleans stray temp files, and loads existing file and batch metadata.
+// NewStore opens or initializes a persistent batch store under rootDir with
+// DefaultMaxStorageBytes global quota, cleans stray temp files, and loads
+// existing file and batch metadata.
 func NewStore(rootDir string, retention time.Duration) (*Store, error) {
+	return NewStoreWithQuota(rootDir, retention, DefaultMaxStorageBytes)
+}
+
+// NewStoreWithQuota opens or initializes a persistent batch store under rootDir
+// enforcing maxStorageBytes across stored files and vector WALs (<=0 uses
+// DefaultMaxStorageBytes).
+func NewStoreWithQuota(rootDir string, retention time.Duration, maxStorageBytes int64) (*Store, error) {
 	cleanRoot := filepath.Clean(strings.TrimSpace(rootDir))
 	if cleanRoot == "" || cleanRoot == "." {
 		return nil, fmt.Errorf("batch storage directory is required")
 	}
 	if retention <= 0 {
 		retention = DefaultRetention
+	}
+	if maxStorageBytes <= 0 {
+		maxStorageBytes = DefaultMaxStorageBytes
 	}
 	filesDir := filepath.Join(cleanRoot, "files")
 	batchesDir := filepath.Join(cleanRoot, "batches")
@@ -59,18 +74,53 @@ func NewStore(rootDir string, retention time.Duration) (*Store, error) {
 	}
 
 	s := &Store{
-		rootDir:    cleanRoot,
-		filesDir:   filesDir,
-		batchesDir: batchesDir,
-		retention:  retention,
-		now:        time.Now,
-		files:      make(map[string]*FileObject),
-		batches:    make(map[string]*Job),
+		rootDir:         cleanRoot,
+		filesDir:        filesDir,
+		batchesDir:      batchesDir,
+		retention:       retention,
+		maxStorageBytes: maxStorageBytes,
+		now:             time.Now,
+		files:           make(map[string]*FileObject),
+		batches:         make(map[string]*Job),
+		walBytes:        make(map[string]int64),
 	}
 	if err := s.loadAll(); err != nil {
 		return nil, err
 	}
 	return s, nil
+}
+
+// UsedStorageBytes returns the tracked byte footprint of stored files and WALs.
+func (s *Store) UsedStorageBytes() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.usedBytes
+}
+
+// MaxStorageBytes returns the configured global storage quota in bytes.
+func (s *Store) MaxStorageBytes() int64 {
+	return s.maxStorageBytes
+}
+
+func (s *Store) remainingQuotaLocked() int64 {
+	if s.maxStorageBytes <= 0 {
+		return 0
+	}
+	return max(s.maxStorageBytes-s.usedBytes, 0)
+}
+
+// RemainingStorageForBatch returns the byte budget available for materializing
+// output/error files for batchID, crediting back batchID's WAL bytes because
+// the WAL is deleted immediately upon completion. Returns 0 when no quota is set.
+func (s *Store) RemainingStorageForBatch(batchID string) int64 {
+	if s.maxStorageBytes <= 0 {
+		return 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	credit := s.walBytes[batchID]
+	usedAfterWAL := max(s.usedBytes-credit, 0)
+	return max(s.maxStorageBytes-usedAfterWAL, 0)
 }
 
 // GenerateID creates a cryptographically random resource ID with the given prefix.
@@ -141,8 +191,24 @@ func (s *Store) SaveFile(filename, purpose string, r io.Reader, maxBytes int64) 
 		return nil, err
 	}
 
+	effectiveLimit := maxBytes
+	limitErr := ErrFileTooLarge
+	if s.maxStorageBytes > 0 {
+		s.mu.RLock()
+		rem := s.remainingQuotaLocked()
+		used := s.usedBytes
+		s.mu.RUnlock()
+		if rem <= 0 {
+			return nil, fmt.Errorf("%w: %d / %d bytes used", ErrStorageQuotaExceeded, used, s.maxStorageBytes)
+		}
+		if rem < effectiveLimit {
+			effectiveLimit = rem
+			limitErr = ErrStorageQuotaExceeded
+		}
+	}
+
 	contentPath := s.fileContentPath(id)
-	written, err := streamToFileAtomic(contentPath, r, maxBytes)
+	written, err := streamToFileAtomic(contentPath, r, effectiveLimit, limitErr)
 	if err != nil {
 		return nil, err
 	}
@@ -158,13 +224,21 @@ func (s *Store) SaveFile(filename, purpose string, r io.Reader, maxBytes int64) 
 		Purpose:   purpose,
 		Status:    "processed",
 	}
+
+	s.mu.Lock()
+	if s.maxStorageBytes > 0 && written > max(s.maxStorageBytes-s.usedBytes, 0) {
+		used := s.usedBytes
+		s.mu.Unlock()
+		_ = os.Remove(contentPath)
+		return nil, fmt.Errorf("%w: %d + %d exceeds %d bytes", ErrStorageQuotaExceeded, used, written, s.maxStorageBytes)
+	}
 	if err := writeJSONAtomic(s.fileMetaPath(id), obj); err != nil {
+		s.mu.Unlock()
 		_ = os.Remove(contentPath)
 		return nil, err
 	}
-
-	s.mu.Lock()
 	s.files[id] = cloneFileObject(obj)
+	s.usedBytes += written
 	s.mu.Unlock()
 	return obj, nil
 }
@@ -172,6 +246,13 @@ func (s *Store) SaveFile(filename, purpose string, r io.Reader, maxBytes int64) 
 // CreateGeneratedFile commits an already-prepared local temp file (such as a
 // batch output or error JSONL) into the file store with optional custom TTL.
 func (s *Store) CreateGeneratedFile(filename, purpose, tempPath string, ttl time.Duration) (*FileObject, error) {
+	return s.CreateGeneratedFileForBatch("", filename, purpose, tempPath, ttl)
+}
+
+// CreateGeneratedFileForBatch commits a generated file while enforcing the
+// global storage quota (crediting back batchID's WAL bytes which are removed
+// immediately upon batch completion).
+func (s *Store) CreateGeneratedFileForBatch(batchID, filename, purpose, tempPath string, ttl time.Duration) (*FileObject, error) {
 	info, err := os.Stat(tempPath)
 	if err != nil {
 		return nil, fmt.Errorf("stat generated file: %w", err)
@@ -179,10 +260,6 @@ func (s *Store) CreateGeneratedFile(filename, purpose, tempPath string, ttl time
 	id, err := GenerateID(fileIDPrefix)
 	if err != nil {
 		return nil, err
-	}
-	contentPath := s.fileContentPath(id)
-	if err := os.Rename(tempPath, contentPath); err != nil {
-		return nil, fmt.Errorf("commit generated file: %w", err)
 	}
 	if ttl <= 0 {
 		ttl = s.retention
@@ -198,12 +275,32 @@ func (s *Store) CreateGeneratedFile(filename, purpose, tempPath string, ttl time
 		Purpose:   purpose,
 		Status:    "processed",
 	}
+	contentPath := s.fileContentPath(id)
+
+	s.mu.Lock()
+	if s.maxStorageBytes > 0 {
+		credit := int64(0)
+		if batchID != "" {
+			credit = s.walBytes[batchID]
+		}
+		avail := max(s.maxStorageBytes-max(s.usedBytes-credit, 0), 0)
+		if info.Size() > avail {
+			used := s.usedBytes
+			s.mu.Unlock()
+			return nil, fmt.Errorf("%w: generated file %d bytes exceeds remaining quota (used=%d, limit=%d)", ErrStorageQuotaExceeded, info.Size(), used, s.maxStorageBytes)
+		}
+	}
+	if err := os.Rename(tempPath, contentPath); err != nil {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("commit generated file: %w", err)
+	}
 	if err := writeJSONAtomic(s.fileMetaPath(id), obj); err != nil {
+		s.mu.Unlock()
 		_ = os.Remove(contentPath)
 		return nil, err
 	}
-	s.mu.Lock()
 	s.files[id] = cloneFileObject(obj)
+	s.usedBytes += info.Size()
 	s.mu.Unlock()
 	return obj, nil
 }
@@ -268,7 +365,8 @@ func (s *Store) DeleteFile(id string) error {
 		return ErrInvalidID
 	}
 	s.mu.Lock()
-	if _, ok := s.files[id]; !ok {
+	fObj, ok := s.files[id]
+	if !ok {
 		s.mu.Unlock()
 		return ErrNotFound
 	}
@@ -279,6 +377,7 @@ func (s *Store) DeleteFile(id string) error {
 		}
 	}
 	delete(s.files, id)
+	s.usedBytes = max(s.usedBytes-fObj.Bytes, 0)
 	s.mu.Unlock()
 
 	_ = os.Remove(s.fileMetaPath(id))
@@ -428,6 +527,21 @@ func (s *Store) AppendVectors(batchID string, records []VectorCheckpoint) error 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if b, ok := s.batches[batchID]; ok && b.Status.IsTerminal() {
+		return fmt.Errorf("%w: batch is already %s", ErrInvalidState, b.Status)
+	}
+	if s.maxStorageBytes > 0 {
+		avail := max(s.maxStorageBytes-s.usedBytes, 0)
+		var estBytes int64
+		for _, rec := range records {
+			recSize := int64(len(rec.Digest)) + int64(len(rec.Embedding)) + 32
+			if recSize > avail-estBytes {
+				return fmt.Errorf("%w: wal append exceeds %d byte quota (used=%d)", ErrStorageQuotaExceeded, s.maxStorageBytes, s.usedBytes)
+			}
+			estBytes += recSize
+		}
+	}
+
 	//nolint:gosec // G304: batchID validated strictly by ValidateID above
 	f, err := os.OpenFile(s.batchVectorsPath(batchID), os.O_CREATE|os.O_RDWR, filePerm)
 	if err != nil {
@@ -451,6 +565,11 @@ func (s *Store) AppendVectors(batchID string, records []VectorCheckpoint) error 
 	}
 	if err := f.Sync(); err != nil {
 		return fmt.Errorf("sync vector wal: %w", err)
+	}
+	if info, statErr := f.Stat(); statErr == nil {
+		prev := s.walBytes[batchID]
+		s.walBytes[batchID] = info.Size()
+		s.usedBytes = max(s.usedBytes-prev+info.Size(), 0)
 	}
 	return nil
 }
@@ -479,16 +598,27 @@ func seekWALEndWithNewline(f *os.File) error {
 	return nil
 }
 
-// LoadVectors reads all previously checkpointed digest->base64 vectors for batchID.
-// A partial trailing line from an abrupt crash is ignored safely.
-func (s *Store) LoadVectors(batchID string) (map[string]string, error) {
+type walIndexRecord struct {
+	Digest    string          `json:"digest"`
+	Embedding json.RawMessage `json:"embedding"`
+}
+
+func (r walIndexRecord) hasNonEmptyEmbedding() bool {
+	// Valid base64 embedding is a JSON string longer than `""` (2 bytes).
+	return len(r.Embedding) > 2 && r.Embedding[0] == '"'
+}
+
+// LoadVectorDigests streams the batch checkpoint WAL and returns only the set
+// of checkpointed digests without retaining or unescaping base64 payloads in
+// memory. A partial trailing line from an abrupt crash is ignored safely.
+func (s *Store) LoadVectorDigests(batchID string) (map[string]struct{}, error) {
 	if !ValidateID(batchIDPrefix, batchID) {
 		return nil, ErrInvalidID
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	out := make(map[string]string)
+	out := make(map[string]struct{})
 	//nolint:gosec // G304: batchID validated strictly by ValidateID above
 	f, err := os.Open(s.batchVectorsPath(batchID))
 	if err != nil {
@@ -499,26 +629,142 @@ func (s *Store) LoadVectors(batchID string) (map[string]string, error) {
 	}
 	defer func() { _ = f.Close() }()
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+	br := bufio.NewReaderSize(f, 64<<10)
+	for {
+		raw, _, oversized, readErr := readBoundedLine(br, maxIngestLineBytes)
+		if len(raw) > 0 && !oversized {
+			trimmed := strings.TrimSpace(string(raw))
+			if trimmed != "" {
+				var rec walIndexRecord
+				if json.Unmarshal([]byte(trimmed), &rec) == nil && rec.Digest != "" && rec.hasNonEmptyEmbedding() {
+					out[rec.Digest] = struct{}{}
+				}
+			}
 		}
-		var rec VectorCheckpoint
-		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			// Tolerate an incomplete trailing record from an unclean crash.
-			continue
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return nil, fmt.Errorf("scan vector wal for %s: %w", batchID, readErr)
 		}
-		if rec.Digest != "" && rec.Embedding != "" {
-			out[rec.Digest] = rec.Embedding
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan vector wal for %s: %w", batchID, err)
 	}
 	return out, nil
+}
+
+type walSpan struct {
+	offset int64
+	length int32
+}
+
+// VectorWALReader provides O(1) random-access lazy decoding of checkpointed
+// vectors from a batch's WAL file using only an in-memory digest->offset index.
+type VectorWALReader struct {
+	f       *os.File
+	offsets map[string]walSpan
+}
+
+// OpenVectorWALReader indexes digest byte offsets in batchID's WAL without
+// retaining embedding payloads in RAM. Call Close when finished.
+func (s *Store) OpenVectorWALReader(batchID string) (*VectorWALReader, error) {
+	if !ValidateID(batchIDPrefix, batchID) {
+		return nil, ErrInvalidID
+	}
+	s.mu.RLock()
+	//nolint:gosec // G304: batchID validated strictly by ValidateID above
+	f, err := os.Open(s.batchVectorsPath(batchID))
+	s.mu.RUnlock()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return &VectorWALReader{}, nil
+		}
+		return nil, fmt.Errorf("open vector wal for %s: %w", batchID, err)
+	}
+
+	offsets := make(map[string]walSpan)
+	br := bufio.NewReaderSize(f, 64<<10)
+	var offset int64
+	for {
+		raw, totalBytes, oversized, readErr := readBoundedLine(br, maxIngestLineBytes)
+		if len(raw) > 0 && !oversized {
+			trimmed := strings.TrimSpace(string(raw))
+			if trimmed != "" {
+				var rec walIndexRecord
+				if json.Unmarshal([]byte(trimmed), &rec) == nil && rec.Digest != "" && rec.hasNonEmptyEmbedding() {
+					offsets[rec.Digest] = walSpan{
+						offset: offset,
+						length: int32(len(raw)), //nolint:gosec // G115: bounded by maxIngestLineBytes (1 MiB)
+					}
+				}
+			}
+		}
+		offset += totalBytes
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			_ = f.Close()
+			return nil, fmt.Errorf("index vector wal for %s: %w", batchID, readErr)
+		}
+	}
+	return &VectorWALReader{f: f, offsets: offsets}, nil
+}
+
+// readBoundedLine reads one '\n'-delimited line without ever buffering more
+// than maxLen bytes in memory. If a corrupted line exceeds maxLen, oversized is
+// true, raw is nil, and totalBytes still equals the exact on-disk byte span so
+// subsequent offsets remain accurate.
+func readBoundedLine(br *bufio.Reader, maxLen int) (raw []byte, totalBytes int64, oversized bool, err error) {
+	for {
+		frag, readErr := br.ReadSlice('\n')
+		totalBytes += int64(len(frag))
+		if !oversized {
+			if len(raw)+len(frag) > maxLen {
+				oversized = true
+				raw = nil
+			} else if len(frag) > 0 {
+				raw = append(raw, frag...)
+			}
+		}
+		if errors.Is(readErr, bufio.ErrBufferFull) {
+			continue
+		}
+		return raw, totalBytes, oversized, readErr
+	}
+}
+
+// Get lazily reads and decodes the canonical 1024-d vector for digest from disk.
+func (r *VectorWALReader) Get(digest string) ([]float32, bool) {
+	if r == nil || r.f == nil {
+		return nil, false
+	}
+	span, ok := r.offsets[digest]
+	if !ok || span.length <= 0 {
+		return nil, false
+	}
+	buf := make([]byte, span.length)
+	n, err := r.f.ReadAt(buf, span.offset)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, false
+	}
+	var rec VectorCheckpoint
+	if err := json.Unmarshal(buf[:n], &rec); err != nil {
+		return nil, false
+	}
+	vec, err := DecodeBase64Vector(rec.Embedding)
+	if err != nil {
+		return nil, false
+	}
+	return vec, true
+}
+
+// Close releases the underlying WAL file handle.
+func (r *VectorWALReader) Close() error {
+	if r == nil || r.f == nil {
+		return nil
+	}
+	err := r.f.Close()
+	r.f = nil
+	return err
 }
 
 // RemoveVectorWAL deletes the checkpoint WAL once a batch reaches a terminal state.
@@ -528,7 +774,15 @@ func (s *Store) RemoveVectorWAL(batchID string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.removeVectorWALLocked(batchID)
+}
+
+func (s *Store) removeVectorWALLocked(batchID string) {
 	_ = os.Remove(s.batchVectorsPath(batchID))
+	if prev, ok := s.walBytes[batchID]; ok {
+		delete(s.walBytes, batchID)
+		s.usedBytes = max(s.usedBytes-prev, 0)
+	}
 }
 
 // SweepExpired deletes expired files that are not referenced by active batches,
@@ -542,7 +796,7 @@ func (s *Store) SweepExpired(now time.Time) (expiredBatches, removedFiles int) {
 	inUse := make(map[string]bool)
 	for _, b := range s.batches {
 		if b.Status.IsTerminal() {
-			_ = os.Remove(s.batchVectorsPath(b.ID))
+			s.removeVectorWALLocked(b.ID)
 			continue
 		}
 		if b.ExpiresAt > 0 && unixNow >= b.ExpiresAt {
@@ -551,7 +805,7 @@ func (s *Store) SweepExpired(now time.Time) (expiredBatches, removedFiles int) {
 			next.ExpiredAt = unixNow
 			if err := writeJSONAtomic(s.batchMetaPath(b.ID), next); err == nil {
 				s.batches[b.ID] = next
-				_ = os.Remove(s.batchVectorsPath(b.ID))
+				s.removeVectorWALLocked(b.ID)
 				expiredBatches++
 				continue
 			}
@@ -570,6 +824,7 @@ func (s *Store) SweepExpired(now time.Time) (expiredBatches, removedFiles int) {
 			continue
 		}
 		delete(s.files, id)
+		s.usedBytes = max(s.usedBytes-f.Bytes, 0)
 		_ = os.Remove(s.fileMetaPath(id))
 		_ = os.Remove(s.fileContentPath(id))
 		removedFiles++
@@ -612,6 +867,7 @@ func (s *Store) loadFiles() error {
 		}
 		if obj.ID == id {
 			s.files[id] = &obj
+			s.usedBytes += obj.Bytes
 		}
 	}
 	return nil
@@ -642,6 +898,10 @@ func (s *Store) loadBatches() error {
 		}
 		if obj.ID == id {
 			s.batches[id] = &obj
+			if info, statErr := os.Stat(s.batchVectorsPath(id)); statErr == nil {
+				s.walBytes[id] = info.Size()
+				s.usedBytes += info.Size()
+			}
 		}
 	}
 	return nil
@@ -659,7 +919,10 @@ func cleanupTempFiles(dir string) {
 	}
 }
 
-func streamToFileAtomic(destPath string, r io.Reader, maxBytes int64) (int64, error) {
+func streamToFileAtomic(destPath string, r io.Reader, maxBytes int64, limitErr error) (int64, error) {
+	if limitErr == nil {
+		limitErr = ErrFileTooLarge
+	}
 	dir := filepath.Dir(destPath)
 	tmp, err := os.CreateTemp(dir, "upload-*.tmp")
 	if err != nil {
@@ -674,7 +937,11 @@ func streamToFileAtomic(destPath string, r io.Reader, maxBytes int64) (int64, er
 		}
 	}()
 
-	limited := io.LimitReader(r, maxBytes+1)
+	readLimit := maxBytes
+	if readLimit < math.MaxInt64 {
+		readLimit++
+	}
+	limited := io.LimitReader(r, readLimit)
 	written, err := io.Copy(tmp, limited)
 	if err != nil {
 		return 0, fmt.Errorf("write upload file: %w", err)
@@ -683,7 +950,7 @@ func streamToFileAtomic(destPath string, r io.Reader, maxBytes int64) (int64, er
 		return 0, fmt.Errorf("%w: empty file", ErrInvalidBatchFile)
 	}
 	if written > maxBytes {
-		return 0, fmt.Errorf("%w: limit %d bytes", ErrFileTooLarge, maxBytes)
+		return 0, fmt.Errorf("%w: limit %d bytes", limitErr, maxBytes)
 	}
 	if err := tmp.Sync(); err != nil {
 		return 0, fmt.Errorf("sync upload file: %w", err)

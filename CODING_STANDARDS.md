@@ -23,6 +23,7 @@ Defect classes authors must avoid and reviewers must check in diffs. Rules enfor
 
 - **Isolate cache keys by dimension and namespace, and batch L2 reads.** Multi-input endpoints must resolve L2 lookups in batched calls per chunk rather than issuing one L2 round trip per input. Any change that alters vector identity (model, revision, tokenizer, chunking, or wire encoding) must isolate its cache namespace or document a flush.
 - **Bound in-memory caches deterministically and run observers outside locks.** Local caches must enforce deterministic eviction under explicit entry and byte limits, and must invoke eviction or metrics callbacks only after releasing the cache lock.
+- **Treat earlier cache-presence checks as advisory during multi-step materialization.** Never commit a batch or async job as completed with missing-vector errors when a digest that passed an earlier cache lookup expires or is evicted before finalization; abort strictly without committing partial outputs and re-schedule or recompute the missing digests.
 - **Wire every registered metric to a production caller.** Do not register a Prometheus collector that is only exercised in unit tests; verify it is updated on the real serving path.
 
 ## Security and Sensitive Data

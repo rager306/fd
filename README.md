@@ -322,6 +322,7 @@ CORS allows `GET,POST,DELETE,OPTIONS` and the `Content-Type,Authorization,X-Requ
 | `FD_BATCH_ENABLED` | `false` | Enables persistent `/v1/files` and `/v1/batches` endpoints, disk Claim-Check storage, and background batch worker. |
 | `FD_BATCH_STORAGE_DIR` | `/var/lib/fd/batches` | Directory for persistent batch files, metadata, and chunk WAL checkpoints (`batch_data` volume in Compose). |
 | `FD_BATCH_MAX_FILE_BYTES` | `209715200` (200 MiB) | Maximum streamed upload size per JSONL batch input file. |
+| `FD_BATCH_MAX_STORAGE_BYTES` | `2147483648` (2 GiB) | Global disk quota across stored batch files and vector WALs (`413 payload_too_large` when exceeded). |
 | `FD_BATCH_MAX_REQUESTS` | `50000` | Maximum JSONL request lines per batch. |
 | `FD_BATCH_RETENTION` | `24h` | Default retention TTL for uploaded/generated batch files and jobs (Go duration). |
 | `FD_BATCH_LOCAL_WORKER_ENABLED` | `true` | Enables the idle-aware local CPU worker (yields while live `/v1/embeddings` calls are in flight). |
@@ -389,7 +390,7 @@ The `api` container is a minimal shell-less non-root `FROM scratch` image (`USER
 | Symptom | Likely cause | Fix |
 |---------|--------------|-----|
 | `401`, `api key is not configured` or a bearer error | Key empty, missing, or different | Set `FD_API_KEY` in `.env`, recreate api, send `Authorization: Bearer <key>`. |
-| `413 payload_too_large` | Body above 10 MiB, or total input characters above 1,200,000 | Split the request. |
+| `413 payload_too_large` | Body above 10 MiB, total input characters above 1,200,000, or batch upload/storage quota exceeded (`FD_BATCH_MAX_FILE_BYTES`, `FD_BATCH_MAX_STORAGE_BYTES`) | Split the request or delete expired/completed batch files. |
 | `413 batch_too_large` | More than 128 inputs, 100 groups, or 32 per group | Split into smaller batches. |
 | `413 input_too_long` | A batch input above 2048 characters, or `user` above 256 bytes | Shorten or split the input / shorten `user`. |
 | `429 rate_limit_exceeded` | IP or user bucket empty | Read `Retry-After`, then retry after that many seconds. |

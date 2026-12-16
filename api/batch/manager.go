@@ -211,7 +211,12 @@ func (m *Manager) CreateBatch(ctx context.Context, req CreateBatchRequest) (*Job
 	if len(valErrs) > 0 {
 		return m.saveValidationFailure(b, valErrs)
 	}
-	return m.scheduleValidatedBatch(ctx, b, parsed, execMode, ttl)
+	job, err := m.scheduleValidatedBatch(ctx, b, parsed, execMode, ttl)
+	if err != nil {
+		m.store.DeleteBatchIfValidating(b.ID)
+		return nil, err
+	}
+	return job, nil
 }
 
 func parseExecutionMode(opts *FDCreateOptions) (ExecutionMode, error) {
@@ -267,7 +272,7 @@ func (m *Manager) saveValidationFailure(b *Job, valErrs []ItemError) (*Job, erro
 }
 
 func (m *Manager) scheduleValidatedBatch(ctx context.Context, b *Job, parsed *ParsedBatch, execMode ExecutionMode, ttl time.Duration) (*Job, error) {
-	cached := m.lookupCachedDigests(ctx, parsed)
+	cached := m.lookupCachedDigestSet(ctx, parsed)
 	hits := len(cached)
 	misses := len(parsed.UniqueOrder) - hits
 	if hits > 0 {
@@ -287,7 +292,23 @@ func (m *Manager) scheduleValidatedBatch(ctx context.Context, b *Job, parsed *Pa
 	}
 	if misses == 0 {
 		b.FDEstimate = est
-		return m.completeFromVectors(b, StatusValidating, parsed, cached, ttl, 0)
+		completedJob, err := m.completeLazy(ctx, b, StatusValidating, parsed, ttl, 0, true)
+		if err == nil {
+			return completedJob, nil
+		}
+		if !errors.Is(err, errMissingVector) {
+			return nil, err
+		}
+		// Cache entries evicted between digest check and materialization: recompute
+		// live miss count and schedule normally as in_progress instead of failing.
+		cached = m.lookupCachedDigestSet(ctx, parsed)
+		hits = len(cached)
+		misses = max(len(parsed.UniqueOrder)-hits, 1)
+		runner = m.chooseRunner(execMode, misses)
+		est.CacheHits = hits
+		est.CacheMisses = misses
+		est.EstLocalCPUSeconds = math.Round(float64(misses)*m.currentCPUSecsPerText()*10) / 10
+		est.ActiveRunner = runner
 	}
 
 	now := m.now().Unix()
@@ -465,7 +486,7 @@ func (m *Manager) finalizeIngestProgress(
 	parityReport ParityReport,
 	ingestedCount int,
 ) (*IngestSummary, error) {
-	known, err := m.loadKnownVectors(ctx, b.ID, parsed)
+	known, err := m.loadKnownDigests(ctx, b.ID, parsed)
 	if err != nil {
 		return nil, err
 	}
@@ -478,14 +499,24 @@ func (m *Manager) finalizeIngestProgress(
 		RemainingMisses: remaining,
 	}
 	if remaining == 0 {
-		completedBatch, err := m.completeFromVectors(b, StatusInProgress, parsed, known, m.remainingTTL(b), ingestedCount)
+		completedBatch, err := m.completeLazy(ctx, b, StatusInProgress, parsed, m.remainingTTL(b), ingestedCount, true)
+		if err == nil {
+			summary.Status = completedBatch.Status
+			summary.OutputFileID = completedBatch.OutputFileID
+			summary.CompletedAt = completedBatch.CompletedAt
+			return summary, nil
+		}
+		if !errors.Is(err, errMissingVector) {
+			return nil, err
+		}
+		// Previously cached entries expired/evicted before finalization; keep batch
+		// in_progress with refreshed remaining_misses so burst worker can backfill them.
+		known, err = m.loadKnownDigests(ctx, b.ID, parsed)
 		if err != nil {
 			return nil, err
 		}
-		summary.Status = completedBatch.Status
-		summary.OutputFileID = completedBatch.OutputFileID
-		summary.CompletedAt = completedBatch.CompletedAt
-		return summary, nil
+		remaining = max(len(parsed.UniqueOrder)-len(known), 1)
+		summary.RemainingMisses = remaining
 	}
 	updated, err := m.store.UpdateBatch(b.ID, func(cur *Job) error {
 		if cur.Status != StatusInProgress {
@@ -646,25 +677,44 @@ func (m *Manager) runLocalBatch(b *Job) {
 		m.failBatch(b.ID, "input_read_error", err.Error())
 		return
 	}
-	known, err := m.loadKnownVectors(m.ctx, b.ID, parsed)
-	if err != nil {
-		m.failBatch(b.ID, "checkpoint_read_error", err.Error())
-		return
+	const maxEvictionRecoveryPasses = 3
+	for pass := 0; pass < maxEvictionRecoveryPasses; pass++ {
+		known, err := m.loadKnownDigests(m.ctx, b.ID, parsed)
+		if err != nil {
+			m.failBatch(b.ID, "checkpoint_read_error", err.Error())
+			return
+		}
+		if !m.drainMissingChunks(b.ID, parsed, known) {
+			return
+		}
+		done, retry := m.tryCompleteLocalBatch(b, parsed)
+		if done || !retry {
+			return
+		}
 	}
-	if !m.drainMissingChunks(b.ID, parsed, known) {
-		return
-	}
+	m.failBatch(b.ID, "materialize_error", errMissingVector.Error())
+}
+
+func (m *Manager) tryCompleteLocalBatch(b *Job, parsed *ParsedBatch) (done, retry bool) {
 	unlock := m.lockBatch(b.ID)
 	defer unlock()
 	if !m.canContinueLocalBatch(b.ID) {
-		return
+		return true, false
 	}
-	if _, err := m.completeFromVectors(b, StatusInProgress, parsed, known, m.remainingTTL(b), 0); err != nil && !errors.Is(err, ErrInvalidState) {
-		m.failBatch(b.ID, "materialize_error", err.Error())
+	_, err := m.completeLazy(m.ctx, b, StatusInProgress, parsed, m.remainingTTL(b), 0, true)
+	if err == nil || errors.Is(err, ErrInvalidState) {
+		return true, false
 	}
+	if errors.Is(err, errMissingVector) {
+		// Cache entries present at pass start expired or were evicted during CPU work;
+		// re-run drainMissingChunks to embed only the missing digests into WAL + cache.
+		return false, true
+	}
+	m.failBatch(b.ID, "materialize_error", err.Error())
+	return true, false
 }
 
-func (m *Manager) drainMissingChunks(batchID string, parsed *ParsedBatch, known map[string][]float32) bool {
+func (m *Manager) drainMissingChunks(batchID string, parsed *ParsedBatch, known map[string]struct{}) bool {
 	missing := collectMissingDigests(parsed.UniqueOrder, known)
 	for offset := 0; offset < len(missing); {
 		if !m.canContinueLocalBatch(batchID) || !m.waitUntilReadyAndIdle() {
@@ -706,7 +756,7 @@ func (m *Manager) canContinueLocalBatch(batchID string) bool {
 	return true
 }
 
-func collectMissingDigests(order []string, known map[string][]float32) []string {
+func collectMissingDigests(order []string, known map[string]struct{}) []string {
 	missing := make([]string, 0, len(order))
 	for _, dig := range order {
 		if _, ok := known[dig]; !ok {
@@ -753,7 +803,7 @@ func (m *Manager) embedAndCheckpointChunk(
 	batchID string,
 	chunkDigests []string,
 	uniqueTexts map[string]string,
-	known map[string][]float32,
+	known map[string]struct{},
 ) error {
 	texts := make([]string, len(chunkDigests))
 	for i, dig := range chunkDigests {
@@ -777,7 +827,6 @@ func (m *Manager) embedAndCheckpointChunk(
 		if len(vecs[i]) != CanonicalDim {
 			return fmt.Errorf("embedder returned dim %d, want %d", len(vecs[i]), CanonicalDim)
 		}
-		known[dig] = vecs[i]
 		walRecs[i] = VectorCheckpoint{
 			Digest:    dig,
 			Embedding: embed.EncodeEmbedding(vecs[i], embed.EncodingFormatBase64),
@@ -788,6 +837,9 @@ func (m *Manager) embedAndCheckpointChunk(
 	}
 	if m.cache != nil {
 		m.cache.SetMany(m.ctx, texts, CanonicalDim, vecs)
+	}
+	for _, dig := range chunkDigests {
+		known[dig] = struct{}{}
 	}
 	return nil
 }
@@ -806,58 +858,41 @@ func (m *Manager) waitUntilReadyAndIdle() bool {
 	return true
 }
 
-func (m *Manager) completeFromVectors(
+func (m *Manager) completeLazy(
+	ctx context.Context,
 	b *Job,
 	expectedStatus Status,
 	parsed *ParsedBatch,
-	known map[string][]float32,
 	ttl time.Duration,
 	ingestedDelta int,
+	strict bool,
 ) (*Job, error) {
+	walReader, err := m.store.OpenVectorWALReader(b.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = walReader.Close() }()
+
 	now := m.now().Unix()
-	outFile, errFile, completed, failed, err := MaterializeOutput(
+	outFile, errFile, completed, failed, err := MaterializeOutputBatched(
 		m.store,
 		b.ID,
 		parsed,
-		func(digest string) ([]float32, bool) {
-			v, ok := known[digest]
-			return v, ok
-		},
+		m.resolveBatchVectorWindow(ctx, parsed, walReader),
 		m.cfg.ModelID,
 		ttl,
+		strict,
 	)
+	_ = walReader.Close()
 	if err != nil {
+		m.cleanupOrphanFiles(outFile, errFile)
 		return nil, err
 	}
 
 	var observedStatus Status
 	updated, err := m.store.UpdateBatch(b.ID, func(cur *Job) error {
 		observedStatus = cur.Status
-		if cur.Status != expectedStatus {
-			return fmt.Errorf("%w: batch status is %s, expected %s", ErrInvalidState, cur.Status, expectedStatus)
-		}
-		cur.Status = StatusCompleted
-		cur.FinalizingAt = now
-		cur.CompletedAt = now
-		cur.RequestCounts = RequestCounts{
-			Total:     len(parsed.Requests),
-			Completed: completed,
-			Failed:    failed,
-		}
-		if b.FDEstimate != nil && cur.FDEstimate == nil {
-			est := *b.FDEstimate
-			cur.FDEstimate = &est
-		}
-		if cur.FDEstimate != nil && ingestedDelta > 0 {
-			cur.FDEstimate.IngestedVectors += ingestedDelta
-		}
-		if outFile != nil {
-			cur.OutputFileID = outFile.ID
-		}
-		if errFile != nil {
-			cur.ErrorFileID = errFile.ID
-		}
-		return nil
+		return applyBatchCompletion(cur, b, expectedStatus, len(parsed.Requests), completed, failed, ingestedDelta, outFile, errFile, now)
 	})
 	if err != nil {
 		m.cleanupOrphanFiles(outFile, errFile)
@@ -869,6 +904,88 @@ func (m *Manager) completeFromVectors(
 	m.store.RemoveVectorWAL(b.ID)
 	m.observeJobState(string(StatusCompleted))
 	return updated, nil
+}
+
+func (m *Manager) resolveBatchVectorWindow(
+	ctx context.Context,
+	parsed *ParsedBatch,
+	walReader *VectorWALReader,
+) func([]string) map[string][]float32 {
+	return func(digests []string) map[string][]float32 {
+		res := make(map[string][]float32, len(digests))
+		m.fillCachedVectors(ctx, parsed.UniqueTexts, digests, res)
+		for _, dig := range digests {
+			if _, ok := res[dig]; ok {
+				continue
+			}
+			if vec, ok := walReader.Get(dig); ok {
+				res[dig] = vec
+			}
+		}
+		return res
+	}
+}
+
+func (m *Manager) fillCachedVectors(
+	ctx context.Context,
+	uniqueTexts map[string]string,
+	digests []string,
+	dst map[string][]float32,
+) {
+	if m.cache == nil || len(digests) == 0 {
+		return
+	}
+	texts := make([]string, 0, len(digests))
+	order := make([]string, 0, len(digests))
+	for _, dig := range digests {
+		if text, ok := uniqueTexts[dig]; ok {
+			texts = append(texts, text)
+			order = append(order, dig)
+		}
+	}
+	if len(texts) == 0 {
+		return
+	}
+	hits := m.cache.GetManyIfPresent(ctx, texts, CanonicalDim)
+	for idx, vec := range hits {
+		if len(vec) == CanonicalDim {
+			dst[order[idx]] = vec
+		}
+	}
+}
+
+func applyBatchCompletion(
+	cur, b *Job,
+	expectedStatus Status,
+	total, completed, failed, ingestedDelta int,
+	outFile, errFile *FileObject,
+	now int64,
+) error {
+	if cur.Status != expectedStatus {
+		return fmt.Errorf("%w: batch status is %s, expected %s", ErrInvalidState, cur.Status, expectedStatus)
+	}
+	cur.Status = StatusCompleted
+	cur.FinalizingAt = now
+	cur.CompletedAt = now
+	cur.RequestCounts = RequestCounts{
+		Total:     total,
+		Completed: completed,
+		Failed:    failed,
+	}
+	if b.FDEstimate != nil && cur.FDEstimate == nil {
+		est := *b.FDEstimate
+		cur.FDEstimate = &est
+	}
+	if cur.FDEstimate != nil && ingestedDelta > 0 {
+		cur.FDEstimate.IngestedVectors += ingestedDelta
+	}
+	if outFile != nil {
+		cur.OutputFileID = outFile.ID
+	}
+	if errFile != nil {
+		cur.ErrorFileID = errFile.ID
+	}
+	return nil
 }
 
 func (m *Manager) cleanupOrphanFiles(files ...*FileObject) {
@@ -944,8 +1061,8 @@ func (m *Manager) parseStoredInput(fileID string) (*ParsedBatch, error) {
 	return parsed, nil
 }
 
-func (m *Manager) lookupCachedDigests(ctx context.Context, parsed *ParsedBatch) map[string][]float32 {
-	out := make(map[string][]float32)
+func (m *Manager) lookupCachedDigestSet(ctx context.Context, parsed *ParsedBatch) map[string]struct{} {
+	out := make(map[string]struct{})
 	if m.cache == nil || len(parsed.UniqueOrder) == 0 {
 		return out
 	}
@@ -959,7 +1076,7 @@ func (m *Manager) lookupCachedDigests(ctx context.Context, parsed *ParsedBatch) 
 		hits := m.cache.GetManyIfPresent(ctx, sliceTexts, CanonicalDim)
 		for idx, vec := range hits {
 			if len(vec) == CanonicalDim {
-				out[sliceDigests[idx]] = vec
+				out[sliceDigests[idx]] = struct{}{}
 			}
 		}
 	}
@@ -967,35 +1084,13 @@ func (m *Manager) lookupCachedDigests(ctx context.Context, parsed *ParsedBatch) 
 }
 
 func (m *Manager) loadKnownDigests(ctx context.Context, batchID string, parsed *ParsedBatch) (map[string]struct{}, error) {
-	known := make(map[string]struct{})
-	for dig := range m.lookupCachedDigests(ctx, parsed) {
-		known[dig] = struct{}{}
-	}
-	wal, err := m.store.LoadVectors(batchID)
+	known := m.lookupCachedDigestSet(ctx, parsed)
+	walDigests, err := m.store.LoadVectorDigests(batchID)
 	if err != nil {
 		return nil, err
 	}
-	for dig := range wal {
+	for dig := range walDigests {
 		known[dig] = struct{}{}
-	}
-	return known, nil
-}
-
-func (m *Manager) loadKnownVectors(ctx context.Context, batchID string, parsed *ParsedBatch) (map[string][]float32, error) {
-	known := m.lookupCachedDigests(ctx, parsed)
-	wal, err := m.store.LoadVectors(batchID)
-	if err != nil {
-		return nil, err
-	}
-	for dig, b64 := range wal {
-		if _, exists := known[dig]; exists {
-			continue
-		}
-		vec, err := DecodeBase64Vector(b64)
-		if err != nil {
-			continue
-		}
-		known[dig] = vec
 	}
 	return known, nil
 }
@@ -1109,7 +1204,7 @@ func (m *Manager) observeParity(result string) {
 	}
 }
 
-func countCoveredRequests(parsed *ParsedBatch, known map[string][]float32) int {
+func countCoveredRequests(parsed *ParsedBatch, known map[string]struct{}) int {
 	n := 0
 	for _, req := range parsed.Requests {
 		all := true

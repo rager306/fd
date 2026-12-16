@@ -387,3 +387,48 @@ func TestBatchHTTPMultipartPurposeAfterFileOversizeIngestAndCacheControl(t *test
 		t.Fatalf("oversize ingest = %d %s, want 413 payload_too_large", oversizedIngest.Code, oversizedIngest.Body.String())
 	}
 }
+
+func TestBatchHTTPStorageQuotaReturns413(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store, err := batch.NewStoreWithQuota(t.TempDir(), time.Hour, 128)
+	if err != nil {
+		t.Fatalf("NewStoreWithQuota: %v", err)
+	}
+	mgr := batch.NewManager(
+		batch.Config{ModelID: "m", MaxFileBytes: 256, MaxStorageBytes: 128, LocalWorkerEnabled: false},
+		store,
+		httpBatchMockEmbedder{},
+		nil,
+		nil,
+		nil,
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		batch.MetricsHooks{},
+	)
+	h := NewBatchFilesHandler(mgr, time.Minute, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	r := gin.New()
+	r.POST("/v1/files", h.UploadFile)
+	r.DELETE("/v1/files/:id", h.DeleteFile)
+
+	w1 := uploadMultipartJSONL(t, r, "a.jsonl", "batch", strings.Repeat("x", 80))
+	if w1.Code != http.StatusOK {
+		t.Fatalf("first upload = %d %s, want 200", w1.Code, w1.Body.String())
+	}
+	var f1 batch.FileObject
+	_ = json.Unmarshal(w1.Body.Bytes(), &f1)
+
+	w2 := uploadMultipartJSONL(t, r, "b.jsonl", "batch", strings.Repeat("y", 80))
+	if w2.Code != http.StatusRequestEntityTooLarge || !strings.Contains(w2.Body.String(), CodePayloadTooLarge) {
+		t.Fatalf("quota overflow upload = %d %s, want 413 payload_too_large", w2.Code, w2.Body.String())
+	}
+
+	delW := httptest.NewRecorder()
+	r.ServeHTTP(delW, httptest.NewRequest(http.MethodDelete, "/v1/files/"+f1.ID, http.NoBody))
+	if delW.Code != http.StatusOK {
+		t.Fatalf("delete f1 = %d %s, want 200", delW.Code, delW.Body.String())
+	}
+
+	w3 := uploadMultipartJSONL(t, r, "c.jsonl", "batch", strings.Repeat("z", 80))
+	if w3.Code != http.StatusOK {
+		t.Fatalf("upload after delete = %d %s, want 200", w3.Code, w3.Body.String())
+	}
+}

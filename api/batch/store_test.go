@@ -6,8 +6,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"fd-api/embed"
 )
 
 func TestStoreFileLifecycleAndSizeLimit(t *testing.T) {
@@ -117,9 +120,15 @@ func TestStoreProtectsActiveBatchFilesAndRecoversVectorWAL(t *testing.T) {
 
 func assertWALRecovery(t *testing.T, store *Store, dir, batchID string) {
 	t.Helper()
+	emb := newDeterministicEmbedder()
+	v1 := emb.vectorFor("wal-abc")
+	v2 := emb.vectorFor("wal-def")
+	v3 := emb.vectorFor("wal-ghi")
+	v1Updated := emb.vectorFor("wal-abc-v2")
+
 	if err := store.AppendVectors(batchID, []VectorCheckpoint{
-		{Digest: "abc", Embedding: "AAAA"},
-		{Digest: "def", Embedding: "BBBB"},
+		{Digest: "abc", Embedding: embed.EncodeEmbedding(v1, embed.EncodingFormatBase64)},
+		{Digest: "def", Embedding: embed.EncodeEmbedding(v2, embed.EncodingFormatBase64)},
 	}); err != nil {
 		t.Fatalf("AppendVectors error: %v", err)
 	}
@@ -132,25 +141,156 @@ func assertWALRecovery(t *testing.T, store *Store, dir, batchID string) {
 	_, _ = walFile.WriteString(`{"digest":"torn`)
 	_ = walFile.Close()
 
-	vecs, err := store.LoadVectors(batchID)
+	digests, err := store.LoadVectorDigests(batchID)
 	if err != nil {
-		t.Fatalf("LoadVectors error: %v", err)
+		t.Fatalf("LoadVectorDigests error: %v", err)
 	}
-	if len(vecs) != 2 || vecs["abc"] != "AAAA" || vecs["def"] != "BBBB" {
-		t.Fatalf("loaded vectors = %#v, want 2 intact records", vecs)
+	if _, ok1 := digests["abc"]; !ok1 || len(digests) != 2 {
+		t.Fatalf("loaded digests = %#v, want 2 intact records (abc, def)", digests)
 	}
 
-	// Appending after a torn tail without trailing newline must not corrupt the next record.
+	// Appending after a torn tail without trailing newline must not corrupt the next record;
+	// overwriting "abc" verifies last-write-wins in OpenVectorWALReader.
 	if err := store.AppendVectors(batchID, []VectorCheckpoint{
-		{Digest: "ghi", Embedding: "CCCC"},
+		{Digest: "ghi", Embedding: embed.EncodeEmbedding(v3, embed.EncodingFormatBase64)},
+		{Digest: "abc", Embedding: embed.EncodeEmbedding(v1Updated, embed.EncodingFormatBase64)},
 	}); err != nil {
 		t.Fatalf("AppendVectors after torn tail: %v", err)
 	}
-	vecsAfter, err := store.LoadVectors(batchID)
+	digestsAfter, err := store.LoadVectorDigests(batchID)
 	if err != nil {
-		t.Fatalf("LoadVectors after re-append: %v", err)
+		t.Fatalf("LoadVectorDigests after re-append: %v", err)
 	}
-	if len(vecsAfter) != 3 || vecsAfter["ghi"] != "CCCC" {
-		t.Fatalf("loaded vectors after torn-tail append = %#v, want 3 intact records including ghi", vecsAfter)
+	if _, ok := digestsAfter["ghi"]; !ok || len(digestsAfter) != 3 {
+		t.Fatalf("loaded digests after torn-tail append = %#v, want 3 intact records including ghi", digestsAfter)
+	}
+
+	reader, err := store.OpenVectorWALReader(batchID)
+	if err != nil {
+		t.Fatalf("OpenVectorWALReader error: %v", err)
+	}
+	defer func() { _ = reader.Close() }()
+	gotAbc, okAbc := reader.Get("abc")
+	gotGhi, okGhi := reader.Get("ghi")
+	if !okAbc || gotAbc[0] != v1Updated[0] || !okGhi || gotGhi[0] != v3[0] {
+		t.Fatalf("OpenVectorWALReader torn-tail recovery failed: okAbc=%v okGhi=%v", okAbc, okGhi)
+	}
+}
+
+func TestStoreStorageQuotaAccountingAndConcurrency(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStoreWithQuota(dir, time.Hour, 256)
+	if err != nil {
+		t.Fatalf("NewStoreWithQuota: %v", err)
+	}
+	if store.MaxStorageBytes() != 256 {
+		t.Fatalf("MaxStorageBytes = %d, want 256", store.MaxStorageBytes())
+	}
+
+	f1, err := store.SaveFile("one.jsonl", FilePurposeBatch, strings.NewReader(strings.Repeat("a", 150)), 200)
+	if err != nil {
+		t.Fatalf("SaveFile 1: %v", err)
+	}
+	if store.UsedStorageBytes() != 150 {
+		t.Fatalf("UsedStorageBytes = %d, want 150", store.UsedStorageBytes())
+	}
+	if _, err := store.SaveFile("two.jsonl", FilePurposeBatch, strings.NewReader(strings.Repeat("b", 120)), 200); !errors.Is(err, ErrStorageQuotaExceeded) {
+		t.Fatalf("quota overflow SaveFile err = %v, want ErrStorageQuotaExceeded", err)
+	}
+
+	// Reloading store preserves exact file byte accounting.
+	reloaded, err := NewStoreWithQuota(dir, time.Hour, 256)
+	if err != nil {
+		t.Fatalf("reload NewStoreWithQuota: %v", err)
+	}
+	if reloaded.UsedStorageBytes() != 150 {
+		t.Fatalf("reloaded UsedStorageBytes = %d, want 150", reloaded.UsedStorageBytes())
+	}
+	if err := reloaded.DeleteFile(f1.ID); err != nil {
+		t.Fatalf("DeleteFile: %v", err)
+	}
+	if reloaded.UsedStorageBytes() != 0 {
+		t.Fatalf("UsedStorageBytes after delete = %d, want 0", reloaded.UsedStorageBytes())
+	}
+
+	// Concurrent uploads racing against a 200-byte quota must never exceed MaxStorageBytes.
+	raceStore, err := NewStoreWithQuota(t.TempDir(), time.Hour, 200)
+	if err != nil {
+		t.Fatalf("raceStore: %v", err)
+	}
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = raceStore.SaveFile("c.jsonl", FilePurposeBatch, strings.NewReader(strings.Repeat("x", 80)), 200)
+		}()
+	}
+	wg.Wait()
+	if got := raceStore.UsedStorageBytes(); got > 200 || got == 0 {
+		t.Fatalf("concurrent UsedStorageBytes = %d, want (0, 200]", got)
+	}
+}
+
+func TestStoreWALQuotaReloadSweepAndTerminalReject(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Unix(1700000000, 0)
+	walStore, err := NewStoreWithQuota(dir, time.Hour, 10000)
+	if err != nil {
+		t.Fatalf("NewStoreWithQuota walStore: %v", err)
+	}
+	walStore.now = func() time.Time { return now }
+
+	batchID, _ := GenerateID(batchIDPrefix)
+	if err := walStore.SaveBatch(&Job{
+		ID: batchID, Object: ObjectBatch, Endpoint: EndpointEmbeddings,
+		Status: StatusInProgress, CreatedAt: now.Unix(), ExpiresAt: now.Add(time.Hour).Unix(),
+	}); err != nil {
+		t.Fatalf("SaveBatch: %v", err)
+	}
+
+	emb := newDeterministicEmbedder()
+	vec1 := emb.vectorFor("wal-lazy-1")
+	enc1 := embed.EncodeEmbedding(vec1, embed.EncodingFormatBase64)
+	enc2 := embed.EncodeEmbedding(emb.vectorFor("wal-lazy-2"), embed.EncodingFormatBase64)
+	if err := walStore.AppendVectors(batchID, []VectorCheckpoint{{Digest: "d1", Embedding: enc1}}); err != nil {
+		t.Fatalf("AppendVectors 1: %v", err)
+	}
+	walUsed := walStore.UsedStorageBytes()
+	if walUsed <= 0 {
+		t.Fatalf("expected positive WAL usage, got %d", walUsed)
+	}
+	if err := walStore.AppendVectors(batchID, []VectorCheckpoint{{Digest: "d2", Embedding: enc2}}); !errors.Is(err, ErrStorageQuotaExceeded) {
+		t.Fatalf("WAL quota overflow err = %v, want ErrStorageQuotaExceeded", err)
+	}
+
+	// Reload preserves WAL byte usage and lazy reader decodes d1 cleanly.
+	reloaded, err := NewStoreWithQuota(dir, time.Hour, 10000)
+	if err != nil {
+		t.Fatalf("reload walStore: %v", err)
+	}
+	if reloaded.UsedStorageBytes() != walUsed {
+		t.Fatalf("reloaded WAL UsedStorageBytes = %d, want %d", reloaded.UsedStorageBytes(), walUsed)
+	}
+	reader, err := reloaded.OpenVectorWALReader(batchID)
+	if err != nil {
+		t.Fatalf("OpenVectorWALReader: %v", err)
+	}
+	got, ok := reader.Get("d1")
+	if !ok || len(got) != CanonicalDim || got[0] != vec1[0] {
+		t.Fatalf("reader.Get(d1) ok=%v len=%d, want canonical vector", ok, len(got))
+	}
+	_ = reader.Close()
+
+	// SweepExpired marks batch expired, deletes WAL, and reclaims WAL bytes;
+	// AppendVectors on a terminal batch must fail with ErrInvalidState.
+	if expired, _ := reloaded.SweepExpired(now.Add(2 * time.Hour)); expired != 1 {
+		t.Fatalf("SweepExpired = %d, want 1", expired)
+	}
+	if reloaded.UsedStorageBytes() != 0 {
+		t.Fatalf("UsedStorageBytes after SweepExpired = %d, want 0", reloaded.UsedStorageBytes())
+	}
+	if err := reloaded.AppendVectors(batchID, []VectorCheckpoint{{Digest: "d3", Embedding: enc1}}); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("AppendVectors on expired batch err = %v, want ErrInvalidState", err)
 	}
 }

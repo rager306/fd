@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import gzip
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import io
 import json
 import os
 import struct
@@ -24,6 +26,11 @@ def _det_vec(text: str, dim: int = 1024) -> list[float]:
 class BurstCLITest(unittest.TestCase):
     def setUp(self) -> None:
         self.ingested_batches: list[list[dict[str, str]]] = []
+        self.fail_misses_first = 0
+        self.truncate_misses_first = 0
+        self.misses_attempts = 0
+        self.expected_total_misses = 3
+        self.serve_zero_misses = False
         outer = self
 
         class MockHandler(BaseHTTPRequestHandler):
@@ -36,12 +43,25 @@ class BurstCLITest(unittest.TestCase):
                         self.send_response(401)
                         self.end_headers()
                         return
-                    lines = [
-                        {"type": "canary", "digest": "c1", "text": "canary text 1"},
-                        {"type": "miss", "digest": "m1", "text": "miss text 1"},
-                        {"type": "miss", "digest": "m2", "text": "miss text 2"},
-                        {"type": "miss", "digest": "m3", "text": "miss text 3"},
-                    ]
+                    outer.misses_attempts += 1
+                    if outer.misses_attempts <= outer.fail_misses_first:
+                        self.send_response(503)
+                        self.end_headers()
+                        self.wfile.write(b'{"error":{"code":"model_overloaded"}}')
+                        return
+                    if outer.misses_attempts <= outer.truncate_misses_first:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/x-ndjson")
+                        self.end_headers()
+                        self.wfile.write(b'{"type":"canary","digest":"c1","text":"truncated')
+                        return
+                    lines = [{"type": "canary", "digest": "c1", "text": "canary text 1"}]
+                    if not outer.serve_zero_misses:
+                        lines.extend([
+                            {"type": "miss", "digest": "m1", "text": "miss text 1"},
+                            {"type": "miss", "digest": "m2", "text": "miss text 2"},
+                            {"type": "miss", "digest": "m3", "text": "miss text 3"},
+                        ])
                     payload = ("\n".join(json.dumps(x) for x in lines) + "\n").encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/x-ndjson")
@@ -89,7 +109,7 @@ class BurstCLITest(unittest.TestCase):
                         for rec in batch
                         if rec.get("type") == "miss"
                     )
-                    remaining = max(3 - miss_seen, 0)
+                    remaining = max(outer.expected_total_misses - miss_seen, 0)
                     summary = {
                         "batch_id": "batch_test1234567890",
                         "status": "completed" if remaining == 0 else "in_progress",
@@ -162,6 +182,61 @@ class BurstCLITest(unittest.TestCase):
         ])
         self.assertEqual(rc, 0)
         self.assertEqual(len(self.ingested_batches), 1)
+
+    def test_spool_misses_retries_transient_503(self) -> None:
+        self.fail_misses_first = 1
+        base = f"http://127.0.0.1:{self.port}"
+        rc = fd_burst.main([
+            "--fd-url", base,
+            "--batch-id", "batch_test1234567890",
+            "--tei-url", base,
+            "--tei-api", "tei",
+            "--ingest-every", "2",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.misses_attempts, 2)
+        self.assertEqual(len(self.ingested_batches), 2)
+
+    def test_incomplete_final_status_returns_nonzero(self) -> None:
+        # Simulate a batch where 4 misses were expected but /misses only yielded 3.
+        self.expected_total_misses = 4
+        base = f"http://127.0.0.1:{self.port}"
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc = fd_burst.main([
+                "--fd-url", base,
+                "--batch-id", "batch_test1234567890",
+                "--tei-url", base,
+                "--tei-api", "tei",
+            ])
+        self.assertEqual(rc, 1)
+        self.assertIn("did not complete", err_buf.getvalue())
+
+    def test_spool_misses_retries_truncated_ndjson_stream(self) -> None:
+        self.truncate_misses_first = 1
+        base = f"http://127.0.0.1:{self.port}"
+        rc = fd_burst.main([
+            "--fd-url", base,
+            "--batch-id", "batch_test1234567890",
+            "--tei-url", base,
+            "--tei-api", "tei",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.misses_attempts, 2)
+
+    def test_total_misses_zero_completes_via_canary_ingest(self) -> None:
+        self.serve_zero_misses = True
+        self.expected_total_misses = 0
+        base = f"http://127.0.0.1:{self.port}"
+        rc = fd_burst.main([
+            "--fd-url", base,
+            "--batch-id", "batch_test1234567890",
+            "--tei-url", base,
+            "--tei-api", "tei",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(self.ingested_batches), 1)
+        self.assertEqual([r["type"] for r in self.ingested_batches[0]], ["canary"])
 
 
 if __name__ == "__main__":
