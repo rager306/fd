@@ -43,8 +43,13 @@ func newIngestSpool(store *Store) (*ingestSpool, error) {
 	return spool, nil
 }
 
+// vectorWALRecordSize estimates the quota bytes a checkpoint record occupies.
+func vectorWALRecordSize(rec VectorCheckpoint) int64 {
+	return int64(len(rec.Digest)+len(rec.Embedding)) + vectorWALRecordOverhead
+}
+
 func (s *ingestSpool) append(rec VectorCheckpoint) error {
-	recEst := int64(len(rec.Digest)+len(rec.Embedding)) + vectorWALRecordOverhead
+	recEst := vectorWALRecordSize(rec)
 	if err := s.store.ReserveStorageBytes(recEst); err != nil {
 		return fmt.Errorf("ingest spool: %w", err)
 	}
@@ -116,6 +121,9 @@ func decodeIngestToSpool(r io.Reader, allowedTexts map[string]string, spool *ing
 		}
 		switch rec.Type {
 		case MissRecordCanary:
+			if _, ok := allowedCanaries[rec.Digest]; !ok {
+				continue
+			}
 			if prev, dup := seenCanaries[rec.Digest]; dup {
 				if prev != fingerprint {
 					return nil, fmt.Errorf("%w: conflicting duplicate canary embedding for digest %s at line %d", ErrInvalidBatchFile, rec.Digest, lineNo)
@@ -123,9 +131,7 @@ func decodeIngestToSpool(r io.Reader, allowedTexts map[string]string, spool *ing
 				continue
 			}
 			seenCanaries[rec.Digest] = fingerprint
-			if _, ok := allowedCanaries[rec.Digest]; ok {
-				canaries[rec.Digest] = vec
-			}
+			canaries[rec.Digest] = vec
 		case MissRecordMiss, "":
 			if _, ok := allowedTexts[rec.Digest]; !ok {
 				continue
@@ -165,13 +171,11 @@ func (m *Manager) replayIngestSpool(
 	spool *ingestSpool,
 	appendVectors ingestAppender,
 ) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if spool.n == 0 {
 		return nil
-	}
-	if m.store.MaxStorageBytes() > 0 {
-		if available := m.store.RemainingVectorWALBytes(); spool.est > available {
-			return fmt.Errorf("%w: ingest needs %d bytes, %d available", ErrStorageQuotaExceeded, spool.est, available)
-		}
 	}
 	baseline, err := m.store.VectorWALSize(batchID)
 	if err != nil {
@@ -185,11 +189,77 @@ func (m *Manager) replayIngestSpool(
 		}
 		defer func() { _ = existing.Close() }()
 	}
+	if m.store.MaxStorageBytes() > 0 {
+		needed := spool.est
+		if existing != nil {
+			dec, err := spool.rewind()
+			if err != nil {
+				return err
+			}
+			needed, err = ingestWALBytesNeeded(ctx, dec, existing)
+			if err != nil {
+				return err
+			}
+			if needed == 0 {
+				return nil
+			}
+		}
+		if available := m.store.RemainingVectorWALBytes(); needed > available {
+			return fmt.Errorf("%w: ingest needs %d bytes, %d available", ErrStorageQuotaExceeded, needed, available)
+		}
+	}
 	dec, err := spool.rewind()
 	if err != nil {
 		return err
 	}
 	return m.replayIngestWindows(ctx, dec, batchID, uniqueTexts, baseline, existing, appendVectors)
+}
+
+// checkExistingWALRecord reports whether rec.Digest is already checkpointed in
+// existing and rejects a spooled vector whose decoded floats disagree.
+func checkExistingWALRecord(existing *VectorWALReader, rec VectorCheckpoint) (bool, error) {
+	if existing == nil {
+		return false, nil
+	}
+	existingVec, ok := existing.Get(rec.Digest)
+	if !ok {
+		return false, nil
+	}
+	spooledVec, err := DecodeBase64Vector(rec.Embedding)
+	if err != nil {
+		return false, fmt.Errorf("%w: spooled ingest record: %w", ErrInvalidBatchFile, err)
+	}
+	if !slices.Equal(existingVec, spooledVec) {
+		return false, fmt.Errorf("%w: conflicting duplicate embedding for digest %s", ErrInvalidBatchFile, rec.Digest)
+	}
+	return true, nil
+}
+
+// ingestWALBytesNeeded sums the spooled records not yet checkpointed and
+// rejects a spooled record that conflicts with an existing WAL embedding.
+func ingestWALBytesNeeded(ctx context.Context, dec *json.Decoder, existing *VectorWALReader) (int64, error) {
+	var needed int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		var rec VectorCheckpoint
+		err := dec.Decode(&rec)
+		if errors.Is(err, io.EOF) {
+			return needed, nil
+		}
+		if err != nil {
+			return 0, fmt.Errorf("%w: read ingest spool: %w", ErrInvalidBatchFile, err)
+		}
+		present, err := checkExistingWALRecord(existing, rec)
+		if err != nil {
+			return 0, err
+		}
+		if present {
+			continue
+		}
+		needed += vectorWALRecordSize(rec)
+	}
 }
 
 // replayIngestWindows decodes the spooled records and flushes them in bounded
@@ -207,14 +277,8 @@ func (m *Manager) replayIngestWindows(
 	texts := make([]string, 0, ingestWindowSize)
 	vecs := make([][]float32, 0, ingestWindowSize)
 	flush := func() error {
-		if len(recs) == 0 {
-			return nil
-		}
-		if err := appendVectors(batchID, recs); err != nil {
-			return m.rollbackIngestWAL(batchID, baseline, err)
-		}
-		if m.cache != nil {
-			m.cache.SetMany(ctx, texts, CanonicalDim, vecs)
+		if err := m.flushIngestWindow(ctx, batchID, baseline, recs, texts, vecs, appendVectors); err != nil {
+			return err
 		}
 		recs = recs[:0]
 		texts = texts[:0]
@@ -222,6 +286,9 @@ func (m *Manager) replayIngestWindows(
 		return nil
 	}
 	for {
+		if err := ctx.Err(); err != nil {
+			return m.rollbackIngestWAL(batchID, baseline, err)
+		}
 		var rec VectorCheckpoint
 		err := dec.Decode(&rec)
 		if errors.Is(err, io.EOF) {
@@ -230,17 +297,12 @@ func (m *Manager) replayIngestWindows(
 		if err != nil {
 			return m.rollbackIngestWAL(batchID, baseline, fmt.Errorf("%w: read ingest spool: %w", ErrInvalidBatchFile, err))
 		}
-		if existing != nil {
-			if existingVec, ok := existing.Get(rec.Digest); ok {
-				spooledVec, err := DecodeBase64Vector(rec.Embedding)
-				if err != nil {
-					return m.rollbackIngestWAL(batchID, baseline, fmt.Errorf("%w: spooled ingest record: %w", ErrInvalidBatchFile, err))
-				}
-				if !slices.Equal(existingVec, spooledVec) {
-					return m.rollbackIngestWAL(batchID, baseline, fmt.Errorf("%w: conflicting duplicate embedding for digest %s", ErrInvalidBatchFile, rec.Digest))
-				}
-				continue
-			}
+		present, err := checkExistingWALRecord(existing, rec)
+		if err != nil {
+			return m.rollbackIngestWAL(batchID, baseline, err)
+		}
+		if present {
+			continue
 		}
 		recs = append(recs, rec)
 		// Pass 1 already validated every embedding; only the cache needs the
@@ -260,6 +322,33 @@ func (m *Manager) replayIngestWindows(
 		}
 	}
 	return flush()
+}
+
+func (m *Manager) flushIngestWindow(
+	ctx context.Context,
+	batchID string,
+	baseline int64,
+	recs []VectorCheckpoint,
+	texts []string,
+	vecs [][]float32,
+	appendVectors ingestAppender,
+) error {
+	if len(recs) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return m.rollbackIngestWAL(batchID, baseline, err)
+	}
+	if err := appendVectors(batchID, recs); err != nil {
+		return m.rollbackIngestWAL(batchID, baseline, err)
+	}
+	if m.cache != nil {
+		m.cache.SetMany(ctx, texts, CanonicalDim, vecs)
+	}
+	if err := ctx.Err(); err != nil {
+		return m.rollbackIngestWAL(batchID, baseline, err)
+	}
+	return nil
 }
 
 // rollbackIngestWAL restores the checkpoint WAL to its pre-replay size so a

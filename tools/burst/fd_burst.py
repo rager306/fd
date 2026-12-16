@@ -465,6 +465,8 @@ def main(argv: list[str] | None = None) -> int:
                     f"remaining={last_summary.get('remaining_misses', '?')} "
                     f"status={last_summary.get('status', '?')}"
                 )
+                if last_summary.get("status") == "completed":
+                    return _verify_completed_status(args.batch_id, last_summary)
 
             return _verify_completed_status(args.batch_id, last_summary)
         except RuntimeError as exc:

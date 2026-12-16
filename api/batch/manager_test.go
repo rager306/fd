@@ -1472,3 +1472,229 @@ func TestManagerIngestAcceptsNonCanonicalBase64Duplicate(t *testing.T) {
 	}
 	assertNoIngestSpoolFiles(t, store)
 }
+
+func TestDecodeIngestToSpoolIgnoresUnknownCanaries(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	spool, err := newIngestSpool(store)
+	if err != nil {
+		t.Fatalf("newIngestSpool: %v", err)
+	}
+	defer spool.cleanup()
+
+	emb := newDeterministicEmbedder()
+	canaries := CanaryTexts()
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	// Conflicting embeddings for an unknown canary digest must be ignored before
+	// seenCanaries is populated so unknown canaries cannot retain unbounded RAM.
+	for _, seed := range []string{"unknown-canary-a", "unknown-canary-b"} {
+		if err := enc.Encode(IngestLine{
+			Type:      MissRecordCanary,
+			Digest:    "unknown-canary-digest",
+			Embedding: embed.EncodeEmbedding(emb.vectorFor(seed), embed.EncodingFormatBase64),
+		}); err != nil {
+			t.Fatalf("encode unknown canary: %v", err)
+		}
+	}
+	for _, c := range canaries {
+		if err := enc.Encode(IngestLine{
+			Type:      MissRecordCanary,
+			Digest:    c.Digest,
+			Embedding: embed.EncodeEmbedding(emb.vectorFor(c.Text), embed.EncodingFormatBase64),
+		}); err != nil {
+			t.Fatalf("encode canary: %v", err)
+		}
+	}
+
+	got, err := decodeIngestToSpool(&buf, map[string]string{}, spool)
+	if err != nil {
+		t.Fatalf("decodeIngestToSpool: %v", err)
+	}
+	if len(got) != len(canaries) {
+		t.Fatalf("canaries = %d, want %d", len(got), len(canaries))
+	}
+	if _, found := got["unknown-canary-digest"]; found {
+		t.Fatalf("unexpected unknown canary retained in result map")
+	}
+}
+
+type tightQuotaRetryFixture struct {
+	store             *Store
+	emb               *deterministicEmbedder
+	mgr               *Manager
+	batchID           string
+	canaries          []MissLine
+	misses            []MissLine
+	walSizeAfterFirst int64
+	recEst            int64
+}
+
+func newTightQuotaRetryFixture(t *testing.T) *tightQuotaRetryFixture {
+	t.Helper()
+	dir := t.TempDir()
+	store, err := NewStoreWithQuota(dir, time.Hour, 1<<20)
+	if err != nil {
+		t.Fatalf("NewStoreWithQuota: %v", err)
+	}
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	b := mustUploadAndCreate(t, mgr, "retry-quota.jsonl",
+		`{"custom_id":"r0","method":"POST","url":"/v1/embeddings","body":{"input":"retry-quota-0"}}`+"\n"+
+			`{"custom_id":"r1","method":"POST","url":"/v1/embeddings","body":{"input":"retry-quota-1"}}`+"\n"+
+			`{"custom_id":"r2","method":"POST","url":"/v1/embeddings","body":{"input":"retry-quota-2"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionExternal})
+	canaries, misses := readExportedMisses(t, mgr, b.ID)
+	if len(misses) != 3 {
+		t.Fatalf("misses = %d, want 3", len(misses))
+	}
+	if _, err := mgr.IngestVectors(context.Background(), b.ID, buildIngestPayload(emb, canaries, misses[:1], false)); err != nil {
+		t.Fatalf("first ingest: %v", err)
+	}
+	walSize, err := store.VectorWALSize(b.ID)
+	if err != nil {
+		t.Fatalf("VectorWALSize: %v", err)
+	}
+	recEst := vectorWALRecordSize(VectorCheckpoint{
+		Digest:    misses[0].Digest,
+		Embedding: embed.EncodeEmbedding(emb.vectorFor(misses[0].Text), embed.EncodingFormatBase64),
+	})
+	return &tightQuotaRetryFixture{
+		store:             store,
+		emb:               emb,
+		mgr:               mgr,
+		batchID:           b.ID,
+		canaries:          canaries,
+		misses:            misses,
+		walSizeAfterFirst: walSize,
+		recEst:            recEst,
+	}
+}
+
+func (f *tightQuotaRetryFixture) setRemainingQuota(extra int64) {
+	f.store.mu.Lock()
+	f.store.maxStorageBytes = f.store.usedBytes + extra
+	f.store.mu.Unlock()
+}
+
+func TestManagerIngestRetryUnderTightQuota(t *testing.T) {
+	fx := newTightQuotaRetryFixture(t)
+	// Room for spooling 1 record (+128B), strictly less than recEst left after spool.
+	fx.setRemainingQuota(fx.recEst + 128)
+
+	summary, err := fx.mgr.IngestVectors(context.Background(), fx.batchID, buildIngestPayload(fx.emb, fx.canaries, fx.misses[:1], false))
+	if err != nil || summary.Status != StatusInProgress || summary.RemainingMisses != 2 {
+		t.Fatalf("identical retry under tight quota err=%v summary=%+v", err, summary)
+	}
+	if gotSize, err := fx.store.VectorWALSize(fx.batchID); err != nil || gotSize != fx.walSizeAfterFirst {
+		t.Fatalf("WAL size after identical retry = %d (err=%v), want %d", gotSize, err, fx.walSizeAfterFirst)
+	}
+
+	// Conflicting retry under the exact same tight quota must fail as ErrInvalidBatchFile.
+	conflictEmb := newDeterministicEmbedder()
+	conflictEmb.scale = 1.5
+	conflictPayload := buildIngestPayload(fx.emb, fx.canaries, nil, false)
+	if err := json.NewEncoder(conflictPayload).Encode(IngestLine{
+		Type:      MissRecordMiss,
+		Digest:    fx.misses[0].Digest,
+		Embedding: embed.EncodeEmbedding(conflictEmb.vectorFor("conflict-other"), embed.EncodingFormatBase64),
+	}); err != nil {
+		t.Fatalf("encode conflicting retry: %v", err)
+	}
+	if _, err := fx.mgr.IngestVectors(context.Background(), fx.batchID, conflictPayload); !errors.Is(err, ErrInvalidBatchFile) {
+		t.Fatalf("conflicting retry under tight quota err = %v, want ErrInvalidBatchFile", err)
+	}
+	assertNoIngestSpoolFiles(t, fx.store)
+}
+
+func TestManagerIngestPartialRetryUnderDeltaQuota(t *testing.T) {
+	fx := newTightQuotaRetryFixture(t)
+	// Allow spooling 2 records + appending 1 new record, strictly less than 2*recEst free after spool.
+	fx.setRemainingQuota(3*fx.recEst + 64)
+
+	summary, err := fx.mgr.IngestVectors(context.Background(), fx.batchID, buildIngestPayload(fx.emb, fx.canaries, fx.misses[:2], false))
+	if err != nil || summary.Status != StatusInProgress || summary.RemainingMisses != 1 {
+		t.Fatalf("partial retry under delta quota err=%v summary=%+v", err, summary)
+	}
+	digests, err := fx.store.LoadVectorDigests(fx.batchID)
+	if err != nil || len(digests) != 2 {
+		t.Fatalf("WAL digests after partial retry = %d (err=%v), want 2", len(digests), err)
+	}
+	assertNoIngestSpoolFiles(t, fx.store)
+}
+
+func TestReplayIngestSpoolRollsBackOnContextCancel(t *testing.T) {
+	cases := []struct {
+		name  string
+		total int
+	}{
+		{name: "multi_window", total: ingestWindowSize + 5},
+		{name: "single_final_window", total: 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertCancelledReplayRollsBack(t, tc.total)
+		})
+	}
+}
+
+func assertCancelledReplayRollsBack(t *testing.T, total int) {
+	t.Helper()
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	// Nil cache explicitly verifies cancellation does not depend on cache writes.
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	var input strings.Builder
+	for i := range total {
+		fmt.Fprintf(&input, `{"custom_id":"c%d","method":"POST","url":"/v1/embeddings","body":{"input":"cancel-item-%d"}}`+"\n", i, i)
+	}
+	b := mustUploadAndCreate(t, mgr, "cancel-replay.jsonl", input.String(), &FDCreateOptions{ExecutionMode: ExecutionExternal})
+	parsed, err := mgr.parseStoredInput(b.InputFileID)
+	if err != nil {
+		t.Fatalf("parseStoredInput: %v", err)
+	}
+
+	spool, err := newIngestSpool(store)
+	if err != nil {
+		t.Fatalf("newIngestSpool: %v", err)
+	}
+	defer spool.cleanup()
+	for _, dig := range parsed.UniqueOrder {
+		if err := spool.append(VectorCheckpoint{
+			Digest:    dig,
+			Embedding: embed.EncodeEmbedding(emb.vectorFor(parsed.UniqueTexts[dig]), embed.EncodingFormatBase64),
+		}); err != nil {
+			t.Fatalf("spool.append: %v", err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	appendCalls := 0
+	err = mgr.replayIngestSpool(ctx, b.ID, parsed.UniqueTexts, spool, func(batchID string, records []VectorCheckpoint) error {
+		appendCalls++
+		if err := store.AppendVectors(batchID, records); err != nil {
+			return err
+		}
+		cancel()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("replayIngestSpool err = %v, want context.Canceled", err)
+	}
+	if appendCalls != 1 {
+		t.Fatalf("appendCalls = %d, want 1 (replay must stop after cancellation)", appendCalls)
+	}
+	walSize, err := store.VectorWALSize(b.ID)
+	if err != nil {
+		t.Fatalf("VectorWALSize: %v", err)
+	}
+	if walSize != 0 {
+		t.Fatalf("WAL size after cancelled replay = %d, want 0 (rolled back to baseline)", walSize)
+	}
+}

@@ -13,6 +13,7 @@ import os
 import struct
 import threading
 import unittest
+from unittest import mock
 
 import fd_burst
 
@@ -371,6 +372,76 @@ class BurstCLITest(unittest.TestCase):
         self.assertNotIn("Traceback", stderr)
         self.assertNotIn("SENSITIVE_INPUT_TEXT_LEAK", stderr)
         self.assertEqual(len(stderr.strip().splitlines()), 1)
+
+    def _run_two_window_completion(
+        self, summary: dict[str, object]
+    ) -> tuple[int, list[list[str]], int, str]:
+        spool = io.StringIO(
+            json.dumps({"type": "miss", "digest": "m1", "text": "miss one"}) + "\n"
+            + json.dumps({"type": "miss", "digest": "m2", "text": "miss two"}) + "\n"
+        )
+        canaries = [{"type": "canary", "digest": "c1", "text": "canary one"}]
+        embed_calls: list[list[str]] = []
+
+        def fake_embed(records: list[dict[str, str]], **kwargs: object) -> list[dict[str, str]]:
+            del kwargs
+            embed_calls.append([r["digest"] for r in records])
+            if len(embed_calls) > 2:
+                raise RuntimeError("should not embed stale window")
+            return [
+                {
+                    "type": r.get("type", "miss"),
+                    "digest": r["digest"],
+                    "embedding": "AAAA",
+                }
+                for r in records
+            ]
+
+        post_calls = 0
+
+        def fake_post(*args: object, **kwargs: object) -> dict[str, object]:
+            nonlocal post_calls
+            del args, kwargs
+            post_calls += 1
+            return dict(summary)
+
+        err_buf = io.StringIO()
+        with (
+            mock.patch.object(fd_burst, "spool_misses", return_value=(canaries, spool, 2)),
+            mock.patch.object(fd_burst, "embed_records", side_effect=fake_embed),
+            mock.patch.object(fd_burst, "post_ingest", side_effect=fake_post),
+            contextlib.redirect_stderr(err_buf),
+        ):
+            rc = fd_burst.main([
+                "--fd-url", "http://timeout.invalid",
+                "--batch-id", "batch_test1234567890",
+                "--tei-url", "http://timeout.invalid",
+                "--tei-api", "tei",
+                "--ingest-every", "1",
+            ])
+        return rc, embed_calls, post_calls, err_buf.getvalue()
+
+    def test_main_stops_after_completed_summary_before_stale_window(self) -> None:
+        rc, embed_calls, post_calls, _ = self._run_two_window_completion({
+            "status": "completed",
+            "remaining_misses": 0,
+            "output_file_id": "file-out",
+            "vectors_ingested": 0,
+            "parity": {},
+        })
+        self.assertEqual(rc, 0)
+        self.assertEqual(embed_calls, [["c1"], ["m1"]])
+        self.assertEqual(post_calls, 1)
+
+    def test_main_stops_after_completed_summary_with_remaining_misses_and_fails(self) -> None:
+        rc, embed_calls, post_calls, stderr = self._run_two_window_completion({
+            "status": "completed",
+            "remaining_misses": 1,
+        })
+        self.assertEqual(rc, 1)
+        self.assertEqual(embed_calls, [["c1"], ["m1"]])
+        self.assertEqual(post_calls, 1)
+        self.assertIn("did not complete", stderr)
 
 
 if __name__ == "__main__":
