@@ -247,8 +247,13 @@ func (s *Store) SaveFile(filename, purpose string, r io.Reader, maxBytes int64) 
 	}
 
 	contentPath := s.fileContentPath(id)
-	written, err := streamToFileAtomic(contentPath, r, effectiveLimit, limitErr)
+	quotaWriter := &quotaReservationWriter{store: s, limit: effectiveLimit, limitErr: limitErr}
+	written, err := streamToFileAtomic(contentPath, r, effectiveLimit, limitErr, func(dst io.Writer) io.Writer {
+		quotaWriter.dst = dst
+		return quotaWriter
+	})
 	if err != nil {
+		quotaWriter.release()
 		return nil, err
 	}
 
@@ -264,22 +269,64 @@ func (s *Store) SaveFile(filename, purpose string, r io.Reader, maxBytes int64) 
 		Status:    "processed",
 	}
 
+	reserved := quotaWriter.reserved
 	s.mu.Lock()
-	if s.maxStorageBytes > 0 && written > max(s.maxStorageBytes-s.usedBytes, 0) {
-		used := s.usedBytes
-		s.mu.Unlock()
-		_ = os.Remove(contentPath)
-		return nil, fmt.Errorf("%w: %d + %d exceeds %d bytes", ErrStorageQuotaExceeded, used, written, s.maxStorageBytes)
-	}
 	if err := writeJSONAtomic(s.fileMetaPath(id), obj); err != nil {
+		s.usedBytes = max(s.usedBytes-reserved, 0)
 		s.mu.Unlock()
 		_ = os.Remove(contentPath)
 		return nil, err
 	}
 	s.files[id] = cloneFileObject(obj)
-	s.usedBytes += written
+	s.usedBytes = max(s.usedBytes-reserved, 0) + written
 	s.mu.Unlock()
 	return obj, nil
+}
+
+// quotaReservationWriter reserves bytes against the store quota as an upload
+// streams to its temp file, then leaves them charged until SaveFile commits or
+// releases them on failure. This bounds total on-disk exposure across
+// concurrent uploads to the configured quota while preserving per-file limit
+// error classification.
+type quotaReservationWriter struct {
+	dst      io.Writer
+	store    *Store
+	limit    int64
+	limitErr error
+	written  int64
+	reserved int64
+}
+
+func (w *quotaReservationWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	n := int64(len(p))
+	if n > w.limit-w.written {
+		return 0, fmt.Errorf("%w: limit %d bytes", w.limitErr, w.limit)
+	}
+	if err := w.store.ReserveStorageBytes(n); err != nil {
+		return 0, err
+	}
+	w.reserved += n
+	written, err := w.dst.Write(p)
+	w.written += int64(written)
+	if int64(written) < n {
+		unused := n - int64(written)
+		w.store.ReleaseStorageBytes(unused)
+		w.reserved -= unused
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+	}
+	return written, err
+}
+
+func (w *quotaReservationWriter) release() {
+	if w.reserved > 0 {
+		w.store.ReleaseStorageBytes(w.reserved)
+		w.reserved = 0
+	}
 }
 
 // CreateGeneratedFile commits an already-prepared local temp file (such as a
@@ -704,12 +751,11 @@ func (s *Store) LoadVectorDigests(batchID string) (map[string]struct{}, error) {
 	if !ValidateID(batchIDPrefix, batchID) {
 		return nil, ErrInvalidID
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	out := make(map[string]struct{})
+	s.mu.RLock()
 	//nolint:gosec // G304: batchID validated strictly by ValidateID above
 	f, err := os.Open(s.batchVectorsPath(batchID))
+	s.mu.RUnlock()
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return out, nil
@@ -1008,7 +1054,7 @@ func cleanupTempFiles(dir string) {
 	}
 }
 
-func streamToFileAtomic(destPath string, r io.Reader, maxBytes int64, limitErr error) (int64, error) {
+func streamToFileAtomic(destPath string, r io.Reader, maxBytes int64, limitErr error, wrap func(io.Writer) io.Writer) (int64, error) {
 	if limitErr == nil {
 		limitErr = ErrFileTooLarge
 	}
@@ -1030,9 +1076,16 @@ func streamToFileAtomic(destPath string, r io.Reader, maxBytes int64, limitErr e
 	if readLimit < math.MaxInt64 {
 		readLimit++
 	}
+	out := io.Writer(tmp)
+	if wrap != nil {
+		out = wrap(tmp)
+	}
 	limited := io.LimitReader(r, readLimit)
-	written, err := io.Copy(tmp, limited)
+	written, err := io.Copy(out, limited)
 	if err != nil {
+		if errors.Is(err, ErrFileTooLarge) || errors.Is(err, ErrStorageQuotaExceeded) {
+			return 0, err
+		}
 		return 0, fmt.Errorf("write upload file: %w", err)
 	}
 	if written == 0 {

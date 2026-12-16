@@ -1,10 +1,13 @@
 package batch
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -316,5 +319,215 @@ func TestStoreReserveStorageBytesEnforcesQuotaAndReleases(t *testing.T) {
 	store.ReleaseStorageBytes(50)
 	if got := store.UsedStorageBytes(); got != 0 {
 		t.Fatalf("UsedStorageBytes after release = %d, want 0", got)
+	}
+}
+
+type gatedUploadReader struct {
+	first    []byte
+	gate     <-chan struct{}
+	afterErr error
+}
+
+func (r *gatedUploadReader) Read(p []byte) (int, error) {
+	if len(r.first) > 0 {
+		n := copy(p, r.first)
+		r.first = r.first[n:]
+		return n, nil
+	}
+	<-r.gate
+	if r.afterErr != nil {
+		return 0, r.afterErr
+	}
+	return 0, io.EOF
+}
+
+type chunkUploadReader struct {
+	chunks [][]byte
+}
+
+func (r *chunkUploadReader) Read(p []byte) (int, error) {
+	for len(r.chunks) > 0 {
+		chunk := r.chunks[0]
+		if len(chunk) == 0 {
+			r.chunks = r.chunks[1:]
+			continue
+		}
+		n := copy(p, chunk)
+		r.chunks[0] = chunk[n:]
+		return n, nil
+	}
+	return 0, io.EOF
+}
+
+func waitStoreUsedBytes(t *testing.T, store *Store, want int64) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		got := store.UsedStorageBytes()
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("UsedStorageBytes = %d, want %d", got, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestStoreSaveFileReservesQuotaWhileStreamingAndReleasesOnRejection(t *testing.T) {
+	store, err := NewStoreWithQuota(t.TempDir(), time.Hour, 100)
+	if err != nil {
+		t.Fatalf("NewStoreWithQuota: %v", err)
+	}
+
+	gateA := make(chan struct{})
+	readerA := &gatedUploadReader{first: []byte(strings.Repeat("a", 40)), gate: gateA}
+	type saveResult struct {
+		obj *FileObject
+		err error
+	}
+	doneA := make(chan saveResult, 1)
+	go func() {
+		obj, err := store.SaveFile("a.jsonl", FilePurposeBatch, readerA, 100)
+		doneA <- saveResult{obj: obj, err: err}
+	}()
+	waitStoreUsedBytes(t, store, 40)
+	if files := store.ListFiles(); len(files) != 0 {
+		t.Fatalf("in-progress upload committed %d files before completion", len(files))
+	}
+
+	readerB := &chunkUploadReader{chunks: [][]byte{
+		[]byte(strings.Repeat("b", 40)),
+		[]byte(strings.Repeat("b", 21)),
+	}}
+	if _, err := store.SaveFile("b.jsonl", FilePurposeBatch, readerB, 100); !errors.Is(err, ErrStorageQuotaExceeded) {
+		t.Fatalf("quota rejection err = %v, want ErrStorageQuotaExceeded", err)
+	}
+	if got := store.UsedStorageBytes(); got != 40 {
+		t.Fatalf("UsedStorageBytes after quota rejection = %d, want 40 (partial reservation released)", got)
+	}
+
+	close(gateA)
+	resA := <-doneA
+	if resA.err != nil || resA.obj == nil || resA.obj.Bytes != 40 {
+		t.Fatalf("in-progress upload result err=%v obj=%+v", resA.err, resA.obj)
+	}
+	if got := store.UsedStorageBytes(); got != 40 {
+		t.Fatalf("UsedStorageBytes after commit = %d, want 40", got)
+	}
+
+	boom := errors.New("upload aborted")
+	gateC := make(chan struct{})
+	readerC := &gatedUploadReader{first: []byte(strings.Repeat("c", 30)), gate: gateC, afterErr: boom}
+	doneC := make(chan error, 1)
+	go func() {
+		_, err := store.SaveFile("c.jsonl", FilePurposeBatch, readerC, 100)
+		doneC <- err
+	}()
+	waitStoreUsedBytes(t, store, 70)
+	close(gateC)
+	if errC := <-doneC; !errors.Is(errC, boom) {
+		t.Fatalf("aborted upload err = %v, want injected failure", errC)
+	}
+	if got := store.UsedStorageBytes(); got != 40 {
+		t.Fatalf("UsedStorageBytes after aborted upload = %d, want 40", got)
+	}
+	if files := store.ListFiles(); len(files) != 1 {
+		t.Fatalf("committed files = %d, want 1", len(files))
+	}
+}
+
+//nolint:gocyclo // FIFO setup and goroutine select branches are inherent to the lock test.
+func TestStoreLoadVectorDigestsReleasesReadLockDuringScan(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX named pipes required")
+	}
+	mkfifo, err := exec.LookPath("mkfifo")
+	if err != nil {
+		t.Skip("mkfifo unavailable")
+	}
+	dir := t.TempDir()
+	now := time.Unix(1700000000, 0)
+	store := mustNewTestStore(t, dir, now)
+	batchID, err := GenerateID(batchIDPrefix)
+	if err != nil {
+		t.Fatalf("GenerateID: %v", err)
+	}
+	if err := store.SaveBatch(&Job{
+		ID: batchID, Object: ObjectBatch, Endpoint: EndpointEmbeddings,
+		CompletionWindow: DefaultCompletionWindow, Status: StatusInProgress,
+		CreatedAt: now.Unix(), ExpiresAt: now.Add(time.Hour).Unix(),
+	}); err != nil {
+		t.Fatalf("SaveBatch: %v", err)
+	}
+	fifoPath := filepath.Join(dir, "batches", batchID+".vectors.jsonl")
+	//nolint:gosec // G204: mkfifo resolved from PATH; fifoPath is under t.TempDir.
+	if out, err := exec.Command(mkfifo, fifoPath).CombinedOutput(); err != nil {
+		t.Fatalf("mkfifo: %v: %s", err, out)
+	}
+
+	type loadResult struct {
+		digests map[string]struct{}
+		err     error
+	}
+	loadDone := make(chan loadResult, 1)
+	go func() {
+		digests, err := store.LoadVectorDigests(batchID)
+		loadDone <- loadResult{digests: digests, err: err}
+	}()
+
+	writerReady := make(chan *os.File, 1)
+	writerErr := make(chan error, 1)
+	go func() {
+		wf, err := os.OpenFile(fifoPath, os.O_WRONLY, 0) //nolint:gosec // G304: fifoPath is under t.TempDir.
+		if err != nil {
+			writerErr <- err
+			return
+		}
+		writerReady <- wf
+	}()
+	var wf *os.File
+	select {
+	case wf = <-writerReady:
+	case err := <-writerErr:
+		t.Fatalf("open FIFO writer: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out opening FIFO writer")
+	}
+
+	// Filling the pipe beyond its capacity forces the reader to be scheduled
+	// past os.Open (and its RUnlock), then the open writer keeps the scan
+	// blocked waiting for more data.
+	line := []byte("{\"digest\":\"d1\",\"embedding\":\"x\"}\n")
+	if _, err := wf.Write(bytes.Repeat(line, 20000)); err != nil {
+		_ = wf.Close()
+		t.Fatalf("write FIFO: %v", err)
+	}
+	updated := make(chan error, 1)
+	go func() {
+		_, err := store.UpdateBatch(batchID, func(*Job) error { return nil })
+		updated <- err
+	}()
+	select {
+	case err := <-updated:
+		if err != nil {
+			_ = wf.Close()
+			<-loadDone
+			t.Fatalf("UpdateBatch: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		_ = wf.Close()
+		<-loadDone
+		t.Fatal("UpdateBatch blocked while LoadVectorDigests scanned; RLock held too long")
+	}
+	if err := wf.Close(); err != nil {
+		t.Fatalf("close FIFO writer: %v", err)
+	}
+	res := <-loadDone
+	if res.err != nil {
+		t.Fatalf("LoadVectorDigests: %v", res.err)
+	}
+	if _, ok := res.digests["d1"]; !ok {
+		t.Fatalf("LoadVectorDigests = %#v, want digest d1", res.digests)
 	}
 }

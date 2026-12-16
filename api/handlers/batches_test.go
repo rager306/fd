@@ -3,6 +3,7 @@ package handlers
 import (
 	"bufio"
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -385,6 +386,48 @@ func TestBatchHTTPMultipartPurposeAfterFileOversizeIngestAndCacheControl(t *test
 	r.ServeHTTP(oversizedIngest, httptest.NewRequest(http.MethodPost, "/v1/batches/"+job.ID+"/ingest", strings.NewReader(strings.Repeat("x", 80<<10))))
 	if oversizedIngest.Code != http.StatusRequestEntityTooLarge || !strings.Contains(oversizedIngest.Body.String(), CodePayloadTooLarge) {
 		t.Fatalf("oversize ingest = %d %s, want 413 payload_too_large", oversizedIngest.Code, oversizedIngest.Body.String())
+	}
+}
+
+func TestBatchHandlerWriteBatchErrorCorruptDeflate(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	writeBatchError(c, "body", flate.CorruptInputError(1))
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), CodeInvalidJSON) {
+		t.Fatalf("corrupt deflate error = %d %s, want 400 invalid_json", w.Code, w.Body.String())
+	}
+}
+
+func TestBatchHTTPIngestCorruptDeflateReturnsInvalidJSON(t *testing.T) {
+	r := newTestBatchRouter(t, false, 1<<20)
+	input := `{"custom_id":"cg1","method":"POST","url":"/v1/embeddings","body":{"input":"corrupt-deflate"}}` + "\n"
+	upW := uploadMultipartJSONL(t, r, "corrupt.jsonl", "batch", input)
+	if upW.Code != http.StatusOK {
+		t.Fatalf("upload status = %d %s", upW.Code, upW.Body.String())
+	}
+	var fileObj batch.FileObject
+	if err := json.Unmarshal(upW.Body.Bytes(), &fileObj); err != nil {
+		t.Fatalf("unmarshal file: %v", err)
+	}
+	createBody := `{"input_file_id":"` + fileObj.ID + `","endpoint":"/v1/embeddings","fd_options":{"execution_mode":"external"}}`
+	crW := httptest.NewRecorder()
+	r.ServeHTTP(crW, httptest.NewRequest(http.MethodPost, "/v1/batches", strings.NewReader(createBody)))
+	if crW.Code != http.StatusOK {
+		t.Fatalf("create batch status = %d %s", crW.Code, crW.Body.String())
+	}
+	var job batch.Job
+	if err := json.Unmarshal(crW.Body.Bytes(), &job); err != nil {
+		t.Fatalf("unmarshal job: %v", err)
+	}
+
+	corruptGzip := []byte{0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff}
+	req := httptest.NewRequest(http.MethodPost, "/v1/batches/"+job.ID+"/ingest", bytes.NewReader(corruptGzip))
+	req.Header.Set("Content-Encoding", "gzip")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), CodeInvalidJSON) {
+		t.Fatalf("corrupt gzip ingest = %d %s, want 400 invalid_json", w.Code, w.Body.String())
 	}
 }
 

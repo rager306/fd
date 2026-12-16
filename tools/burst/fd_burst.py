@@ -45,6 +45,41 @@ def _retry_delay(attempt: int, base_delay: float = 0.5) -> float:
     return (base_delay * (2**attempt)) + random.uniform(0.0, base_delay * 0.5)
 
 
+class _HTTPError(RuntimeError):
+    """Sanitized HTTP failure carrying the upstream status code."""
+
+    def __init__(self, message: str, status_code: int) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _error_metadata(body: str) -> str:
+    """Extract bounded, non-sensitive structured error metadata only."""
+    try:
+        parsed = json.loads(body)
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(parsed, dict):
+        return ""
+    err = parsed.get("error")
+    if not isinstance(err, dict):
+        return ""
+    parts: list[str] = []
+    for key in ("type", "code"):
+        value = err.get(key)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, (str, int)) and value != "":
+            parts.append(f"error.{key}={str(value)[:64]}")
+    return " ".join(parts)
+
+
+def _sanitized_http_error(prefix: str, status_code: int, body: str) -> _HTTPError:
+    meta = _error_metadata(body)
+    suffix = f" ({meta})" if meta else ""
+    return _HTTPError(f"{prefix} (HTTP {status_code}){suffix}", status_code)
+
+
 def _urlopen_with_retry(
     req: urllib.request.Request,
     timeout: float,
@@ -61,7 +96,7 @@ def _urlopen_with_retry(
                 time.sleep(_retry_delay(attempt))
                 last_err = exc
                 continue
-            raise RuntimeError(f"HTTP {exc.code} from {req.full_url}: {body[:400]}") from exc
+            raise _sanitized_http_error(f"HTTP {exc.code} from {req.full_url}", exc.code, body) from exc
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             if attempt < max_retries:
                 time.sleep(_retry_delay(attempt))
@@ -122,7 +157,7 @@ def spool_misses(
                     time.sleep(_retry_delay(attempt, retry_base_delay))
                     last_err = exc
                     continue
-                raise RuntimeError(f"GET /misses failed (HTTP {exc.code}): {body[:400]}") from exc
+                raise _sanitized_http_error("GET /misses failed", exc.code, body) from exc
             except (
                 urllib.error.URLError,
                 http.client.HTTPException,
@@ -190,12 +225,28 @@ def embed_chunk_tei(
             raise RuntimeError(f"TEI /embed returned {len(parsed) if isinstance(parsed, list) else type(parsed).__name__}, expected {len(texts)} vectors")
         return [encode_float32_base64(v) for v in parsed]
 
-    items = parsed.get("data")
+    items = parsed.get("data") if isinstance(parsed, dict) else None
     if not isinstance(items, list) or len(items) != len(texts):
         raise RuntimeError(f"OpenAI /v1/embeddings returned {len(items) if isinstance(items, list) else 'invalid'} items, expected {len(texts)}")
-    items_sorted = sorted(items, key=lambda x: int(x.get("index", 0)))
+    indexed: list[tuple[int, dict[str, Any]]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise RuntimeError("OpenAI /v1/embeddings returned a non-object item")
+        idx = item.get("index")
+        if isinstance(idx, bool) or not isinstance(idx, int):
+            raise RuntimeError("OpenAI /v1/embeddings returned an item with a missing or invalid index")
+        indexed.append((idx, item))
+    indexes = [idx for idx, _ in indexed]
+    if len(set(indexes)) != len(indexes):
+        raise RuntimeError("OpenAI /v1/embeddings returned duplicate item indexes")
+    if any(idx < 0 or idx >= len(texts) for idx in indexes):
+        raise RuntimeError("OpenAI /v1/embeddings returned an out-of-range item index")
+    indexed.sort(key=lambda pair: pair[0])
+    sorted_indexes = [idx for idx, _ in indexed]
+    if sorted_indexes != list(range(len(texts))):
+        raise RuntimeError("OpenAI /v1/embeddings returned a non-permutation index set")
     out: list[str] = []
-    for item in items_sorted:
+    for item in (item for _, item in indexed):
         emb = item.get("embedding")
         if isinstance(emb, str):
             out.append(emb)
@@ -247,6 +298,28 @@ def embed_records(
     return merged
 
 
+def fetch_batch_status(
+    fd_url: str,
+    batch_id: str,
+    fd_api_key: str,
+    timeout: float,
+) -> dict[str, Any]:
+    url = f"{fd_url.rstrip('/')}/v1/batches/{batch_id}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {fd_api_key}",
+            "Accept": "application/json",
+        },
+        method="GET",
+    )
+    resp_bytes = _urlopen_with_retry(req, timeout=timeout)
+    parsed = json.loads(resp_bytes.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise RuntimeError("GET /v1/batches returned a non-object response")
+    return parsed
+
+
 def post_ingest(
     fd_url: str,
     batch_id: str,
@@ -269,7 +342,20 @@ def post_ingest(
 
     url = f"{fd_url.rstrip('/')}/v1/batches/{batch_id}/ingest"
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    resp_bytes = _urlopen_with_retry(req, timeout=timeout, max_retries=1)
+    try:
+        resp_bytes = _urlopen_with_retry(req, timeout=timeout, max_retries=1)
+    except _HTTPError as exc:
+        if exc.status_code != 409:
+            raise
+        batch = fetch_batch_status(fd_url, batch_id, fd_api_key, timeout)
+        if batch.get("status") == "completed":
+            return {
+                "status": "completed",
+                "remaining_misses": 0,
+                "output_file_id": batch.get("output_file_id", ""),
+                "vectors_ingested": 0,
+            }
+        raise
     return json.loads(resp_bytes.decode("utf-8"))
 
 
@@ -304,78 +390,86 @@ def main(argv: list[str] | None = None) -> int:
     tei_api_key = os.environ.get("TEI_API_KEY", "").strip()
     started = time.monotonic()
 
-    canaries, spool, total_misses = spool_misses(
-        args.fd_url,
-        args.batch_id,
-        fd_api_key,
-        timeout=max(args.timeout, 120.0),
-    )
     try:
-        print(f"[fd-burst] batch={args.batch_id} canaries={len(canaries)} misses={total_misses}")
-        if args.dry_run:
-            return 0
-        if not canaries:
-            print("error: /misses stream returned zero golden canaries", file=sys.stderr)
-            return 1
-
-        canary_vecs = embed_records(
-            canaries,
-            tei_url=args.tei_url,
-            tei_api=args.tei_api,
-            tei_api_key=tei_api_key,
-            model_id=args.model,
-            chunk_size=min(max(args.chunk_size, 1), 32),
-            concurrency=1,
-            timeout=args.timeout,
+        canaries, spool, total_misses = spool_misses(
+            args.fd_url,
+            args.batch_id,
+            fd_api_key,
+            timeout=max(args.timeout, 120.0),
         )
+    except RuntimeError as exc:
+        print(f"error: {' '.join(str(exc).split())}", file=sys.stderr)
+        return 1
+    try:
+        try:
+            print(f"[fd-burst] batch={args.batch_id} canaries={len(canaries)} misses={total_misses}")
+            if args.dry_run:
+                return 0
+            if not canaries:
+                print("error: /misses stream returned zero golden canaries", file=sys.stderr)
+                return 1
 
-        if total_misses == 0:
-            last_summary = post_ingest(
-                args.fd_url,
-                args.batch_id,
-                fd_api_key,
-                canary_vecs,
-                [],
-                not args.no_gzip,
-                timeout=max(args.timeout, 120.0),
-            )
-            return _verify_completed_status(args.batch_id, last_summary)
-
-        step = max(args.ingest_every, 1)
-        total_ingested = 0
-        last_summary = {}
-        for window in iter_spooled_windows(spool, step):
-            miss_vecs = embed_records(
-                window,
+            canary_vecs = embed_records(
+                canaries,
                 tei_url=args.tei_url,
                 tei_api=args.tei_api,
                 tei_api_key=tei_api_key,
                 model_id=args.model,
-                chunk_size=max(args.chunk_size, 1),
-                concurrency=max(args.concurrency, 1),
+                chunk_size=min(max(args.chunk_size, 1), 32),
+                concurrency=1,
                 timeout=args.timeout,
             )
-            last_summary = post_ingest(
-                args.fd_url,
-                args.batch_id,
-                fd_api_key,
-                canary_vecs,
-                miss_vecs,
-                not args.no_gzip,
-                timeout=max(args.timeout, 180.0),
-            )
-            total_ingested += int(last_summary.get("vectors_ingested", len(miss_vecs)))
-            parity = last_summary.get("parity", {})
-            elapsed = max(time.monotonic() - started, 0.001)
-            print(
-                f"[fd-burst] progress={total_ingested}/{total_misses} "
-                f"rate={total_ingested/elapsed:.1f} texts/s "
-                f"parity_min_cos={parity.get('min_cosine', 0):.6f} "
-                f"remaining={last_summary.get('remaining_misses', '?')} "
-                f"status={last_summary.get('status', '?')}"
-            )
 
-        return _verify_completed_status(args.batch_id, last_summary)
+            if total_misses == 0:
+                last_summary = post_ingest(
+                    args.fd_url,
+                    args.batch_id,
+                    fd_api_key,
+                    canary_vecs,
+                    [],
+                    not args.no_gzip,
+                    timeout=max(args.timeout, 120.0),
+                )
+                return _verify_completed_status(args.batch_id, last_summary)
+
+            step = max(args.ingest_every, 1)
+            total_ingested = 0
+            last_summary = {}
+            for window in iter_spooled_windows(spool, step):
+                miss_vecs = embed_records(
+                    window,
+                    tei_url=args.tei_url,
+                    tei_api=args.tei_api,
+                    tei_api_key=tei_api_key,
+                    model_id=args.model,
+                    chunk_size=max(args.chunk_size, 1),
+                    concurrency=max(args.concurrency, 1),
+                    timeout=args.timeout,
+                )
+                last_summary = post_ingest(
+                    args.fd_url,
+                    args.batch_id,
+                    fd_api_key,
+                    canary_vecs,
+                    miss_vecs,
+                    not args.no_gzip,
+                    timeout=max(args.timeout, 180.0),
+                )
+                total_ingested += int(last_summary.get("vectors_ingested", len(miss_vecs)))
+                parity = last_summary.get("parity", {})
+                elapsed = max(time.monotonic() - started, 0.001)
+                print(
+                    f"[fd-burst] progress={total_ingested}/{total_misses} "
+                    f"rate={total_ingested/elapsed:.1f} texts/s "
+                    f"parity_min_cos={parity.get('min_cosine', 0):.6f} "
+                    f"remaining={last_summary.get('remaining_misses', '?')} "
+                    f"status={last_summary.get('status', '?')}"
+                )
+
+            return _verify_completed_status(args.batch_id, last_summary)
+        except RuntimeError as exc:
+            print(f"error: {' '.join(str(exc).split())}", file=sys.stderr)
+            return 1
     finally:
         spool.close()
 

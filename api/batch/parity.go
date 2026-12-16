@@ -1,6 +1,7 @@
 package batch
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -80,6 +81,29 @@ func DecodeBase64Vector(b64 string) ([]float32, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid base64 embedding: %w", err)
 	}
+	return decodeVectorBytes(raw)
+}
+
+// decodeBase64VectorCanonical decodes an embedding once, validates dimensions
+// and finiteness, and returns the decoded vector plus the canonical base64
+// encoding of the raw little-endian bytes (no CR/LF and no non-zero trailing
+// pad bits) and the SHA-256 fingerprint of those raw bytes. Raw-byte
+// fingerprinting makes duplicate detection independent of the wire base64 form.
+func decodeBase64VectorCanonical(b64 string) (vec []float32, canonicalB64 string, fingerprint [sha256.Size]byte, err error) {
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return nil, "", fingerprint, fmt.Errorf("invalid base64 embedding: %w", err)
+	}
+	vec, err = decodeVectorBytes(raw)
+	if err != nil {
+		return nil, "", fingerprint, err
+	}
+	canonicalB64 = base64.StdEncoding.EncodeToString(raw)
+	fingerprint = sha256.Sum256(raw)
+	return vec, canonicalB64, fingerprint, nil
+}
+
+func decodeVectorBytes(raw []byte) ([]float32, error) {
 	if len(raw) != CanonicalDim*4 {
 		return nil, fmt.Errorf("unexpected embedding byte length %d, want %d", len(raw), CanonicalDim*4)
 	}

@@ -2,13 +2,16 @@ package batch
 
 import (
 	"bufio"
+	"compress/flate"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -83,13 +86,16 @@ func (s *ingestSpool) cleanup() {
 }
 
 // decodeIngestToSpool validates every JSONL record, collects the canary vectors
-// for the parity gate, and spools accepted miss embeddings verbatim. Only the
-// fixed canary set and this request's digest set stay in memory; each miss
-// vector is decoded for validation and then dropped.
+// for the parity gate, and spools accepted miss embeddings in canonical base64.
+// Only the fixed canary set and this request's digest set stay in memory; each
+// miss vector is decoded for validation and then dropped. Duplicate records are
+// compared by their decoded raw-byte fingerprint, so non-canonical base64 forms
+// of the same vector collapse cleanly while conflicting payloads are rejected.
 func decodeIngestToSpool(r io.Reader, allowedTexts map[string]string, spool *ingestSpool) (map[string][]float32, error) {
 	allowedCanaries := allowedCanaryDigestSet()
 	canaries := make(map[string][]float32, len(allowedCanaries))
-	seen := make(map[string]struct{}, ingestWindowSize)
+	seenCanaries := make(map[string][sha256.Size]byte, len(allowedCanaries))
+	seen := make(map[string][sha256.Size]byte, ingestWindowSize)
 
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64<<10), maxIngestLineBytes)
@@ -104,15 +110,19 @@ func decodeIngestToSpool(r io.Reader, allowedTexts map[string]string, spool *ing
 		if err := json.Unmarshal([]byte(raw), &rec); err != nil {
 			return nil, fmt.Errorf("%w: malformed JSONL at line %d", ErrInvalidBatchFile, lineNo)
 		}
-		// base64.StdEncoding ignores CR/LF, but JSON escapes each as two bytes;
-		// strip them so the spool reservation matches the serialized record size.
-		embedding := normalizeBase64Embedding(rec.Embedding)
-		vec, err := DecodeBase64Vector(embedding)
+		vec, canonicalB64, fingerprint, err := decodeBase64VectorCanonical(rec.Embedding)
 		if err != nil {
 			return nil, fmt.Errorf("%w: line %d: %w", ErrInvalidBatchFile, lineNo, err)
 		}
 		switch rec.Type {
 		case MissRecordCanary:
+			if prev, dup := seenCanaries[rec.Digest]; dup {
+				if prev != fingerprint {
+					return nil, fmt.Errorf("%w: conflicting duplicate canary embedding for digest %s at line %d", ErrInvalidBatchFile, rec.Digest, lineNo)
+				}
+				continue
+			}
+			seenCanaries[rec.Digest] = fingerprint
 			if _, ok := allowedCanaries[rec.Digest]; ok {
 				canaries[rec.Digest] = vec
 			}
@@ -120,11 +130,14 @@ func decodeIngestToSpool(r io.Reader, allowedTexts map[string]string, spool *ing
 			if _, ok := allowedTexts[rec.Digest]; !ok {
 				continue
 			}
-			if _, dup := seen[rec.Digest]; dup {
+			if prev, dup := seen[rec.Digest]; dup {
+				if prev != fingerprint {
+					return nil, fmt.Errorf("%w: conflicting duplicate embedding for digest %s at line %d", ErrInvalidBatchFile, rec.Digest, lineNo)
+				}
 				continue
 			}
-			seen[rec.Digest] = struct{}{}
-			if err := spool.append(VectorCheckpoint{Digest: rec.Digest, Embedding: embedding}); err != nil {
+			seen[rec.Digest] = fingerprint
+			if err := spool.append(VectorCheckpoint{Digest: rec.Digest, Embedding: canonicalB64}); err != nil {
 				return nil, err
 			}
 		default:
@@ -135,16 +148,6 @@ func decodeIngestToSpool(r io.Reader, allowedTexts map[string]string, spool *ing
 		return nil, classifyIngestScanError(err)
 	}
 	return canaries, nil
-}
-
-// normalizeBase64Embedding removes the CR/LF bytes that base64.StdEncoding
-// accepts and ignores, keeping spooled embeddings canonical for exact size
-// accounting.
-func normalizeBase64Embedding(b64 string) string {
-	if !strings.ContainsAny(b64, "\r\n") {
-		return b64
-	}
-	return strings.NewReplacer("\r", "", "\n", "").Replace(b64)
 }
 
 // ingestAppender appends validated ingest vectors to the durable checkpoint WAL.
@@ -174,11 +177,19 @@ func (m *Manager) replayIngestSpool(
 	if err != nil {
 		return err
 	}
+	var existing *VectorWALReader
+	if baseline > 0 {
+		existing, err = m.store.OpenVectorWALReader(batchID)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = existing.Close() }()
+	}
 	dec, err := spool.rewind()
 	if err != nil {
 		return err
 	}
-	return m.replayIngestWindows(ctx, dec, batchID, uniqueTexts, baseline, appendVectors)
+	return m.replayIngestWindows(ctx, dec, batchID, uniqueTexts, baseline, existing, appendVectors)
 }
 
 // replayIngestWindows decodes the spooled records and flushes them in bounded
@@ -189,6 +200,7 @@ func (m *Manager) replayIngestWindows(
 	batchID string,
 	uniqueTexts map[string]string,
 	baseline int64,
+	existing *VectorWALReader,
 	appendVectors ingestAppender,
 ) error {
 	recs := make([]VectorCheckpoint, 0, ingestWindowSize)
@@ -217,6 +229,18 @@ func (m *Manager) replayIngestWindows(
 		}
 		if err != nil {
 			return m.rollbackIngestWAL(batchID, baseline, fmt.Errorf("%w: read ingest spool: %w", ErrInvalidBatchFile, err))
+		}
+		if existing != nil {
+			if existingVec, ok := existing.Get(rec.Digest); ok {
+				spooledVec, err := DecodeBase64Vector(rec.Embedding)
+				if err != nil {
+					return m.rollbackIngestWAL(batchID, baseline, fmt.Errorf("%w: spooled ingest record: %w", ErrInvalidBatchFile, err))
+				}
+				if !slices.Equal(existingVec, spooledVec) {
+					return m.rollbackIngestWAL(batchID, baseline, fmt.Errorf("%w: conflicting duplicate embedding for digest %s", ErrInvalidBatchFile, rec.Digest))
+				}
+				continue
+			}
 		}
 		recs = append(recs, rec)
 		// Pass 1 already validated every embedding; only the cache needs the
@@ -256,6 +280,10 @@ func classifyIngestScanError(err error) error {
 	case errors.Is(err, gzip.ErrChecksum), errors.Is(err, gzip.ErrHeader), errors.Is(err, io.ErrUnexpectedEOF):
 		return fmt.Errorf("%w: corrupt compressed stream", ErrInvalidBatchFile)
 	default:
+		var corrupt flate.CorruptInputError
+		if errors.As(err, &corrupt) {
+			return fmt.Errorf("%w: corrupt compressed stream", ErrInvalidBatchFile)
+		}
 		return fmt.Errorf("read ingest stream: %w", err)
 	}
 }

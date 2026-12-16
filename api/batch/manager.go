@@ -911,17 +911,26 @@ func (m *Manager) cleanupOrphanFiles(files ...*FileObject) {
 
 func (m *Manager) finalizeCancelled(batchID string) {
 	now := m.now().Unix()
+	changed := false
 	_, _ = m.store.UpdateBatch(batchID, func(b *Job) error {
+		if b.Status.IsTerminal() {
+			return nil
+		}
 		b.Status = StatusCancelled
 		b.CancelledAt = now
+		changed = true
 		return nil
 	})
+	if !changed {
+		return
+	}
 	m.store.RemoveVectorWAL(batchID)
 	m.observeJobState(string(StatusCancelled))
 }
 
 func (m *Manager) failBatch(batchID, code, msg string) {
 	now := m.now().Unix()
+	changed := false
 	_, _ = m.store.UpdateBatch(batchID, func(b *Job) error {
 		if b.Status.IsTerminal() {
 			return nil
@@ -932,8 +941,12 @@ func (m *Manager) failBatch(batchID, code, msg string) {
 			Object: ObjectList,
 			Data:   []ItemError{{Code: code, Message: msg}},
 		}
+		changed = true
 		return nil
 	})
+	if !changed {
+		return
+	}
 	m.store.RemoveVectorWAL(batchID)
 	m.observeJobState(string(StatusFailed))
 }
