@@ -120,7 +120,7 @@ Start only the candidate. The production stack is not touched:
 
 ```bash
 docker compose -f tools/model_ab/docker-compose.ab.yaml up -d
-curl -fsS http://localhost:30081/health
+curl -fsS http://127.0.0.1:30081/health
 ```
 
 The container runs the same `cpu-1.9.4` image, the same `--max-batch-tokens 8192`
@@ -142,7 +142,7 @@ Run the comparison:
 ```bash
 python3 tools/model_ab/run_ab.py \
   --baseline-url http://localhost:30080 \
-  --candidate-url http://localhost:30081 \
+  --candidate-url http://127.0.0.1:30081 \
   --pairs tools/model_ab/pairs.example.jsonl \
   --out .gsd/runtime/model-ab/report.json \
   --batch-size 16 \

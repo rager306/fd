@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 ### Security
 
 - Raised the Go module and CI toolchain minimum (`api/go.mod`, `tests/integration/go.mod`) to Go `1.26.12`, upgraded indirect `golang.org/x/net` to `v0.64.0`, and updated both Docker builders (`api/Dockerfile`, `api/Dockerfile.tests`) to `golang:1.27.5-alpine` to remediate `GO-2026-7049`, `GO-2026-7051`, and `GO-2026-7052`.
+- Perf validation script now sends `Authorization: Bearer $FD_API_KEY` from the environment when set (protected routes fail closed without it), and the model A/B candidate compose file now binds `127.0.0.1:30081` instead of `0.0.0.0`.
 
 ### Added
 
@@ -29,6 +30,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Changed
 
+- Bounded `/v1/batches/:id/ingest` memory: validated JSONL records now spool to a temporary file and replay into the checkpoint WAL and tiered cache in fixed 128-vector windows (`api/batch/ingest.go`), with a quota preflight that still rejects an over-quota stream before any record is written and a paged cache-digest lookup for batch estimation/finalization.
 - Hardened persistent Batch API and GPU burst CLI for 500K+ scale under a `1G` container RAM cap (`api/batch`, `api/handlers/batches.go`, `api/main.go`, `tools/burst/fd_burst.py`):
   - Replaced full in-memory vector maps (`map[string][]float32`) across `CreateBatch`, `ExportMisses`, `IngestVectors`, and `runLocalBatch` with digest-only progress tracking (`Store.LoadVectorDigests`) plus an O(1)-RAM lazy WAL byte-offset reader (`Store.OpenVectorWALReader`) and bounded 128-digest batched output materialization (`MaterializeOutputBatched`).
   - Added global disk quota enforcement (`FD_BATCH_MAX_STORAGE_BYTES`, default `2 GiB`, `Store.UsedStorageBytes`, `ErrStorageQuotaExceeded` → `413 payload_too_large`) across file uploads and vector WAL appends with immediate reclamation on file delete, WAL cleanup, and TTL GC.

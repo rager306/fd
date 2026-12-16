@@ -109,6 +109,15 @@ func (s *Store) remainingQuotaLocked() int64 {
 	return max(s.maxStorageBytes-s.usedBytes, 0)
 }
 
+// RemainingVectorWALBytes returns the bytes available for new vector WAL
+// records under the global storage quota, without crediting any batch's
+// existing WAL bytes. Returns 0 when no quota is set.
+func (s *Store) RemainingVectorWALBytes() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.remainingQuotaLocked()
+}
+
 // RemainingStorageForBatch returns the byte budget available for materializing
 // output/error files for batchID, crediting back batchID's WAL bytes because
 // the WAL is deleted immediately upon completion. Returns 0 when no quota is set.
@@ -507,6 +516,10 @@ func (s *Store) ActiveBatchCount() int {
 	return n
 }
 
+// vectorWALRecordOverhead is the per-record JSON envelope allowance used when
+// estimating a WAL append against the storage quota.
+const vectorWALRecordOverhead = 32
+
 // VectorCheckpoint is one durable line in batches/<id>.vectors.jsonl.
 type VectorCheckpoint struct {
 	Digest    string `json:"digest"`
@@ -534,7 +547,7 @@ func (s *Store) AppendVectors(batchID string, records []VectorCheckpoint) error 
 		avail := max(s.maxStorageBytes-s.usedBytes, 0)
 		var estBytes int64
 		for _, rec := range records {
-			recSize := int64(len(rec.Digest)) + int64(len(rec.Embedding)) + 32
+			recSize := int64(len(rec.Digest)+len(rec.Embedding)) + vectorWALRecordOverhead
 			if recSize > avail-estBytes {
 				return fmt.Errorf("%w: wal append exceeds %d byte quota (used=%d)", ErrStorageQuotaExceeded, s.maxStorageBytes, s.usedBytes)
 			}
@@ -571,6 +584,52 @@ func (s *Store) AppendVectors(batchID string, records []VectorCheckpoint) error 
 		s.walBytes[batchID] = info.Size()
 		s.usedBytes = max(s.usedBytes-prev+info.Size(), 0)
 	}
+	return nil
+}
+
+// VectorWALSize returns the current byte size of batchID's checkpoint WAL.
+func (s *Store) VectorWALSize(batchID string) (int64, error) {
+	if !ValidateID(batchIDPrefix, batchID) {
+		return 0, ErrInvalidID
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	info, err := os.Stat(s.batchVectorsPath(batchID))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("stat vector wal for %s: %w", batchID, err)
+	}
+	return info.Size(), nil
+}
+
+// TruncateVectorWAL restores batchID's checkpoint WAL to size bytes after a
+// failed multi-window append and keeps the quota accounting in sync.
+func (s *Store) TruncateVectorWAL(batchID string, size int64) error {
+	if !ValidateID(batchIDPrefix, batchID) {
+		return ErrInvalidID
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	//nolint:gosec // G304: batchID validated strictly by ValidateID above
+	f, err := os.OpenFile(s.batchVectorsPath(batchID), os.O_RDWR, filePerm)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open vector wal for %s: %w", batchID, err)
+	}
+	defer func() { _ = f.Close() }()
+	if err := f.Truncate(size); err != nil {
+		return fmt.Errorf("truncate vector wal for %s: %w", batchID, err)
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync vector wal for %s: %w", batchID, err)
+	}
+	prev := s.walBytes[batchID]
+	s.walBytes[batchID] = size
+	s.usedBytes = max(s.usedBytes-prev+size, 0)
 	return nil
 }
 

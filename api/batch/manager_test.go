@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -402,6 +403,24 @@ func assertDriftedIngestRejected(t *testing.T, mgr *Manager, emb *deterministicE
 	if _, hit := tiered.GetIfPresent(context.Background(), "ext-one", CanonicalDim); hit || parityFailed.Load() != 1 {
 		t.Fatal("drifted ingest must not populate cache and must record parity failure")
 	}
+	digests, err := mgr.store.LoadVectorDigests(batchID)
+	if err != nil || len(digests) != 0 {
+		t.Fatalf("drifted ingest wrote %d WAL records (err=%v), want none", len(digests), err)
+	}
+	assertNoIngestSpoolFiles(t, mgr.store)
+}
+
+func assertNoIngestSpoolFiles(t *testing.T, store *Store) {
+	t.Helper()
+	entries, err := os.ReadDir(store.filesDir)
+	if err != nil {
+		t.Fatalf("ReadDir files dir: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), "ingest-spool") {
+			t.Fatalf("ingest spool temp file leaked: %s", entry.Name())
+		}
+	}
 }
 
 func assertChunkedValidIngestCompletes(t *testing.T, mgr *Manager, emb *deterministicEmbedder, tiered *cache.TieredCache, batchID string, canaries, misses []MissLine, parityPassed *atomic.Int32) {
@@ -475,17 +494,233 @@ func TestManagerReadinessGateTransientRetryAndConcurrentIngestCancelRace(t *test
 	}
 }
 
+func TestManagerIngestSpoolsLargeChunkAcrossWindows(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	local := cache.NewLocalCacheWithBudget(2000, 32<<20, time.Minute)
+	defer func() { _ = local.Close() }()
+	tiered := cache.NewTieredCache(local, nil, time.Minute)
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, tiered, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	var input strings.Builder
+	const total = 200
+	for i := range total {
+		fmt.Fprintf(&input, `{"custom_id":"s%d","method":"POST","url":"/v1/embeddings","body":{"input":"spool-item-%d","encoding_format":"base64"}}`+"\n", i, i)
+	}
+	b := mustUploadAndCreate(t, mgr, "spool.jsonl", input.String(), &FDCreateOptions{ExecutionMode: ExecutionExternal})
+	canaries, misses := readExportedMisses(t, mgr, b.ID)
+	if len(misses) != total {
+		t.Fatalf("misses = %d, want %d", len(misses), total)
+	}
+
+	// More misses than one replay window, plus a duplicate record: the digest
+	// set must collapse duplicates within the request while the WAL and cache
+	// backfill stay correct across window boundaries.
+	const firstChunk = 150
+	s1, err := mgr.IngestVectors(context.Background(), b.ID, ingestPayloadWithDuplicate(t, emb, canaries, misses[:firstChunk], misses[0]))
+	assertIngestChunkPersisted(t, store, tiered, emb, b.ID, misses[:firstChunk], total, s1, err)
+	assertNoIngestSpoolFiles(t, store)
+
+	s2, err := mgr.IngestVectors(context.Background(), b.ID, buildIngestPayload(emb, canaries, misses[firstChunk:], false))
+	if err != nil || s2.Status != StatusCompleted || s2.RemainingMisses != 0 || s2.OutputFileID == "" {
+		t.Fatalf("chunked ingest 2 err=%v summary=%+v", err, s2)
+	}
+	records := readOutputRecords(t, store, s2.OutputFileID)
+	if len(records) != total {
+		t.Fatalf("output records = %d, want %d", len(records), total)
+	}
+	assertSpoolOutputRecords(t, emb, records, []int{0, ingestWindowSize - 1, ingestWindowSize, firstChunk - 1, total - 1})
+	assertNoIngestSpoolFiles(t, store)
+}
+
+func assertSpoolOutputRecords(t *testing.T, emb *deterministicEmbedder, records []outputRecord, indices []int) {
+	t.Helper()
+	for _, idx := range indices {
+		rec := records[idx]
+		if rec.CustomID != fmt.Sprintf("s%d", idx) || rec.Response == nil || len(rec.Response.Body.Data) != 1 {
+			t.Fatalf("record[%d] = %+v, want custom_id s%d with one embedding", idx, rec, idx)
+		}
+		want := embed.EncodeEmbedding(emb.vectorFor(fmt.Sprintf("spool-item-%d", idx)), embed.EncodingFormatBase64)
+		if rec.Response.Body.Data[0].Embedding != want {
+			t.Fatalf("record[%d] embedding does not match the spooled text across the window boundary", idx)
+		}
+	}
+}
+
+func TestManagerIngestReplayWindows(t *testing.T) {
+	emb := newDeterministicEmbedder()
+	batchID := "batch_0011223344556677"
+	for _, total := range []int{ingestWindowSize - 1, ingestWindowSize, ingestWindowSize + 1, 2 * ingestWindowSize, 300} {
+		t.Run(fmt.Sprintf("records=%d", total), func(t *testing.T) {
+			store := mustNewTestStore(t, t.TempDir(), time.Now())
+			mgr := NewManager(Config{StorageDir: t.TempDir()}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+			spool, err := newIngestSpool(store)
+			if err != nil {
+				t.Fatalf("newIngestSpool: %v", err)
+			}
+			defer spool.cleanup()
+			texts := make(map[string]string, total)
+			for i := range total {
+				digest := fmt.Sprintf("%064x", i+1)
+				text := fmt.Sprintf("replay-item-%d", i)
+				texts[digest] = text
+				rec := VectorCheckpoint{Digest: digest, Embedding: embed.EncodeEmbedding(emb.vectorFor(text), embed.EncodingFormatBase64)}
+				if err := spool.append(rec); err != nil {
+					t.Fatalf("spool append: %v", err)
+				}
+			}
+
+			var sizes []int
+			appendFn := func(_ string, recs []VectorCheckpoint) error {
+				sizes = append(sizes, len(recs))
+				return nil
+			}
+			if err := mgr.replayIngestSpool(context.Background(), batchID, texts, spool, appendFn); err != nil {
+				t.Fatalf("replayIngestSpool: %v", err)
+			}
+			var want []int
+			for start := 0; start < total; start += ingestWindowSize {
+				want = append(want, min(ingestWindowSize, total-start))
+			}
+			if !slices.Equal(sizes, want) {
+				t.Fatalf("append windows = %v, want %v", sizes, want)
+			}
+		})
+	}
+}
+
+func TestManagerIngestReplayRollsBackFailedWindow(t *testing.T) {
+	store := mustNewTestStore(t, t.TempDir(), time.Now())
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: t.TempDir()}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	spool, err := newIngestSpool(store)
+	if err != nil {
+		t.Fatalf("newIngestSpool: %v", err)
+	}
+	defer spool.cleanup()
+	texts := make(map[string]string)
+	total := 2 * ingestWindowSize
+	for i := range total {
+		digest := fmt.Sprintf("%064x", i+1)
+		text := fmt.Sprintf("rollback-item-%d", i)
+		texts[digest] = text
+		rec := VectorCheckpoint{Digest: digest, Embedding: embed.EncodeEmbedding(emb.vectorFor(text), embed.EncodingFormatBase64)}
+		if err := spool.append(rec); err != nil {
+			t.Fatalf("spool append: %v", err)
+		}
+	}
+
+	batchID := "batch_0011223344556677"
+	boom := errors.New("injected append failure")
+	calls := 0
+	appendFn := func(id string, recs []VectorCheckpoint) error {
+		calls++
+		if calls == 2 {
+			return boom
+		}
+		return store.AppendVectors(id, recs)
+	}
+	if err := mgr.replayIngestSpool(context.Background(), batchID, texts, spool, appendFn); !errors.Is(err, boom) {
+		t.Fatalf("replay err = %v, want injected failure", err)
+	}
+	if calls != 2 {
+		t.Fatalf("append calls = %d, want 2 (third window must not be attempted)", calls)
+	}
+	digests, err := store.LoadVectorDigests(batchID)
+	if err != nil || len(digests) != 0 {
+		t.Fatalf("failed replay left %d WAL records (err=%v), want rollback", len(digests), err)
+	}
+	if used := store.UsedStorageBytes(); used != 0 {
+		t.Fatalf("failed replay left %d accounted bytes, want 0", used)
+	}
+}
+
+func ingestPayloadWithDuplicate(t *testing.T, emb *deterministicEmbedder, canaries, misses []MissLine, dup MissLine) *bytes.Buffer {
+	t.Helper()
+	payload := buildIngestPayload(emb, canaries, misses, false)
+	var dupLine bytes.Buffer
+	err := json.NewEncoder(&dupLine).Encode(IngestLine{
+		Type:      MissRecordMiss,
+		Digest:    dup.Digest,
+		Embedding: embed.EncodeEmbedding(emb.vectorFor(dup.Text), embed.EncodingFormatBase64),
+	})
+	if err != nil {
+		t.Fatalf("encode duplicate ingest line: %v", err)
+	}
+	payload.Write(dupLine.Bytes())
+	return payload
+}
+
+func assertIngestChunkPersisted(t *testing.T, store *Store, tiered *cache.TieredCache, emb *deterministicEmbedder, batchID string, misses []MissLine, total int, s *IngestSummary, err error) {
+	t.Helper()
+	if err != nil || s.VectorsIngested != len(misses) || !s.Parity.Passed {
+		t.Fatalf("chunked ingest err=%v summary=%+v, want %d ingested", err, s, len(misses))
+	}
+	if s.Status != StatusInProgress || s.RemainingMisses != total-len(misses) {
+		t.Fatalf("chunked ingest status=%s remaining=%d, want in_progress/%d", s.Status, s.RemainingMisses, total-len(misses))
+	}
+	digests, err := store.LoadVectorDigests(batchID)
+	if err != nil || len(digests) != len(misses) {
+		t.Fatalf("WAL digests after chunk = %d (err=%v), want %d", len(digests), err, len(misses))
+	}
+	for _, miss := range misses {
+		if _, ok := digests[miss.Digest]; !ok {
+			t.Fatalf("WAL missing digest %s after chunk", miss.Digest)
+		}
+	}
+	for _, idx := range []int{0, ingestWindowSize - 1, ingestWindowSize, len(misses) - 1} {
+		if idx >= len(misses) {
+			continue
+		}
+		vec, hit := tiered.GetIfPresent(context.Background(), misses[idx].Text, CanonicalDim)
+		if !hit || !slices.Equal(vec, emb.vectorFor(misses[idx].Text)) {
+			t.Fatalf("cache backfill for record %d is missing or mismatched across the window boundary", idx)
+		}
+	}
+}
+
+func TestManagerIngestRejectsOverQuotaBeforeWriting(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStoreWithQuota(dir, time.Hour, 32<<10)
+	if err != nil {
+		t.Fatalf("NewStoreWithQuota: %v", err)
+	}
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	var input strings.Builder
+	const total = 10
+	for i := range total {
+		fmt.Fprintf(&input, `{"custom_id":"q%d","method":"POST","url":"/v1/embeddings","body":{"input":"quota-item-%d"}}`+"\n", i, i)
+	}
+	b := mustUploadAndCreate(t, mgr, "quota.jsonl", input.String(), &FDCreateOptions{ExecutionMode: ExecutionExternal})
+	canaries, misses := readExportedMisses(t, mgr, b.ID)
+
+	payload := buildIngestPayload(emb, canaries, misses, false)
+	if _, err := mgr.IngestVectors(context.Background(), b.ID, payload); !errors.Is(err, ErrStorageQuotaExceeded) {
+		t.Fatalf("over-quota ingest err = %v, want ErrStorageQuotaExceeded", err)
+	}
+	digests, err := store.LoadVectorDigests(b.ID)
+	if err != nil || len(digests) != 0 {
+		t.Fatalf("over-quota ingest wrote %d WAL records (err=%v), want none", len(digests), err)
+	}
+	assertNoIngestSpoolFiles(t, store)
+}
+
 func TestManagerLazyWALMaterializationAcrossWindowsWithoutCache(t *testing.T) {
 	dir := t.TempDir()
 	store := mustNewTestStore(t, dir, time.Now())
 	emb := newDeterministicEmbedder()
-	// Nil cache forces MaterializeOutputBatched to resolve all 150 vectors lazily
-	// from the WAL across multiple <=128-digest windows without retaining a full vector map.
+	// Nil cache forces MaterializeOutputBatched to resolve all vectors lazily from
+	// the WAL across multiple <=128-digest windows without retaining a full map.
 	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, nil, nil, func() int { return 8 }, nil, MetricsHooks{})
 	defer func() { _ = mgr.Close() }()
 
 	var input strings.Builder
-	const totalLines = 150
+	const totalLines = 300
 	for i := range totalLines {
 		fmt.Fprintf(&input, `{"custom_id":"w%d","method":"POST","url":"/v1/embeddings","body":{"input":"lazy-item-%d","dimensions":512,"encoding_format":"base64"}}`+"\n", i, i)
 	}
@@ -495,13 +730,14 @@ func TestManagerLazyWALMaterializationAcrossWindowsWithoutCache(t *testing.T) {
 		t.Fatalf("misses = %d, want %d", len(misses), totalLines)
 	}
 
-	// Partial chunk 1 (75 misses) -> stays in_progress without loading prior vectors.
-	s1, err := mgr.IngestVectors(context.Background(), b.ID, buildIngestPayload(emb, canaries, misses[:75], false))
-	if err != nil || s1.Status != StatusInProgress || s1.RemainingMisses != 75 {
+	// Partial chunk 1 (150 misses, more than one replay window) -> stays
+	// in_progress without loading prior vectors.
+	s1, err := mgr.IngestVectors(context.Background(), b.ID, buildIngestPayload(emb, canaries, misses[:150], false))
+	if err != nil || s1.Status != StatusInProgress || s1.RemainingMisses != 150 {
 		t.Fatalf("partial ingest 1 err=%v summary=%+v", err, s1)
 	}
-	// Partial chunk 2 (remaining 75 misses) -> completes via batched lazy WAL reader.
-	s2, err := mgr.IngestVectors(context.Background(), b.ID, buildIngestPayload(emb, canaries, misses[75:], false))
+	// Partial chunk 2 (remaining 150 misses) -> completes via batched lazy WAL reader.
+	s2, err := mgr.IngestVectors(context.Background(), b.ID, buildIngestPayload(emb, canaries, misses[150:], false))
 	if err != nil || s2.Status != StatusCompleted || s2.RemainingMisses != 0 || s2.OutputFileID == "" {
 		t.Fatalf("final ingest err=%v summary=%+v", err, s2)
 	}
@@ -510,7 +746,7 @@ func TestManagerLazyWALMaterializationAcrossWindowsWithoutCache(t *testing.T) {
 	if len(records) != totalLines {
 		t.Fatalf("output records = %d, want %d", len(records), totalLines)
 	}
-	assertBoundaryOutputRecords(t, emb, records, []int{0, 127, 128, totalLines - 1})
+	assertBoundaryOutputRecords(t, emb, records, []int{0, ingestWindowSize - 1, ingestWindowSize, 149, 150, totalLines - 1})
 }
 
 func assertBoundaryOutputRecords(t *testing.T, emb *deterministicEmbedder, records []outputRecord, indices []int) {

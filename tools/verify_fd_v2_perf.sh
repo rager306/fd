@@ -19,8 +19,9 @@ Runs fd v2 cache-hot steady-state performance checks:
 - repeated identical input returns X-Cache: HIT with latency < 5ms
 
 The report also includes non-blocking cache-miss diagnostics for real TEI/ONNX
-inference latency. Writes markdown results to
-benchmark-results/fd-v2-perf-validation-m041-s04.md by default.
+inference latency. Protected routes require FD_API_KEY in the environment
+(fail-closed 401 otherwise); the report never records the key. Writes markdown
+results to benchmark-results/fd-v2-perf-validation-m041-s04.md by default.
 HELP
   exit 0
 fi
@@ -30,6 +31,7 @@ mkdir -p "$(dirname "$OUT")"
 python3 - "$BASE_URL" "$OUT" "$MODEL" <<'PY'
 import concurrent.futures
 import json
+import os
 import statistics
 import sys
 import time
@@ -39,6 +41,7 @@ from pathlib import Path
 
 base_url, out_path, model = sys.argv[1:4]
 run_id = time.time_ns()
+api_key = os.environ.get("FD_API_KEY", "").strip()
 
 
 def percentile(values, pct):
@@ -61,10 +64,13 @@ def input_for(batch_size, text_prefix):
 
 def request_embedding(batch_size, text_prefix="perf"):
     body = json.dumps({"model": model, "input": input_for(batch_size, text_prefix)}).encode()
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(
         f"{base_url}/v1/embeddings",
         data=body,
-        headers={"Content-Type": "application/json"},
+        headers=headers,
         method="POST",
     )
     start = time.perf_counter()

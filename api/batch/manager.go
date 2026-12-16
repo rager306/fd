@@ -2,7 +2,6 @@ package batch
 
 import (
 	"bufio"
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -419,7 +418,14 @@ func (m *Manager) IngestVectors(ctx context.Context, batchID string, r io.Reader
 		return nil, err
 	}
 
-	candCanary, candMiss, rawMissB64, err := decodeIngestStream(r, parsed.UniqueTexts)
+	spool, err := newIngestSpool(m.store)
+	if err != nil {
+		m.observeChunk(RunnerExternal, metricResultError)
+		return nil, err
+	}
+	defer spool.cleanup()
+
+	candCanary, err := decodeIngestToSpool(r, parsed.UniqueTexts, spool)
 	if err != nil {
 		m.observeChunk(RunnerExternal, metricResultError)
 		return nil, err
@@ -448,38 +454,11 @@ func (m *Manager) IngestVectors(ctx context.Context, batchID string, r io.Reader
 		return nil, fmt.Errorf("%w: batch status changed to %s during ingest", ErrInvalidState, cur.Status)
 	}
 
-	if err := m.persistIngestedVectors(ctx, batchID, parsed, candMiss, rawMissB64); err != nil {
+	if err := m.replayIngestSpool(ctx, batchID, parsed.UniqueTexts, spool, m.store.AppendVectors); err != nil {
 		return nil, err
 	}
-	return m.finalizeIngestProgress(ctx, cur, parsed, parityReport, len(candMiss))
-}
-
-func (m *Manager) persistIngestedVectors(
-	ctx context.Context,
-	batchID string,
-	parsed *ParsedBatch,
-	candMiss map[string][]float32,
-	rawMissB64 map[string]string,
-) error {
-	walRecs := make([]VectorCheckpoint, 0, len(candMiss))
-	cacheTexts := make([]string, 0, len(candMiss))
-	cacheVecs := make([][]float32, 0, len(candMiss))
-	for dig, vec := range candMiss {
-		walRecs = append(walRecs, VectorCheckpoint{Digest: dig, Embedding: rawMissB64[dig]})
-		cacheTexts = append(cacheTexts, parsed.UniqueTexts[dig])
-		cacheVecs = append(cacheVecs, vec)
-	}
-	if err := m.store.AppendVectors(batchID, walRecs); err != nil {
-		return err
-	}
-	if m.cache != nil && len(cacheTexts) > 0 {
-		for start := 0; start < len(cacheTexts); start += defaultCacheLookupSize {
-			end := min(start+defaultCacheLookupSize, len(cacheTexts))
-			m.cache.SetMany(ctx, cacheTexts[start:end], CanonicalDim, cacheVecs[start:end])
-		}
-	}
 	m.observeChunk(RunnerExternal, metricResultSuccess)
-	return nil
+	return m.finalizeIngestProgress(ctx, cur, parsed, parityReport, spool.n)
 }
 
 func (m *Manager) finalizeIngestProgress(
@@ -545,84 +524,6 @@ func allowedCanaryDigestSet() map[string]struct{} {
 		allowed[c.Digest] = struct{}{}
 	}
 	return allowed
-}
-
-func decodeIngestStream(r io.Reader, allowedTexts map[string]string) (
-	canaries map[string][]float32,
-	misses map[string][]float32,
-	missB64 map[string]string,
-	err error,
-) {
-	allowedCanaries := allowedCanaryDigestSet()
-	canaries = make(map[string][]float32, len(allowedCanaries))
-	misses = make(map[string][]float32)
-	missB64 = make(map[string]string)
-
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64<<10), maxIngestLineBytes)
-	lineNo := 0
-	for scanner.Scan() {
-		lineNo++
-		raw := strings.TrimSpace(scanner.Text())
-		if raw == "" {
-			continue
-		}
-		var rec IngestLine
-		if err := json.Unmarshal([]byte(raw), &rec); err != nil {
-			return nil, nil, nil, fmt.Errorf("%w: malformed JSONL at line %d", ErrInvalidBatchFile, lineNo)
-		}
-		vec, err := DecodeBase64Vector(rec.Embedding)
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("%w: line %d: %w", ErrInvalidBatchFile, lineNo, err)
-		}
-		if err := recordIngestLine(rec, vec, lineNo, allowedCanaries, allowedTexts, canaries, misses, missB64); err != nil {
-			return nil, nil, nil, err
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, nil, nil, classifyIngestScanError(err)
-	}
-	return canaries, misses, missB64, nil
-}
-
-func recordIngestLine(
-	rec IngestLine,
-	vec []float32,
-	lineNo int,
-	allowedCanaries map[string]struct{},
-	allowedTexts map[string]string,
-	canaries map[string][]float32,
-	misses map[string][]float32,
-	missB64 map[string]string,
-) error {
-	switch rec.Type {
-	case MissRecordCanary:
-		if _, ok := allowedCanaries[rec.Digest]; ok {
-			canaries[rec.Digest] = vec
-		}
-		return nil
-	case MissRecordMiss, "":
-		if _, ok := allowedTexts[rec.Digest]; ok {
-			misses[rec.Digest] = vec
-			missB64[rec.Digest] = rec.Embedding
-		}
-		return nil
-	default:
-		return fmt.Errorf("%w: unknown record type %q at line %d", ErrInvalidBatchFile, rec.Type, lineNo)
-	}
-}
-
-func classifyIngestScanError(err error) error {
-	switch {
-	case errors.Is(err, ErrFileTooLarge):
-		return err
-	case errors.Is(err, bufio.ErrTooLong):
-		return fmt.Errorf("%w: ingest JSONL line exceeds %d bytes", ErrFileTooLarge, maxIngestLineBytes)
-	case errors.Is(err, gzip.ErrChecksum), errors.Is(err, gzip.ErrHeader), errors.Is(err, io.ErrUnexpectedEOF):
-		return fmt.Errorf("%w: corrupt compressed stream", ErrInvalidBatchFile)
-	default:
-		return fmt.Errorf("read ingest stream: %w", err)
-	}
 }
 
 func (m *Manager) workerLoop() {
@@ -1063,18 +964,28 @@ func (m *Manager) lookupCachedDigestSet(ctx context.Context, parsed *ParsedBatch
 	if m.cache == nil || len(parsed.UniqueOrder) == 0 {
 		return out
 	}
-	texts := make([]string, len(parsed.UniqueOrder))
-	for i, dig := range parsed.UniqueOrder {
-		texts[i] = parsed.UniqueTexts[dig]
+	digests := make([]string, 0, defaultCacheLookupSize)
+	texts := make([]string, 0, defaultCacheLookupSize)
+	flush := func() {
+		if len(digests) == 0 {
+			return
+		}
+		for idx, vec := range m.cache.GetManyIfPresent(ctx, texts, embedkit.CanonicalDim) {
+			if len(vec) == embedkit.CanonicalDim {
+				out[digests[idx]] = struct{}{}
+			}
+		}
+		digests = digests[:0]
+		texts = texts[:0]
 	}
-	hits := embedkit.Lookup(ctx, m.cache, texts, embedkit.LookupPolicy{
-		Dim:      embedkit.CanonicalDim,
-		PageSize: defaultCacheLookupSize,
-		HitValid: func(vector []float32) bool { return len(vector) == embedkit.CanonicalDim },
-	})
-	for idx := range hits {
-		out[parsed.UniqueOrder[idx]] = struct{}{}
+	for _, dig := range parsed.UniqueOrder {
+		digests = append(digests, dig)
+		texts = append(texts, parsed.UniqueTexts[dig])
+		if len(digests) == defaultCacheLookupSize {
+			flush()
+		}
 	}
+	flush()
 	return out
 }
 
