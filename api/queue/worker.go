@@ -1,15 +1,14 @@
 package queue
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"time"
 
 	"fd-api/embed"
+	"fd-api/internal/embedkit"
 )
 
 // Default worker parameters. Tests may construct StartQueueWorker with
@@ -18,16 +17,9 @@ const (
 	defaultBatchMaxSize   = 32
 	defaultBatchMaxTexts  = 128
 	defaultBatchWindow    = 10 * time.Millisecond
-	maxQueueTEIChunkSize  = 32
-	canonicalEmbeddingDim = 1024
+	maxQueueTEIChunkSize  = embedkit.MaxChunkSize
+	canonicalEmbeddingDim = embedkit.CanonicalDim
 )
-
-// Cache provides canonical 1024-dimension cache lookups and pipelined backfill
-// for the queue worker without importing the cache package directly.
-type Cache interface {
-	GetManyIfPresent(ctx context.Context, keys []string, dim int) map[int][]float32
-	SetMany(ctx context.Context, keys []string, dim int, embs [][]float32)
-}
 
 // WorkerObservers holds optional telemetry callbacks invoked by the queue
 // worker. Any nil callback is a no-op.
@@ -62,7 +54,7 @@ type WorkerConfig struct {
 	BatchMaxTexts     int
 	BatchWindow       time.Duration
 	TEISubBatchSizeFn func() int
-	Cache             Cache
+	Cache             embedkit.Cache
 	Observers         WorkerObservers
 }
 
@@ -70,11 +62,7 @@ func resolveQueueTEIChunkSize(fn func() int) int {
 	if fn == nil {
 		return maxQueueTEIChunkSize
 	}
-	n := fn()
-	if n <= 0 || n > maxQueueTEIChunkSize {
-		return maxQueueTEIChunkSize
-	}
-	return n
+	return embedkit.NormalizeChunkSize(fn(), maxQueueTEIChunkSize)
 }
 
 // Normalize fills unset fields with defaults and clamps invalid values.
@@ -258,43 +246,16 @@ type batchIndex struct {
 	states      []batchItemState
 }
 
-func processBatch(ctx context.Context, batch []Item, emb embed.Embedder) []Result {
-	results := make([]Result, len(batch))
-	indexByID := make(map[string]int, len(batch))
-	for i := range batch {
-		indexByID[batch[i].ID] = i
-	}
-	processBatchWithCallback(ctx, batch, emb, nil, func(item Item, res Result) {
-		if idx, ok := indexByID[item.ID]; ok {
-			results[idx] = res
-		}
-	})
-	return results
-}
-
-func processBatchWithCallback(
-	ctx context.Context,
-	batch []Item,
-	emb embed.Embedder,
-	cache Cache,
-	onResult func(Item, Result),
-) {
-	processBatchWithChunkSize(ctx, batch, emb, cache, maxQueueTEIChunkSize, onResult)
-}
-
 func processBatchWithChunkSize(
 	ctx context.Context,
 	batch []Item,
 	emb embed.Embedder,
-	cache Cache,
+	cache embedkit.Cache,
 	teiChunkSize int,
 	onResult func(Item, Result),
 ) {
 	if len(batch) == 0 {
 		return
-	}
-	if teiChunkSize <= 0 || teiChunkSize > maxQueueTEIChunkSize {
-		teiChunkSize = maxQueueTEIChunkSize
 	}
 	if err := ctx.Err(); err != nil {
 		for i := range batch {
@@ -307,35 +268,82 @@ func processBatchWithChunkSize(
 	uniqueVecs := make([][]float32, len(idx.uniqueTexts))
 	resolved := make([]bool, len(idx.uniqueTexts))
 
-	hitCount := 0
-	if cache != nil && len(idx.uniqueTexts) > 0 {
-		hits := cache.GetManyIfPresent(ctx, idx.uniqueTexts, canonicalEmbeddingDim)
-		hitCount = applyCacheHits(hits, idx, uniqueVecs, resolved)
-	}
+	hits := embedkit.Lookup(ctx, cache, idx.uniqueTexts, embedkit.LookupPolicy{
+		Dim:      canonicalEmbeddingDim,
+		HitValid: func(vector []float32) bool { return len(vector) > 0 },
+	})
+	hitCount := applyCacheHits(hits, idx, uniqueVecs, resolved)
 	completeReadyItems(idx.states, uniqueVecs, onResult)
 
 	missIDs := collectUnresolvedIDs(resolved, len(idx.uniqueTexts)-hitCount)
 	if len(missIDs) == 0 {
 		return
 	}
-	slices.SortStableFunc(missIDs, func(a, b int) int {
-		return cmp.Compare(len(idx.uniqueTexts[a]), len(idx.uniqueTexts[b]))
-	})
+	missTexts := make([]string, len(missIDs))
+	for i, id := range missIDs {
+		missTexts[i] = idx.uniqueTexts[id]
+	}
+	if _, err := embedkit.Run(ctx, taggingEmbedder{Embedder: emb}, cache, missTexts, batchEmbedPolicy(ctx, idx, missIDs, uniqueVecs, teiChunkSize, onResult)); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			failRemainingItems(idx.states, ctxErr, onResult)
+		}
+	}
+}
 
-	for chunkStart := 0; chunkStart < len(missIDs); chunkStart += teiChunkSize {
-		if err := ctx.Err(); err != nil {
-			failRemainingItems(idx.states, err, onResult)
-			return
-		}
-		chunkEnd := min(chunkStart+teiChunkSize, len(missIDs))
-		chunkIDs := missIDs[chunkStart:chunkEnd]
-		if !chunkHasPendingWaiter(chunkIDs, idx.waiters, idx.states) {
-			continue
-		}
-		if stop := processTEIChunk(ctx, chunkIDs, idx, uniqueVecs, emb, cache, onResult); stop {
-			failRemainingItems(idx.states, ctx.Err(), onResult)
-			return
-		}
+type embedFailure struct{ err error }
+
+func (e *embedFailure) Error() string { return e.err.Error() }
+
+func (e *embedFailure) Unwrap() error { return e.err }
+
+type taggingEmbedder struct{ embed.Embedder }
+
+func (t taggingEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	vectors, err := t.Embedder.Embed(ctx, texts)
+	if err != nil {
+		return nil, &embedFailure{err: err}
+	}
+	return vectors, nil
+}
+
+func batchEmbedPolicy(
+	ctx context.Context,
+	idx batchIndex,
+	missIDs []int,
+	uniqueVecs [][]float32,
+	teiChunkSize int,
+	onResult func(Item, Result),
+) embedkit.Policy {
+	return embedkit.Policy{
+		Order:                 embedkit.LengthStable,
+		ChunkSize:             teiChunkSize,
+		ChunkFallback:         maxQueueTEIChunkSize,
+		BackfillCanonicalOnly: true,
+		Gate:                  func(context.Context) error { return ctx.Err() },
+		ChunkNeeded: func(positions []int) bool {
+			return chunkHasPendingWaiter(positions, missIDs, idx.waiters, idx.states)
+		},
+		Validate: func(chunk embedkit.Chunk) error {
+			if len(chunk.Vectors) != len(chunk.Texts) {
+				return fmt.Errorf("TEI returned %d embeddings for %d inputs", len(chunk.Vectors), len(chunk.Texts))
+			}
+			return nil
+		},
+		OnChunkResolved: func(chunk embedkit.Chunk) {
+			applyChunkResults(chunk.Indices, missIDs, chunk.Vectors, idx, uniqueVecs, onResult)
+		},
+		OnChunkError: func(chunk embedkit.Chunk, err error) bool {
+			var failure *embedFailure
+			if errors.As(err, &failure) {
+				if ctx.Err() != nil {
+					return true
+				}
+				failChunkWaiters(chunk.Indices, missIDs, idx.waiters, idx.states, fmt.Errorf("batch TEI call failed: %w", failure.err), onResult)
+				return false
+			}
+			failChunkWaiters(chunk.Indices, missIDs, idx.waiters, idx.states, err, onResult)
+			return ctx.Err() != nil
+		},
 	}
 }
 
@@ -382,7 +390,7 @@ func indexBatchTexts(batch []Item) batchIndex {
 func applyCacheHits(hits map[int][]float32, idx batchIndex, uniqueVecs [][]float32, resolved []bool) int {
 	applied := 0
 	for id, vec := range hits {
-		if id < 0 || id >= len(uniqueVecs) || len(vec) == 0 {
+		if id < 0 || id >= len(uniqueVecs) {
 			continue
 		}
 		uniqueVecs[id] = vec
@@ -418,8 +426,9 @@ func collectUnresolvedIDs(resolved []bool, missCount int) []int {
 	return missIDs
 }
 
-func chunkHasPendingWaiter(chunkIDs []int, waiters [][]int, states []batchItemState) bool {
-	for _, id := range chunkIDs {
+func chunkHasPendingWaiter(positions, missIDs []int, waiters [][]int, states []batchItemState) bool {
+	for _, position := range positions {
+		id := missIDs[position]
 		for _, itemIdx := range waiters[id] {
 			if !states[itemIdx].done {
 				return true
@@ -429,76 +438,16 @@ func chunkHasPendingWaiter(chunkIDs []int, waiters [][]int, states []batchItemSt
 	return false
 }
 
-func processTEIChunk(
-	ctx context.Context,
-	chunkIDs []int,
-	idx batchIndex,
-	uniqueVecs [][]float32,
-	emb embed.Embedder,
-	cache Cache,
-	onResult func(Item, Result),
-) bool {
-	chunkTexts := make([]string, len(chunkIDs))
-	for i, id := range chunkIDs {
-		chunkTexts[i] = idx.uniqueTexts[id]
-	}
-
-	embs, err := emb.Embed(ctx, chunkTexts)
-	if err != nil {
-		if ctx.Err() != nil {
-			return true
-		}
-		failChunkWaiters(chunkIDs, idx.waiters, idx.states, fmt.Errorf("batch TEI call failed: %w", err), onResult)
-		return false
-	}
-	if len(embs) != len(chunkTexts) {
-		mismatchErr := fmt.Errorf("TEI returned %d embeddings for %d inputs", len(embs), len(chunkTexts))
-		failChunkWaiters(chunkIDs, idx.waiters, idx.states, mismatchErr, onResult)
-		return false
-	}
-
-	backfillCanonical(ctx, cache, chunkTexts, embs)
-	applyChunkResults(chunkIDs, embs, idx, uniqueVecs, onResult)
-	return false
-}
-
-func backfillCanonical(ctx context.Context, cache Cache, chunkTexts []string, embs [][]float32) {
-	if cache == nil || len(embs) == 0 {
-		return
-	}
-	allCanonical := true
-	for _, vec := range embs {
-		if len(vec) != canonicalEmbeddingDim {
-			allCanonical = false
-			break
-		}
-	}
-	if allCanonical {
-		cache.SetMany(ctx, chunkTexts, canonicalEmbeddingDim, embs)
-		return
-	}
-	keys := make([]string, 0, len(chunkTexts))
-	vecs := make([][]float32, 0, len(embs))
-	for i, vec := range embs {
-		if len(vec) != canonicalEmbeddingDim {
-			continue
-		}
-		keys = append(keys, chunkTexts[i])
-		vecs = append(vecs, vec)
-	}
-	if len(keys) > 0 {
-		cache.SetMany(ctx, keys, canonicalEmbeddingDim, vecs)
-	}
-}
-
 func applyChunkResults(
-	chunkIDs []int,
+	positions []int,
+	missIDs []int,
 	embs [][]float32,
 	idx batchIndex,
 	uniqueVecs [][]float32,
 	onResult func(Item, Result),
 ) {
-	for i, id := range chunkIDs {
+	for i, position := range positions {
+		id := missIDs[position]
 		uniqueVecs[id] = embs[i]
 		for _, itemIdx := range idx.waiters[id] {
 			state := &idx.states[itemIdx]
@@ -515,13 +464,15 @@ func applyChunkResults(
 }
 
 func failChunkWaiters(
-	chunkIDs []int,
+	positions []int,
+	missIDs []int,
 	waiters [][]int,
 	states []batchItemState,
 	err error,
 	onResult func(Item, Result),
 ) {
-	for _, id := range chunkIDs {
+	for _, position := range positions {
+		id := missIDs[position]
 		for _, itemIdx := range waiters[id] {
 			state := &states[itemIdx]
 			if state.done {

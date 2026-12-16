@@ -17,6 +17,7 @@ import (
 
 	"fd-api/cache"
 	"fd-api/embed"
+	"fd-api/internal/embedkit"
 )
 
 const (
@@ -31,6 +32,8 @@ const (
 	metricResultSuccess     = "success"
 	metricResultError       = "error"
 )
+
+var errLocalDrainStopped = errors.New("local drain stopped")
 
 // MetricsHooks receives production batch lifecycle events for Prometheus.
 // Any nil callback is a no-op.
@@ -716,29 +719,82 @@ func (m *Manager) tryCompleteLocalBatch(b *Job, parsed *ParsedBatch) (done, retr
 
 func (m *Manager) drainMissingChunks(batchID string, parsed *ParsedBatch, known map[string]struct{}) bool {
 	missing := collectMissingDigests(parsed.UniqueOrder, known)
-	for offset := 0; offset < len(missing); {
-		if !m.canContinueLocalBatch(batchID) || !m.waitUntilReadyAndIdle() {
-			return false
-		}
-		end := min(offset+m.effectiveChunkSize(), len(missing))
-		if err := m.embedAndCheckpointChunk(batchID, missing[offset:end], parsed.UniqueTexts, known); err != nil {
-			if m.ctx.Err() == nil {
-				m.observeChunk(RunnerLocal, metricResultError)
-				m.failBatch(batchID, "backend_error", err.Error())
-			}
-			return false
-		}
-		m.observeChunk(RunnerLocal, metricResultSuccess)
-		offset = end
-		_, _ = m.store.UpdateBatch(batchID, func(cur *Job) error {
-			if cur.Status != StatusInProgress {
-				return nil
-			}
-			cur.RequestCounts.Completed = countCoveredRequests(parsed, known)
-			return nil
-		})
+	texts := make([]string, len(missing))
+	for i, dig := range missing {
+		texts[i] = parsed.UniqueTexts[dig]
 	}
-	return true
+	var embedCache embedkit.Cache
+	if m.cache != nil {
+		embedCache = m.cache
+	}
+	_, err := embedkit.Run(m.ctx, m.embedder, embedCache, texts, embedkit.Policy{
+		Order:         embedkit.Insertion,
+		ChunkSize:     m.effectiveChunkSize(),
+		ChunkFallback: defaultWorkerChunkSize,
+		Retry: embedkit.Retry{
+			MaxRetries: maxChunkEmbedRetryCount,
+			BaseDelay:  chunkRetryBaseDelay,
+			Jitter:     chunkRetryBaseDelay,
+		},
+		Gate: func(context.Context) error {
+			if !m.canContinueLocalBatch(batchID) || !m.waitUntilReadyAndIdle() {
+				return errLocalDrainStopped
+			}
+			return nil
+		},
+		Validate: validateEmbeddedChunk,
+		OnChunkEmbedded: func(chunk embedkit.Chunk) {
+			if chunk.Elapsed > 0 && len(chunk.Texts) > 0 {
+				m.updateCPUSecsPerText(chunk.Elapsed.Seconds() / float64(len(chunk.Texts)))
+			}
+		},
+		Checkpoint: func(chunk embedkit.Chunk) error {
+			recs := make([]VectorCheckpoint, len(chunk.Indices))
+			for i, idx := range chunk.Indices {
+				recs[i] = VectorCheckpoint{
+					Digest:    missing[idx],
+					Embedding: embed.EncodeEmbedding(chunk.Vectors[i], embed.EncodingFormatBase64),
+				}
+			}
+			return m.store.AppendVectors(batchID, recs)
+		},
+		OnChunkResolved: func(chunk embedkit.Chunk) {
+			for _, idx := range chunk.Indices {
+				known[missing[idx]] = struct{}{}
+			}
+			m.observeChunk(RunnerLocal, metricResultSuccess)
+			_, _ = m.store.UpdateBatch(batchID, func(cur *Job) error {
+				if cur.Status != StatusInProgress {
+					return nil
+				}
+				cur.RequestCounts.Completed = countCoveredRequests(parsed, known)
+				return nil
+			})
+		},
+	})
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, errLocalDrainStopped) {
+		return false
+	}
+	if m.ctx.Err() == nil {
+		m.observeChunk(RunnerLocal, metricResultError)
+		m.failBatch(batchID, "backend_error", err.Error())
+	}
+	return false
+}
+
+func validateEmbeddedChunk(chunk embedkit.Chunk) error {
+	if len(chunk.Vectors) != len(chunk.Texts) {
+		return fmt.Errorf("embedder returned %d vectors, want %d", len(chunk.Vectors), len(chunk.Texts))
+	}
+	for _, vec := range chunk.Vectors {
+		if len(vec) != CanonicalDim {
+			return fmt.Errorf("embedder returned dim %d, want %d", len(vec), CanonicalDim)
+		}
+	}
+	return nil
 }
 
 func (m *Manager) canContinueLocalBatch(batchID string) bool {
@@ -771,77 +827,6 @@ func (m *Manager) remainingTTL(b *Job) time.Duration {
 		return ttl
 	}
 	return m.cfg.Retention
-}
-
-func (m *Manager) embedChunkWithRetry(texts []string) ([][]float32, error) {
-	var lastErr error
-	for attempt := 0; attempt <= maxChunkEmbedRetryCount; attempt++ {
-		if attempt > 0 {
-			jitter := time.Duration(rand.Int64N(int64(chunkRetryBaseDelay))) //nolint:gosec // G404: non-security backoff jitter
-			delay := time.Duration(attempt)*chunkRetryBaseDelay + jitter
-			timer := time.NewTimer(delay)
-			select {
-			case <-m.ctx.Done():
-				timer.Stop()
-				return nil, m.ctx.Err()
-			case <-timer.C:
-			}
-		}
-		vecs, err := m.embedder.Embed(m.ctx, texts)
-		if err == nil {
-			return vecs, nil
-		}
-		if m.ctx.Err() != nil {
-			return nil, m.ctx.Err()
-		}
-		lastErr = err
-	}
-	return nil, lastErr
-}
-
-func (m *Manager) embedAndCheckpointChunk(
-	batchID string,
-	chunkDigests []string,
-	uniqueTexts map[string]string,
-	known map[string]struct{},
-) error {
-	texts := make([]string, len(chunkDigests))
-	for i, dig := range chunkDigests {
-		texts[i] = uniqueTexts[dig]
-	}
-	started := m.now()
-	vecs, err := m.embedChunkWithRetry(texts)
-	if err != nil {
-		return err
-	}
-	if len(vecs) != len(texts) {
-		return fmt.Errorf("embedder returned %d vectors, want %d", len(vecs), len(texts))
-	}
-	elapsed := m.now().Sub(started).Seconds()
-	if elapsed > 0 && len(texts) > 0 {
-		m.updateCPUSecsPerText(elapsed / float64(len(texts)))
-	}
-
-	walRecs := make([]VectorCheckpoint, len(chunkDigests))
-	for i, dig := range chunkDigests {
-		if len(vecs[i]) != CanonicalDim {
-			return fmt.Errorf("embedder returned dim %d, want %d", len(vecs[i]), CanonicalDim)
-		}
-		walRecs[i] = VectorCheckpoint{
-			Digest:    dig,
-			Embedding: embed.EncodeEmbedding(vecs[i], embed.EncodingFormatBase64),
-		}
-	}
-	if err := m.store.AppendVectors(batchID, walRecs); err != nil {
-		return err
-	}
-	if m.cache != nil {
-		m.cache.SetMany(m.ctx, texts, CanonicalDim, vecs)
-	}
-	for _, dig := range chunkDigests {
-		known[dig] = struct{}{}
-	}
-	return nil
 }
 
 func (m *Manager) waitUntilReadyAndIdle() bool {
@@ -1066,19 +1051,17 @@ func (m *Manager) lookupCachedDigestSet(ctx context.Context, parsed *ParsedBatch
 	if m.cache == nil || len(parsed.UniqueOrder) == 0 {
 		return out
 	}
-	for start := 0; start < len(parsed.UniqueOrder); start += defaultCacheLookupSize {
-		end := min(start+defaultCacheLookupSize, len(parsed.UniqueOrder))
-		sliceDigests := parsed.UniqueOrder[start:end]
-		sliceTexts := make([]string, len(sliceDigests))
-		for i, dig := range sliceDigests {
-			sliceTexts[i] = parsed.UniqueTexts[dig]
-		}
-		hits := m.cache.GetManyIfPresent(ctx, sliceTexts, CanonicalDim)
-		for idx, vec := range hits {
-			if len(vec) == CanonicalDim {
-				out[sliceDigests[idx]] = struct{}{}
-			}
-		}
+	texts := make([]string, len(parsed.UniqueOrder))
+	for i, dig := range parsed.UniqueOrder {
+		texts[i] = parsed.UniqueTexts[dig]
+	}
+	hits := embedkit.Lookup(ctx, m.cache, texts, embedkit.LookupPolicy{
+		Dim:      embedkit.CanonicalDim,
+		PageSize: defaultCacheLookupSize,
+		HitValid: func(vector []float32) bool { return len(vector) == embedkit.CanonicalDim },
+	})
+	for idx := range hits {
+		out[parsed.UniqueOrder[idx]] = struct{}{}
 	}
 	return out
 }

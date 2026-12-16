@@ -10,6 +10,7 @@ import (
 
 	"fd-api/buildinfo"
 	"fd-api/embed"
+	"fd-api/internal/embedkit"
 	"fd-api/lifecycle"
 
 	"github.com/gin-gonic/gin"
@@ -192,7 +193,7 @@ func buildHelpResponse(info buildinfo.Info, opts HelpOptions) HelpResponse {
 	maxClientBatchSize := 0
 	recommendedBatchSize := 0
 	upstreamTimeoutSec := 0
-	teiChunkSize := batchTEISubBatchSize
+	teiChunkSize := embedkit.MaxChunkSize
 	if rt != nil {
 		if rt.Backend != "" {
 			backend = rt.Backend
@@ -205,9 +206,7 @@ func buildHelpResponse(info buildinfo.Info, opts HelpOptions) HelpResponse {
 		maxClientBatchSize = rt.MaxClientBatchSize
 		recommendedBatchSize = rt.RecommendedBatchSize
 		upstreamTimeoutSec = rt.UpstreamTimeoutSeconds
-		if recommendedBatchSize > 0 {
-			teiChunkSize = normalizeTEISubBatchSize(recommendedBatchSize)
-		}
+		teiChunkSize = embedkit.NormalizeChunkSize(recommendedBatchSize, embedkit.MaxChunkSize)
 	}
 	if modelID == "" {
 		modelID = helpDefaultModelID

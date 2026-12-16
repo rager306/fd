@@ -8,10 +8,21 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"fd-api/embed"
+	"fd-api/internal/embedkit"
 )
 
 func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func collectBatchResults(batch []Item, emb embed.Embedder, cache embedkit.Cache) map[string]Result {
+	results := make(map[string]Result, len(batch))
+	processBatchWithChunkSize(context.Background(), batch, emb, cache, maxQueueTEIChunkSize, func(item Item, res Result) {
+		results[item.ID] = res
+	})
+	return results
 }
 
 type fakeEmbedder struct {
@@ -276,19 +287,20 @@ func TestWorkerFailsBatchOnResponseCountMismatch(t *testing.T) {
 
 func TestWorkerRejectsMalformedVector(t *testing.T) {
 	item := makeItem("bad-vector", []string{"x"})
-	results := processBatch(context.Background(), []Item{item}, &fakeEmbedder{returns: [][]float32{make([]float32, 1025)}})
-	if len(results) != 1 || results[0].Status != StatusFailed || results[0].Embeddings != nil {
-		t.Fatalf("malformed backend vector accepted: %+v", results)
+	results := collectBatchResults([]Item{item}, &fakeEmbedder{returns: [][]float32{make([]float32, 1025)}}, nil)
+	if got := results[item.ID]; got.Status != StatusFailed || got.Embeddings != nil {
+		t.Fatalf("malformed backend vector accepted: %+v", got)
 	}
 	item.Dims = 512
 	for _, n := range []int{512, 1024, 2048} {
-		results = processBatch(context.Background(), []Item{item}, &fakeEmbedder{returns: [][]float32{make([]float32, n)}})
-		if results[0].Status != StatusCompleted || len(results[0].Embeddings[0]) != 512 {
+		results = collectBatchResults([]Item{item}, &fakeEmbedder{returns: [][]float32{make([]float32, n)}}, nil)
+		got := results[item.ID]
+		if got.Status != StatusCompleted || len(got.Embeddings[0]) != 512 {
 			t.Fatalf("512-dimension request rejected vector of length %d", n)
 		}
 	}
-	results = processBatch(context.Background(), []Item{item}, &fakeEmbedder{returns: [][]float32{make([]float32, 511)}})
-	if results[0].Status != StatusFailed {
+	results = collectBatchResults([]Item{item}, &fakeEmbedder{returns: [][]float32{make([]float32, 511)}}, nil)
+	if results[item.ID].Status != StatusFailed {
 		t.Fatal("accepted short 512-dimension vector")
 	}
 }

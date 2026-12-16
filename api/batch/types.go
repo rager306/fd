@@ -8,6 +8,8 @@ package batch
 import (
 	"errors"
 	"time"
+
+	"fd-api/internal/embedkit"
 )
 
 // OpenAI Batch API protocol constants.
@@ -22,7 +24,7 @@ const (
 	ObjectBatch = "batch"
 	ObjectList  = "list"
 
-	CanonicalDim = 1024
+	CanonicalDim = embedkit.CanonicalDim
 )
 
 // Status represents the OpenAI Batch API 8-state lifecycle.

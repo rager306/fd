@@ -26,6 +26,7 @@ import (
 	"fd-api/cache"
 	"fd-api/embed"
 	"fd-api/handlers"
+	"fd-api/internal/embedkit"
 	"fd-api/internal/envutil"
 	"fd-api/lifecycle"
 	"fd-api/middleware"
@@ -508,7 +509,7 @@ type queueRoutesConfig struct {
 	queueLimits
 	modelID           string
 	embeddingClient   embed.Embedder
-	cache             queue.Cache
+	cache             embedkit.Cache
 	lifecycleState    *lifecycle.State
 	userRateLimit     gin.HandlerFunc
 	teiSubBatchSizeFn func() int
