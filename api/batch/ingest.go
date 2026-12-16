@@ -26,7 +26,7 @@ type ingestSpool struct {
 	enc    *json.Encoder
 	n      int
 	est    int64 // bytes Store.AppendVectors will charge for the spooled records
-	maxEst int64 // spool budget from the remaining WAL quota; zero means unlimited
+	maxEst int64 // spool budget from the remaining WAL quota; negative means unlimited
 }
 
 func newIngestSpool(store *Store) (*ingestSpool, error) {
@@ -34,7 +34,7 @@ func newIngestSpool(store *Store) (*ingestSpool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create ingest spool: %w", err)
 	}
-	spool := &ingestSpool{f: f, bw: bufio.NewWriterSize(f, 64<<10)}
+	spool := &ingestSpool{f: f, bw: bufio.NewWriterSize(f, 64<<10), maxEst: -1}
 	spool.enc = json.NewEncoder(spool.bw)
 	if store.MaxStorageBytes() > 0 {
 		spool.maxEst = store.RemainingVectorWALBytes()
@@ -44,7 +44,7 @@ func newIngestSpool(store *Store) (*ingestSpool, error) {
 
 func (s *ingestSpool) append(rec VectorCheckpoint) error {
 	recEst := int64(len(rec.Digest)+len(rec.Embedding)) + vectorWALRecordOverhead
-	if s.maxEst > 0 && s.est+recEst > s.maxEst {
+	if s.maxEst >= 0 && s.est+recEst > s.maxEst {
 		return fmt.Errorf("%w: ingest stream exceeds the %d byte spool budget", ErrStorageQuotaExceeded, s.maxEst)
 	}
 	if err := s.enc.Encode(rec); err != nil {

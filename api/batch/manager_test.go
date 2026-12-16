@@ -710,6 +710,41 @@ func TestManagerIngestRejectsOverQuotaBeforeWriting(t *testing.T) {
 	assertNoIngestSpoolFiles(t, store)
 }
 
+func TestManagerIngestZeroRemainingQuotaRejectedWhileSpooling(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStoreWithQuota(dir, time.Hour, 32<<10)
+	if err != nil {
+		t.Fatalf("NewStoreWithQuota: %v", err)
+	}
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	b := mustUploadAndCreate(t, mgr, "zero-quota.jsonl",
+		`{"custom_id":"q0","method":"POST","url":"/v1/embeddings","body":{"input":"zero-quota-item"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionExternal})
+	canaries, misses := readExportedMisses(t, mgr, b.ID)
+
+	// Exhaust the quota after setup so RemainingVectorWALBytes() is exactly 0.
+	store.mu.Lock()
+	store.usedBytes = store.maxStorageBytes
+	store.mu.Unlock()
+
+	payload := buildIngestPayload(emb, canaries, misses, false)
+	_, err = mgr.IngestVectors(context.Background(), b.ID, payload)
+	if !errors.Is(err, ErrStorageQuotaExceeded) {
+		t.Fatalf("zero-budget ingest err = %v, want ErrStorageQuotaExceeded", err)
+	}
+	if !strings.Contains(err.Error(), "spool budget") {
+		t.Fatalf("zero-budget ingest err = %v, want rejection while spooling rather than at replay", err)
+	}
+	digests, err := store.LoadVectorDigests(b.ID)
+	if err != nil || len(digests) != 0 {
+		t.Fatalf("zero-budget ingest wrote %d WAL records (err=%v), want none", len(digests), err)
+	}
+	assertNoIngestSpoolFiles(t, store)
+}
+
 func TestManagerLazyWALMaterializationAcrossWindowsWithoutCache(t *testing.T) {
 	dir := t.TempDir()
 	store := mustNewTestStore(t, dir, time.Now())
