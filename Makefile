@@ -10,7 +10,7 @@ GOVULNCHECK ?= $(if $(shell command -v govulncheck 2>/dev/null),govulncheck,$(GO
 
 help:
 	@echo "Targets:"
-	@echo "  make check        Run all local CI gates (fmt, vet, lint, test, test-python, vuln)"
+	@echo "  make check        Run all local CI gates (fmt, vet, vet-integration, lint, test, test-python, vuln)"
 	@echo "  make fmt          Verify Go formatting without modifying files"
 	@echo "  make fmt-fix      Format Go files under api/ in place"
 	@echo "  make vet              Run go vet -tags=$(GO_TAGS)"

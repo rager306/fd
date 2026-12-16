@@ -5,7 +5,7 @@ Use **GitNexus** (`gitnexus` CLI/MCP, store in `.gitnexus/`, kept out of git by 
 ## Known Caveats
 
 - **`.gitnexusignore` re-includes `api/cache/`:** GitNexus ignores bare directory names called `cache` by default (`DEFAULT_IGNORE_LIST`), which would hide the entire `api/cache/` package. Keep the repo-root `.gitnexusignore` entry `!cache/` and verify a package is indexed before trusting an empty result.
-- **`codebase-memory-mcp` is unavailable here:** MCP `initialize` times out in `/root/fd`; do not invoke it.
+- **`codebase-memory-mcp` is available under project `root-fd`:** invoke it via MCP `mcp__codebase_memory_mcp_*` or its CLI; it indexes `api/cache/` directly. Refresh with `mcp__codebase_memory_mcp_index_repository /root/fd --mode full` after pulls or rebases; if `initialize` ever times out due to a stale `/tmp/cbm-daemon-0/*.anc` socket, restart the orphaned `--cbm-daemon-internal` daemon with `SIGTERM` and reconnect (`o2ctl mcp reconnect codebase-memory-mcp`).
 - **Refresh the GitNexus index after pulling, rebasing, or merging:** run `gitnexus analyze --index-only` (writes no tracked files).
 
 ## Tool Map
@@ -13,6 +13,8 @@ Use **GitNexus** (`gitnexus` CLI/MCP, store in `.gitnexus/`, kept out of git by 
 | Need | Command |
 | --- | --- |
 | Refresh code graph | `gitnexus analyze --index-only` |
+| Refresh codebase-memory-mcp index | `mcp__codebase_memory_mcp_index_repository /root/fd --mode full` (after pulls/rebases) |
+| CBM symbol search / call tracing | `mcp__codebase_memory_mcp_search_graph`, `mcp__codebase_memory_mcp_trace_path` |
 | Caller / blast-radius check | `node .gitnexus/run.cjs impact <symbol>` (confirm with `git grep -n <symbol>`) |
 | Symbol context | `node .gitnexus/run.cjs context <symbol>` |
 | Pre-commit change analysis | `node .gitnexus/run.cjs detect_changes` |
