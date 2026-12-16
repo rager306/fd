@@ -21,11 +21,12 @@ const ingestWindowSize = 128
 // parity-gate contract (nothing is persisted before every canary passes)
 // without retaining the request window's vectors in memory.
 type ingestSpool struct {
-	f   *os.File
-	bw  *bufio.Writer
-	enc *json.Encoder
-	n   int
-	est int64 // bytes Store.AppendVectors will charge for the spooled records
+	f      *os.File
+	bw     *bufio.Writer
+	enc    *json.Encoder
+	n      int
+	est    int64 // bytes Store.AppendVectors will charge for the spooled records
+	maxEst int64 // spool budget from the remaining WAL quota; zero means unlimited
 }
 
 func newIngestSpool(store *Store) (*ingestSpool, error) {
@@ -33,16 +34,24 @@ func newIngestSpool(store *Store) (*ingestSpool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create ingest spool: %w", err)
 	}
-	bw := bufio.NewWriterSize(f, 64<<10)
-	return &ingestSpool{f: f, bw: bw, enc: json.NewEncoder(bw)}, nil
+	spool := &ingestSpool{f: f, bw: bufio.NewWriterSize(f, 64<<10)}
+	spool.enc = json.NewEncoder(spool.bw)
+	if store.MaxStorageBytes() > 0 {
+		spool.maxEst = store.RemainingVectorWALBytes()
+	}
+	return spool, nil
 }
 
 func (s *ingestSpool) append(rec VectorCheckpoint) error {
+	recEst := int64(len(rec.Digest)+len(rec.Embedding)) + vectorWALRecordOverhead
+	if s.maxEst > 0 && s.est+recEst > s.maxEst {
+		return fmt.Errorf("%w: ingest stream exceeds the %d byte spool budget", ErrStorageQuotaExceeded, s.maxEst)
+	}
 	if err := s.enc.Encode(rec); err != nil {
 		return fmt.Errorf("spool ingest record: %w", err)
 	}
 	s.n++
-	s.est += int64(len(rec.Digest)+len(rec.Embedding)) + vectorWALRecordOverhead
+	s.est += recEst
 	return nil
 }
 
@@ -57,10 +66,16 @@ func (s *ingestSpool) rewind() (*json.Decoder, error) {
 	return json.NewDecoder(bufio.NewReaderSize(s.f, 64<<10)), nil
 }
 
+// cleanup removes the spool file. It is idempotent so callers can release the
+// disk before materialization and still keep it as a deferred safety net.
 func (s *ingestSpool) cleanup() {
+	if s.f == nil {
+		return
+	}
 	name := s.f.Name()
 	_ = s.f.Close()
 	_ = os.Remove(name)
+	s.f = nil
 }
 
 // decodeIngestToSpool validates every JSONL record, collects the canary vectors
@@ -133,8 +148,10 @@ func (m *Manager) replayIngestSpool(
 	if spool.n == 0 {
 		return nil
 	}
-	if available := m.store.RemainingVectorWALBytes(); spool.est > available {
-		return fmt.Errorf("%w: ingest needs %d bytes, %d available", ErrStorageQuotaExceeded, spool.est, available)
+	if m.store.MaxStorageBytes() > 0 {
+		if available := m.store.RemainingVectorWALBytes(); spool.est > available {
+			return fmt.Errorf("%w: ingest needs %d bytes, %d available", ErrStorageQuotaExceeded, spool.est, available)
+		}
 	}
 	baseline, err := m.store.VectorWALSize(batchID)
 	if err != nil {
@@ -144,7 +161,19 @@ func (m *Manager) replayIngestSpool(
 	if err != nil {
 		return err
 	}
+	return m.replayIngestWindows(ctx, dec, batchID, uniqueTexts, baseline, appendVectors)
+}
 
+// replayIngestWindows decodes the spooled records and flushes them in bounded
+// windows, rolling the WAL back to baseline if any window or decode fails.
+func (m *Manager) replayIngestWindows(
+	ctx context.Context,
+	dec *json.Decoder,
+	batchID string,
+	uniqueTexts map[string]string,
+	baseline int64,
+	appendVectors ingestAppender,
+) error {
 	recs := make([]VectorCheckpoint, 0, ingestWindowSize)
 	texts := make([]string, 0, ingestWindowSize)
 	vecs := make([][]float32, 0, ingestWindowSize)
@@ -170,15 +199,19 @@ func (m *Manager) replayIngestSpool(
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("%w: read ingest spool: %w", ErrInvalidBatchFile, err)
-		}
-		vec, err := DecodeBase64Vector(rec.Embedding)
-		if err != nil {
-			return fmt.Errorf("%w: spooled ingest record: %w", ErrInvalidBatchFile, err)
+			return m.rollbackIngestWAL(batchID, baseline, fmt.Errorf("%w: read ingest spool: %w", ErrInvalidBatchFile, err))
 		}
 		recs = append(recs, rec)
-		texts = append(texts, uniqueTexts[rec.Digest])
-		vecs = append(vecs, vec)
+		// Pass 1 already validated every embedding; only the cache needs the
+		// decoded vector again, so a nil cache skips the second decode.
+		if m.cache != nil {
+			vec, err := DecodeBase64Vector(rec.Embedding)
+			if err != nil {
+				return m.rollbackIngestWAL(batchID, baseline, fmt.Errorf("%w: spooled ingest record: %w", ErrInvalidBatchFile, err))
+			}
+			texts = append(texts, uniqueTexts[rec.Digest])
+			vecs = append(vecs, vec)
+		}
 		if len(recs) == ingestWindowSize {
 			if err := flush(); err != nil {
 				return err

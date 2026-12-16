@@ -457,6 +457,9 @@ func (m *Manager) IngestVectors(ctx context.Context, batchID string, r io.Reader
 	if err := m.replayIngestSpool(ctx, batchID, parsed.UniqueTexts, spool, m.store.AppendVectors); err != nil {
 		return nil, err
 	}
+	// Release the spooled disk before materialization so the WAL and output
+	// files never coexist with a full request-sized temp file.
+	spool.cleanup()
 	m.observeChunk(RunnerExternal, metricResultSuccess)
 	return m.finalizeIngestProgress(ctx, cur, parsed, parityReport, spool.n)
 }
@@ -964,28 +967,22 @@ func (m *Manager) lookupCachedDigestSet(ctx context.Context, parsed *ParsedBatch
 	if m.cache == nil || len(parsed.UniqueOrder) == 0 {
 		return out
 	}
-	digests := make([]string, 0, defaultCacheLookupSize)
-	texts := make([]string, 0, defaultCacheLookupSize)
-	flush := func() {
-		if len(digests) == 0 {
-			return
+	hitValid := func(vector []float32) bool { return len(vector) == embedkit.CanonicalDim }
+	for start := 0; start < len(parsed.UniqueOrder); start += defaultCacheLookupSize {
+		end := min(start+defaultCacheLookupSize, len(parsed.UniqueOrder))
+		page := parsed.UniqueOrder[start:end]
+		texts := make([]string, 0, len(page))
+		for _, dig := range page {
+			texts = append(texts, parsed.UniqueTexts[dig])
 		}
-		for idx, vec := range m.cache.GetManyIfPresent(ctx, texts, embedkit.CanonicalDim) {
-			if len(vec) == embedkit.CanonicalDim {
-				out[digests[idx]] = struct{}{}
-			}
-		}
-		digests = digests[:0]
-		texts = texts[:0]
-	}
-	for _, dig := range parsed.UniqueOrder {
-		digests = append(digests, dig)
-		texts = append(texts, parsed.UniqueTexts[dig])
-		if len(digests) == defaultCacheLookupSize {
-			flush()
+		hits := embedkit.Lookup(ctx, m.cache, texts, embedkit.LookupPolicy{
+			Dim:      embedkit.CanonicalDim,
+			HitValid: hitValid,
+		})
+		for idx := range hits {
+			out[page[idx]] = struct{}{}
 		}
 	}
-	flush()
 	return out
 }
 
