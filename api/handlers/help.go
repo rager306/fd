@@ -584,7 +584,7 @@ func helpErrors() []HelpErrorGroup {
 		{Status: http.StatusNotFound, Codes: []string{CodeNotFound}, Description: "Unknown route or expired/missing async queue request ID."},
 		{Status: http.StatusMethodNotAllowed, Codes: []string{CodeMethodNotAllowed}, Description: "HTTP method not registered on path (see Allow header)."},
 		{Status: http.StatusConflict, Codes: []string{CodeConflict}, Description: "Resource conflict (deleting a file referenced by an active batch, or invalid batch state transition)."},
-		{Status: http.StatusRequestEntityTooLarge, Codes: []string{CodePayloadTooLarge, CodeBatchTooLarge, CodeInputTooLong}, Description: "Body >10 MiB, aggregate chars >1,200,000, too many inputs, batch input >2048 chars, or user >256 bytes."},
+		{Status: http.StatusRequestEntityTooLarge, Codes: []string{CodePayloadTooLarge, CodeBatchTooLarge, CodeInputTooLong}, Description: "Body >10 MiB, aggregate chars >1,200,000, too many inputs, batch input >2048 chars, user >256 bytes, or batch file/storage quota exceeded."},
 		{Status: http.StatusUnprocessableEntity, Codes: []string{CodeParityMismatch}, Description: "External GPU batch ingest failed Golden-Vector Parity verification against local TEI."},
 		{Status: http.StatusTooManyRequests, Codes: []string{CodeRateLimitExceeded}, Description: "Per-IP or per-user rate limit exceeded (see Retry-After)."},
 		{Status: http.StatusInternalServerError, Codes: []string{CodeInternalError}, Description: "Backend inference, cache, or unexpected internal failure."},

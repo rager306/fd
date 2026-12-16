@@ -499,7 +499,7 @@ func writeBatchError(c *gin.Context, param string, err error) {
 		WriteError(c, CodeNotFound, param, "batch resource not found")
 	case errors.Is(err, batch.ErrFileInUse), errors.Is(err, batch.ErrInvalidState):
 		WriteError(c, CodeConflict, param, err.Error())
-	case errors.Is(err, batch.ErrFileTooLarge):
+	case errors.Is(err, batch.ErrFileTooLarge), errors.Is(err, batch.ErrStorageQuotaExceeded):
 		WriteError(c, CodePayloadTooLarge, param, err.Error())
 	case errors.Is(err, batch.ErrTooManyRequests):
 		WriteError(c, CodeBatchTooLarge, param, err.Error())

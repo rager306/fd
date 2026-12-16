@@ -589,6 +589,7 @@ func batchConfigFromEnv(modelID string) (batch.Config, time.Duration) {
 		StorageDir:          getEnv("FD_BATCH_STORAGE_DIR", defaultBatchStorageDir),
 		ModelID:             modelID,
 		MaxFileBytes:        envutil.Int64("FD_BATCH_MAX_FILE_BYTES", batch.DefaultMaxFileBytes),
+		MaxStorageBytes:     envutil.Int64("FD_BATCH_MAX_STORAGE_BYTES", batch.DefaultMaxStorageBytes),
 		MaxRequestsPerBatch: envutil.PositiveInt("FD_BATCH_MAX_REQUESTS", batch.DefaultMaxRequestsPerBatch),
 		Retention:           positiveDurationFromEnv("FD_BATCH_RETENTION", batch.DefaultRetention),
 		LocalAutoMaxTexts:   envutil.PositiveInt("FD_BATCH_LOCAL_AUTO_MAX_TEXTS", batch.DefaultLocalAutoMaxTexts),
@@ -612,7 +613,7 @@ func initBatchRoutesConfig(
 		return false, batchRoutesConfig{}, nil
 	}
 	cfg, ioTimeout := batchConfigFromEnv(modelID)
-	store, err := batch.NewStore(cfg.StorageDir, cfg.Retention)
+	store, err := batch.NewStoreWithQuota(cfg.StorageDir, cfg.Retention, cfg.MaxStorageBytes)
 	if err != nil {
 		return false, batchRoutesConfig{}, fmt.Errorf("init batch store: %w", err)
 	}
@@ -670,6 +671,7 @@ func mountBatchRoutes(r *gin.Engine, cfg batchRoutesConfig) func() {
 		cfg.logger.Info("persistent batch api enabled",
 			"storage_dir", bcfg.StorageDir,
 			"max_file_bytes", bcfg.MaxFileBytes,
+			"max_storage_bytes", bcfg.MaxStorageBytes,
 			"max_requests", bcfg.MaxRequestsPerBatch,
 			"retention", bcfg.Retention.String(),
 			"local_worker", bcfg.LocalWorkerEnabled,

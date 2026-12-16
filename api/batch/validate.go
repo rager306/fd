@@ -234,9 +234,41 @@ type outputResponse struct {
 	Body       embed.EmbeddingsResponse `json:"body"`
 }
 
+var errMissingVector = errors.New("missing embedding vector during materialization")
+
+type quotaBudget struct {
+	limit   int64
+	written int64
+}
+
+func (q *quotaBudget) add(n int64) error {
+	if q == nil || q.limit <= 0 {
+		return nil
+	}
+	if n > max(q.limit-q.written, 0) {
+		return fmt.Errorf("%w: materialized output exceeds remaining %d byte quota", ErrStorageQuotaExceeded, q.limit)
+	}
+	q.written += n
+	return nil
+}
+
+type quotaCountingWriter struct {
+	dst    io.Writer
+	budget *quotaBudget
+}
+
+func (w *quotaCountingWriter) Write(p []byte) (int, error) {
+	if err := w.budget.add(int64(len(p))); err != nil {
+		return 0, err
+	}
+	return w.dst.Write(p)
+}
+
 type lazyTempStream struct {
 	store     *Store
+	batchID   string
 	prefix    string
+	budget    *quotaBudget
 	f         *os.File
 	bw        *bufio.Writer
 	enc       *json.Encoder
@@ -251,7 +283,7 @@ func (s *lazyTempStream) write(v any) error {
 		}
 		s.f = f
 		s.bw = bufio.NewWriterSize(f, 64<<10)
-		s.enc = json.NewEncoder(s.bw)
+		s.enc = json.NewEncoder(&quotaCountingWriter{dst: s.bw, budget: s.budget})
 	}
 	return s.enc.Encode(v)
 }
@@ -261,7 +293,7 @@ func (s *lazyTempStream) hasData() bool {
 }
 
 func (s *lazyTempStream) commit(name, purpose string, ttl time.Duration) (*FileObject, error) {
-	obj, err := finalizeTempFile(s.store, s.f, s.bw, name, purpose, ttl)
+	obj, err := finalizeTempFile(s.store, s.batchID, s.f, s.bw, name, purpose, ttl)
 	if err != nil {
 		return nil, err
 	}
@@ -277,61 +309,88 @@ func (s *lazyTempStream) cleanup() {
 	}
 }
 
-// MaterializeOutput streams OpenAI-compatible output.jsonl (and errors.jsonl if
-// any lines failed) directly to disk and registers the resulting file(s) in store.
-func MaterializeOutput(
+// MaterializeOutputBatched streams OpenAI-compatible output.jsonl (and
+// errors.jsonl if any lines failed when strict is false) directly to disk while
+// resolving vectors in bounded windows (<=128 unique digests at a time) so peak
+// RAM stays O(1) even for 500K-text batches while batching L2 cache lookups.
+// When strict is true, any missing vector aborts immediately with errMissingVector
+// without committing files so the caller can recover cache evictions safely.
+func MaterializeOutputBatched(
 	store *Store,
 	batchID string,
 	parsed *ParsedBatch,
-	resolve func(digest string) ([]float32, bool),
+	resolveMany func(digests []string) map[string][]float32,
 	modelID string,
 	ttl time.Duration,
+	strict bool,
 ) (outFile, errFile *FileObject, completed, failed int, err error) {
-	outStream := &lazyTempStream{store: store, prefix: "batch-out"}
-	errStream := &lazyTempStream{store: store, prefix: "batch-err"}
+	var budget *quotaBudget
+	if store.MaxStorageBytes() > 0 {
+		rem := store.RemainingStorageForBatch(batchID)
+		if rem <= 0 {
+			return nil, nil, 0, 0, fmt.Errorf("%w: no remaining quota for materialized output", ErrStorageQuotaExceeded)
+		}
+		budget = &quotaBudget{limit: rem}
+	}
+	outStream := &lazyTempStream{store: store, batchID: batchID, prefix: "batch-out", budget: budget}
+	errStream := &lazyTempStream{store: store, batchID: batchID, prefix: "batch-err", budget: budget}
 	defer outStream.cleanup()
 	defer errStream.cleanup()
 
-	for idx, req := range parsed.Requests {
-		reqID := fmt.Sprintf("%s_%d", batchID, idx)
-		items, ok := buildLineEmbeddingItems(req, resolve)
-		if !ok {
+	for start := 0; start < len(parsed.Requests); {
+		end, windowDigests := nextMaterializeWindow(parsed.Requests, start)
+		vecs := resolveMany(windowDigests)
+		resolveOne := func(digest string) ([]float32, bool) {
+			v, ok := vecs[digest]
+			return v, ok
+		}
+
+		for idx := start; idx < end; idx++ {
+			req := parsed.Requests[idx]
+			reqID := fmt.Sprintf("%s_%d", batchID, idx)
+			items, ok := buildLineEmbeddingItems(req, resolveOne)
+			if !ok {
+				if strict {
+					return nil, nil, 0, 0, errMissingVector
+				}
+				rec := outputRecord{
+					ID:       "batch_req_" + reqID,
+					CustomID: req.CustomID,
+					Error: &ItemError{
+						Code:    "missing_embedding",
+						Message: "embedding could not be computed for one or more inputs",
+						Line:    req.LineNumber,
+					},
+				}
+				if err := errStream.write(rec); err != nil {
+					return nil, nil, 0, 0, fmt.Errorf("write error record: %w", err)
+				}
+				failed++
+				continue
+			}
 			rec := outputRecord{
 				ID:       "batch_req_" + reqID,
 				CustomID: req.CustomID,
-				Error: &ItemError{
-					Code:    "missing_embedding",
-					Message: "embedding could not be computed for one or more inputs",
-					Line:    req.LineNumber,
-				},
-			}
-			if err := errStream.write(rec); err != nil {
-				return nil, nil, 0, 0, fmt.Errorf("write error record: %w", err)
-			}
-			failed++
-			continue
-		}
-		rec := outputRecord{
-			ID:       "batch_req_" + reqID,
-			CustomID: req.CustomID,
-			Response: &outputResponse{
-				StatusCode: http.StatusOK,
-				RequestID:  reqID,
-				Body: embed.EmbeddingsResponse{
-					Object: embed.ObjectList,
-					Model:  modelID,
-					Data:   items,
-					Usage: embed.Usage{
-						PromptTokens: req.PromptTokens,
-						TotalTokens:  req.PromptTokens,
+				Response: &outputResponse{
+					StatusCode: http.StatusOK,
+					RequestID:  reqID,
+					Body: embed.EmbeddingsResponse{
+						Object: embed.ObjectList,
+						Model:  modelID,
+						Data:   items,
+						Usage: embed.Usage{
+							PromptTokens: req.PromptTokens,
+							TotalTokens:  req.PromptTokens,
+						},
 					},
 				},
-			},
+			}
+			if err := outStream.write(rec); err != nil {
+				return nil, nil, 0, 0, fmt.Errorf("write output record: %w", err)
+			}
+			completed++
 		}
-		if err := outStream.write(rec); err != nil {
-			return nil, nil, 0, 0, fmt.Errorf("write output record: %w", err)
-		}
-		completed++
+		start = end
 	}
 
 	if outStream.hasData() {
@@ -347,6 +406,38 @@ func MaterializeOutput(
 		}
 	}
 	return outFile, errFile, completed, failed, nil
+}
+
+func nextMaterializeWindow(requests []ParsedRequest, start int) (end int, uniqueDigests []string) {
+	seen := make(map[string]struct{}, defaultCacheLookupSize)
+	uniqueDigests = make([]string, 0, defaultCacheLookupSize)
+	end = start
+	for end < len(requests) {
+		var reqNew []string
+		var reqSeen map[string]struct{}
+		for _, dig := range requests[end].Digests {
+			if _, ok := seen[dig]; ok {
+				continue
+			}
+			if reqSeen == nil {
+				reqSeen = make(map[string]struct{}, len(requests[end].Digests))
+			}
+			if _, dup := reqSeen[dig]; dup {
+				continue
+			}
+			reqSeen[dig] = struct{}{}
+			reqNew = append(reqNew, dig)
+		}
+		if end > start && len(uniqueDigests)+len(reqNew) > defaultCacheLookupSize {
+			break
+		}
+		for _, dig := range reqNew {
+			seen[dig] = struct{}{}
+			uniqueDigests = append(uniqueDigests, dig)
+		}
+		end++
+	}
+	return end, uniqueDigests
 }
 
 func buildLineEmbeddingItems(req ParsedRequest, resolve func(string) ([]float32, bool)) ([]embed.EmbeddingObj, bool) {
@@ -373,7 +464,7 @@ func buildLineEmbeddingItems(req ParsedRequest, resolve func(string) ([]float32,
 	return items, true
 }
 
-func finalizeTempFile(store *Store, f *os.File, bw *bufio.Writer, name, purpose string, ttl time.Duration) (*FileObject, error) {
+func finalizeTempFile(store *Store, batchID string, f *os.File, bw *bufio.Writer, name, purpose string, ttl time.Duration) (*FileObject, error) {
 	if err := bw.Flush(); err != nil {
 		return nil, fmt.Errorf("flush %s: %w", name, err)
 	}
@@ -387,5 +478,5 @@ func finalizeTempFile(store *Store, f *os.File, bw *bufio.Writer, name, purpose 
 	if err := os.Chmod(path, filePerm); err != nil {
 		return nil, fmt.Errorf("chmod %s: %w", name, err)
 	}
-	return store.CreateGeneratedFile(name, purpose, path, ttl)
+	return store.CreateGeneratedFileForBatch(batchID, name, purpose, path, ttl)
 }

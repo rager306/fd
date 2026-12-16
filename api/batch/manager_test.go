@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"sync"
@@ -412,4 +413,106 @@ func TestManagerReadinessGateTransientRetryAndConcurrentIngestCancelRace(t *test
 	if err != nil || !finalJob.Status.IsTerminal() {
 		t.Fatalf("expected terminal status after concurrent ingest/cancel, got err=%v job=%+v", err, finalJob)
 	}
+}
+
+func TestManagerLazyWALMaterializationAcrossWindowsWithoutCache(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	// Nil cache forces MaterializeOutputBatched to resolve all 150 vectors lazily
+	// from the WAL across multiple <=128-digest windows without retaining a full vector map.
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, nil, nil, func() int { return 8 }, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	var input strings.Builder
+	const totalLines = 150
+	for i := range totalLines {
+		fmt.Fprintf(&input, `{"custom_id":"w%d","method":"POST","url":"/v1/embeddings","body":{"input":"lazy-item-%d","dimensions":512,"encoding_format":"base64"}}`+"\n", i, i)
+	}
+	b := mustUploadAndCreate(t, mgr, "lazy150.jsonl", input.String(), &FDCreateOptions{ExecutionMode: ExecutionExternal})
+	canaries, misses := readExportedMisses(t, mgr, b.ID)
+	if len(misses) != totalLines {
+		t.Fatalf("misses = %d, want %d", len(misses), totalLines)
+	}
+
+	// Partial chunk 1 (75 misses) -> stays in_progress without loading prior vectors.
+	s1, err := mgr.IngestVectors(context.Background(), b.ID, buildIngestPayload(emb, canaries, misses[:75], false))
+	if err != nil || s1.Status != StatusInProgress || s1.RemainingMisses != 75 {
+		t.Fatalf("partial ingest 1 err=%v summary=%+v", err, s1)
+	}
+	// Partial chunk 2 (remaining 75 misses) -> completes via batched lazy WAL reader.
+	s2, err := mgr.IngestVectors(context.Background(), b.ID, buildIngestPayload(emb, canaries, misses[75:], false))
+	if err != nil || s2.Status != StatusCompleted || s2.RemainingMisses != 0 || s2.OutputFileID == "" {
+		t.Fatalf("final ingest err=%v summary=%+v", err, s2)
+	}
+
+	records := readOutputRecords(t, store, s2.OutputFileID)
+	if len(records) != totalLines {
+		t.Fatalf("output records = %d, want %d", len(records), totalLines)
+	}
+	assertBoundaryOutputRecords(t, emb, records, []int{0, 127, 128, totalLines - 1})
+}
+
+func assertBoundaryOutputRecords(t *testing.T, emb *deterministicEmbedder, records []outputRecord, indices []int) {
+	t.Helper()
+	for _, idx := range indices {
+		rec := records[idx]
+		wantID := fmt.Sprintf("w%d", idx)
+		if rec.CustomID != wantID || rec.Response == nil || len(rec.Response.Body.Data) != 1 {
+			t.Fatalf("record[%d] = %+v, want custom_id=%q with 1 embedding", idx, rec, wantID)
+		}
+		item := rec.Response.Body.Data[0]
+		wantB64 := embed.EncodeEmbedding(emb.vectorFor(fmt.Sprintf("lazy-item-%d", idx))[:512], embed.EncodingFormatBase64)
+		if item.Dimensions != 512 || item.Embedding != wantB64 {
+			t.Fatalf("record[%d] dim=%d embedding mismatch across window boundary", idx, item.Dimensions)
+		}
+	}
+}
+
+func TestManagerLocalBatchRecoversFromMidRunCacheEviction(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	local := cache.NewLocalCacheWithBudget(1000, 16<<20, time.Minute)
+	defer func() { _ = local.Close() }()
+	tiered := cache.NewTieredCache(local, nil, time.Minute)
+	// Pre-populate "cached-hit" in L1 so loadKnownDigests sees it as a hit at pass 0,
+	// then flush L1 as soon as the worker embeds "cold-miss" (simulating 30s L1 TTL
+	// expiry during a long local CPU run).
+	tiered.SetMany(context.Background(), []string{"cached-hit"}, CanonicalDim, [][]float32{emb.vectorFor("cached-hit")})
+
+	evictedOnce := atomic.Bool{}
+	evictingEmb := &evictingTestEmbedder{
+		base: emb,
+		onEmbed: func() {
+			if evictedOnce.CompareAndSwap(false, true) {
+				local.Flush(context.Background())
+			}
+		},
+	}
+
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: true}, store, evictingEmb, tiered, nil, func() int { return 4 }, nil, MetricsHooks{})
+	mgr.Start()
+	defer func() { _ = mgr.Close() }()
+
+	input := `{"custom_id":"e1","method":"POST","url":"/v1/embeddings","body":{"input":"cached-hit"}}` + "\n" +
+		`{"custom_id":"e2","method":"POST","url":"/v1/embeddings","body":{"input":"cold-miss"}}` + "\n"
+	b := mustUploadAndCreate(t, mgr, "evict.jsonl", input, nil)
+	got := waitForBatchComplete(t, store, b.ID)
+	if got.RequestCounts.Completed != 2 || got.RequestCounts.Failed != 0 || got.ErrorFileID != "" {
+		t.Fatalf("expected 2 completed / 0 failed after cache eviction recovery, got %+v", got)
+	}
+}
+
+type evictingTestEmbedder struct {
+	base    *deterministicEmbedder
+	onEmbed func()
+}
+
+func (e *evictingTestEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	vecs, err := e.base.Embed(ctx, texts)
+	if err == nil && e.onEmbed != nil {
+		e.onEmbed()
+	}
+	return vecs, err
 }

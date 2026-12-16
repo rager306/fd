@@ -68,6 +68,7 @@ const (
 // Default operational limits for persistent batch processing.
 const (
 	DefaultMaxFileBytes        int64 = 200 << 20 // 200 MiB (OpenAI Batch API limit)
+	DefaultMaxStorageBytes     int64 = 2 << 30   // 2 GiB global storage directory quota
 	DefaultMaxRequestsPerBatch       = 50000     // 50,000 lines per batch (OpenAI Batch API limit)
 	DefaultRetention                 = 24 * time.Hour
 	DefaultLocalAutoMaxTexts         = 5000
@@ -78,14 +79,15 @@ const (
 
 // Sentinel errors returned by package batch and mapped to HTTP status codes by handlers.
 var (
-	ErrNotFound         = errors.New("batch resource not found")
-	ErrInvalidID        = errors.New("invalid batch resource id")
-	ErrFileInUse        = errors.New("file is referenced by an active batch")
-	ErrInvalidState     = errors.New("batch is not in a valid state for this operation")
-	ErrInvalidBatchFile = errors.New("invalid batch input file")
-	ErrFileTooLarge     = errors.New("batch file exceeds configured maximum size")
-	ErrTooManyRequests  = errors.New("batch file exceeds maximum request count")
-	ErrParityMismatch   = errors.New("external vectors failed golden-vector parity gate")
+	ErrNotFound             = errors.New("batch resource not found")
+	ErrInvalidID            = errors.New("invalid batch resource id")
+	ErrFileInUse            = errors.New("file is referenced by an active batch")
+	ErrInvalidState         = errors.New("batch is not in a valid state for this operation")
+	ErrInvalidBatchFile     = errors.New("invalid batch input file")
+	ErrFileTooLarge         = errors.New("batch file exceeds configured maximum size")
+	ErrStorageQuotaExceeded = errors.New("batch storage quota exceeded")
+	ErrTooManyRequests      = errors.New("batch file exceeds maximum request count")
+	ErrParityMismatch       = errors.New("external vectors failed golden-vector parity gate")
 )
 
 // Config configures the persistent batch store and background worker.
@@ -93,6 +95,7 @@ type Config struct {
 	StorageDir          string
 	ModelID             string
 	MaxFileBytes        int64
+	MaxStorageBytes     int64
 	MaxRequestsPerBatch int
 	Retention           time.Duration
 	LocalAutoMaxTexts   int
@@ -106,6 +109,9 @@ func (c Config) Normalized() Config {
 	out := c
 	if out.MaxFileBytes <= 0 {
 		out.MaxFileBytes = DefaultMaxFileBytes
+	}
+	if out.MaxStorageBytes <= 0 {
+		out.MaxStorageBytes = DefaultMaxStorageBytes
 	}
 	if out.MaxRequestsPerBatch <= 0 {
 		out.MaxRequestsPerBatch = DefaultMaxRequestsPerBatch

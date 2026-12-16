@@ -6,7 +6,7 @@
 
 - **Zero vendor lock-in:** works with any GPU provider (RunPod, Modal, Vast.ai, Lambda, or an internal GPU server) exposing TEI `/embed` or OpenAI `/v1/embeddings`.
 - **Golden-Vector Parity Gate:** `fd` prepends 32 deterministic Russian/legal canary texts to `GET /v1/batches/:id/misses` and rejects `POST /v1/batches/:id/ingest` with `422 parity_mismatch` if `min_cosine < 0.9995` or `max_l2_diff > 0.002` — preventing silent vector-space corruption from FP16/ONNX/tokenizer mismatches.
-- **Preemption-safe checkpoints:** `--ingest-every` (default `2000`) checkpoints vectors incrementally to `fd`'s WAL and Valkey; if a spot GPU stops mid-job, simply re-run `fd_burst.py` and `/misses` only emits remaining texts.
+- **Preemption-safe checkpoints:** `--ingest-every` (default `2000`) spools `/misses` to a temporary file (O(1) Python RAM even for 500K+ misses, closing the `/misses` HTTP socket before GPU work), retries transient `429/502/503/504`/transport errors, checkpoints vectors incrementally to `fd`'s WAL and Valkey, and verifies `status == "completed"` (`remaining_misses == 0`) before exiting `0`. If a spot GPU stops mid-job, simply re-run `fd_burst.py` and `/misses` only emits remaining texts.
 - **No secrets in argv or logs:** `FD_API_KEY` (and optional `TEI_API_KEY`) are read strictly from environment variables.
 
 ## Quick Start

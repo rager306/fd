@@ -22,13 +22,15 @@ import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import gzip
+import http.client
 import json
 import os
 import random
 import struct
 import sys
+import tempfile
 import time
-from typing import Any
+from typing import IO, Any, Iterator
 import urllib.error
 import urllib.request
 
@@ -37,6 +39,10 @@ def encode_float32_base64(vec: list[float]) -> str:
     """Encode a 1024-d float list to little-endian IEEE-754 float32 base64."""
     raw = struct.pack(f"<{len(vec)}f", *vec)
     return base64.b64encode(raw).decode("ascii")
+
+
+def _retry_delay(attempt: int, base_delay: float = 0.5) -> float:
+    return (base_delay * (2**attempt)) + random.uniform(0.0, base_delay * 0.5)
 
 
 def _urlopen_with_retry(
@@ -52,48 +58,104 @@ def _urlopen_with_retry(
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
             if exc.code in (429, 502, 503, 504) and attempt < max_retries:
-                delay = (0.5 * (2**attempt)) + random.uniform(0.0, 0.25)
-                time.sleep(delay)
+                time.sleep(_retry_delay(attempt))
                 last_err = exc
                 continue
             raise RuntimeError(f"HTTP {exc.code} from {req.full_url}: {body[:400]}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             if attempt < max_retries:
-                delay = (0.5 * (2**attempt)) + random.uniform(0.0, 0.25)
-                time.sleep(delay)
+                time.sleep(_retry_delay(attempt))
                 last_err = exc
                 continue
             raise RuntimeError(f"Transport error calling {req.full_url}: {exc}") from exc
     raise RuntimeError(f"Request failed after retries: {last_err}")
 
 
-def fetch_misses(fd_url: str, batch_id: str, fd_api_key: str, timeout: float) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+def spool_misses(
+    fd_url: str,
+    batch_id: str,
+    fd_api_key: str,
+    timeout: float,
+    max_retries: int = 3,
+    retry_base_delay: float = 0.5,
+) -> tuple[list[dict[str, str]], IO[str], int]:
+    """Stream GET /v1/batches/<id>/misses with retry into an auto-deleted temp file.
+
+    Returns (canaries, spooled_file, miss_count) so callers never hold 500K+
+    misses in RAM and never keep the HTTP /misses socket open during GPU work.
+    """
     url = f"{fd_url.rstrip('/')}/v1/batches/{batch_id}/misses"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Authorization": f"Bearer {fd_api_key}",
-            "Accept": "application/x-ndjson",
-        },
-        method="GET",
-    )
-    canaries: list[dict[str, str]] = []
-    misses: list[dict[str, str]] = []
+    spool = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
+    last_err: Exception | None = None
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            for raw_line in resp:
-                line = raw_line.decode("utf-8").strip()
-                if not line:
+        for attempt in range(max_retries + 1):
+            canaries: list[dict[str, str]] = []
+            miss_count = 0
+            spool.seek(0)
+            spool.truncate(0)
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "Authorization": f"Bearer {fd_api_key}",
+                    "Accept": "application/x-ndjson",
+                },
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    for raw_line in resp:
+                        line = raw_line.decode("utf-8").strip()
+                        if not line:
+                            continue
+                        rec = json.loads(line)
+                        if rec.get("type") == "canary":
+                            canaries.append(rec)
+                        else:
+                            spool.write(line + "\n")
+                            miss_count += 1
+                spool.flush()
+                spool.seek(0)
+                return canaries, spool, miss_count
+            except urllib.error.HTTPError as exc:
+                body = exc.read().decode("utf-8", errors="replace")
+                if exc.code in (429, 502, 503, 504) and attempt < max_retries:
+                    time.sleep(_retry_delay(attempt, retry_base_delay))
+                    last_err = exc
                     continue
-                rec = json.loads(line)
-                if rec.get("type") == "canary":
-                    canaries.append(rec)
-                else:
-                    misses.append(rec)
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"GET /misses failed (HTTP {exc.code}): {body[:400]}") from exc
-    return canaries, misses
+                raise RuntimeError(f"GET /misses failed (HTTP {exc.code}): {body[:400]}") from exc
+            except (
+                urllib.error.URLError,
+                http.client.HTTPException,
+                TimeoutError,
+                OSError,
+                json.JSONDecodeError,
+                UnicodeDecodeError,
+            ) as exc:
+                if attempt < max_retries:
+                    time.sleep(_retry_delay(attempt, retry_base_delay))
+                    last_err = exc
+                    continue
+                raise RuntimeError(f"Stream/transport error calling {url}: {exc}") from exc
+        raise RuntimeError(f"GET /misses failed after retries: {last_err}")
+    except BaseException:
+        spool.close()
+        raise
+
+
+def iter_spooled_windows(spool: IO[str], window_size: int) -> Iterator[list[dict[str, str]]]:
+    """Yield bounded windows of miss records from a spooled NDJSON file."""
+    step = max(window_size, 1)
+    window: list[dict[str, str]] = []
+    for raw_line in spool:
+        line = raw_line.strip()
+        if not line:
+            continue
+        window.append(json.loads(line))
+        if len(window) >= step:
+            yield window
+            window = []
+    if window:
+        yield window
 
 
 def embed_chunk_tei(
@@ -242,69 +304,96 @@ def main(argv: list[str] | None = None) -> int:
     tei_api_key = os.environ.get("TEI_API_KEY", "").strip()
     started = time.monotonic()
 
-    canaries, misses = fetch_misses(args.fd_url, args.batch_id, fd_api_key, timeout=max(args.timeout, 120.0))
-    print(f"[fd-burst] batch={args.batch_id} canaries={len(canaries)} misses={len(misses)}")
-    if args.dry_run:
-        return 0
-    if not canaries:
-        print("error: /misses stream returned zero golden canaries", file=sys.stderr)
-        return 1
-
-    canary_vecs = embed_records(
-        canaries,
-        tei_url=args.tei_url,
-        tei_api=args.tei_api,
-        tei_api_key=tei_api_key,
-        model_id=args.model,
-        chunk_size=min(max(args.chunk_size, 1), 32),
-        concurrency=1,
-        timeout=args.timeout,
+    canaries, spool, total_misses = spool_misses(
+        args.fd_url,
+        args.batch_id,
+        fd_api_key,
+        timeout=max(args.timeout, 120.0),
     )
+    try:
+        print(f"[fd-burst] batch={args.batch_id} canaries={len(canaries)} misses={total_misses}")
+        if args.dry_run:
+            return 0
+        if not canaries:
+            print("error: /misses stream returned zero golden canaries", file=sys.stderr)
+            return 1
 
-    if not misses:
-        summary = post_ingest(args.fd_url, args.batch_id, fd_api_key, canary_vecs, [], not args.no_gzip, timeout=max(args.timeout, 120.0))
-        print(f"[fd-burst] done status={summary.get('status')} output_file_id={summary.get('output_file_id', '')}")
-        return 0
-
-    step = max(args.ingest_every, 1)
-    total_ingested = 0
-    last_summary: dict[str, Any] = {}
-    for offset in range(0, len(misses), step):
-        window = misses[offset : offset + step]
-        miss_vecs = embed_records(
-            window,
+        canary_vecs = embed_records(
+            canaries,
             tei_url=args.tei_url,
             tei_api=args.tei_api,
             tei_api_key=tei_api_key,
             model_id=args.model,
-            chunk_size=max(args.chunk_size, 1),
-            concurrency=max(args.concurrency, 1),
+            chunk_size=min(max(args.chunk_size, 1), 32),
+            concurrency=1,
             timeout=args.timeout,
         )
-        last_summary = post_ingest(
-            args.fd_url,
-            args.batch_id,
-            fd_api_key,
-            canary_vecs,
-            miss_vecs,
-            not args.no_gzip,
-            timeout=max(args.timeout, 180.0),
-        )
-        total_ingested += int(last_summary.get("vectors_ingested", len(miss_vecs)))
-        parity = last_summary.get("parity", {})
-        elapsed = max(time.monotonic() - started, 0.001)
-        print(
-            f"[fd-burst] progress={total_ingested}/{len(misses)} "
-            f"rate={total_ingested/elapsed:.1f} texts/s "
-            f"parity_min_cos={parity.get('min_cosine', 0):.6f} "
-            f"remaining={last_summary.get('remaining_misses', '?')} "
-            f"status={last_summary.get('status', '?')}"
-        )
 
+        if total_misses == 0:
+            last_summary = post_ingest(
+                args.fd_url,
+                args.batch_id,
+                fd_api_key,
+                canary_vecs,
+                [],
+                not args.no_gzip,
+                timeout=max(args.timeout, 120.0),
+            )
+            return _verify_completed_status(args.batch_id, last_summary)
+
+        step = max(args.ingest_every, 1)
+        total_ingested = 0
+        last_summary = {}
+        for window in iter_spooled_windows(spool, step):
+            miss_vecs = embed_records(
+                window,
+                tei_url=args.tei_url,
+                tei_api=args.tei_api,
+                tei_api_key=tei_api_key,
+                model_id=args.model,
+                chunk_size=max(args.chunk_size, 1),
+                concurrency=max(args.concurrency, 1),
+                timeout=args.timeout,
+            )
+            last_summary = post_ingest(
+                args.fd_url,
+                args.batch_id,
+                fd_api_key,
+                canary_vecs,
+                miss_vecs,
+                not args.no_gzip,
+                timeout=max(args.timeout, 180.0),
+            )
+            total_ingested += int(last_summary.get("vectors_ingested", len(miss_vecs)))
+            parity = last_summary.get("parity", {})
+            elapsed = max(time.monotonic() - started, 0.001)
+            print(
+                f"[fd-burst] progress={total_ingested}/{total_misses} "
+                f"rate={total_ingested/elapsed:.1f} texts/s "
+                f"parity_min_cos={parity.get('min_cosine', 0):.6f} "
+                f"remaining={last_summary.get('remaining_misses', '?')} "
+                f"status={last_summary.get('status', '?')}"
+            )
+
+        return _verify_completed_status(args.batch_id, last_summary)
+    finally:
+        spool.close()
+
+
+def _verify_completed_status(batch_id: str, summary: dict[str, Any]) -> int:
+    final_status = summary.get("status")
+    remaining = summary.get("remaining_misses")
+    if final_status != "completed" or (remaining is not None and int(remaining) != 0):
+        print(
+            f"error: batch {batch_id} did not complete "
+            f"(status={final_status}, remaining_misses={remaining})",
+            file=sys.stderr,
+        )
+        return 1
     print(
-        f"[fd-burst] completed batch={args.batch_id} "
-        f"status={last_summary.get('status')} "
-        f"output_file_id={last_summary.get('output_file_id', '')}"
+        f"[fd-burst] completed batch={batch_id} "
+        f"status={final_status} "
+        f"output_file_id={summary.get('output_file_id', '')}"
     )
     return 0
 
