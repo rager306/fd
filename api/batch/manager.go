@@ -661,18 +661,7 @@ func (m *Manager) drainMissingChunks(batchID string, parsed *ParsedBatch, known 
 			}
 		},
 		Checkpoint: func(chunk embedkit.Chunk) error {
-			recs := make([]VectorCheckpoint, len(chunk.Indices))
-			for i, idx := range chunk.Indices {
-				recs[i] = VectorCheckpoint{
-					Digest:    missing[idx],
-					Embedding: embed.EncodeEmbedding(chunk.Vectors[i], embed.EncodingFormatBase64),
-				}
-			}
-			// Hold the per-batch lock so an external ingest's WAL rollback cannot
-			// truncate this chunk's checkpoint after it was appended.
-			unlock := m.lockBatch(batchID)
-			defer unlock()
-			return m.store.AppendVectors(batchID, recs)
+			return m.appendLocalCheckpoint(batchID, chunk, missing)
 		},
 		OnChunkResolved: func(chunk embedkit.Chunk) {
 			for _, idx := range chunk.Indices {
@@ -703,6 +692,25 @@ func (m *Manager) drainMissingChunks(batchID string, parsed *ParsedBatch, known 
 
 func (m *Manager) readyForLocalDrain(batchID string) bool {
 	return m.canContinueLocalBatch(batchID) && m.waitUntilReadyAndIdle()
+}
+
+// appendLocalCheckpoint persists one embedded local chunk under the per-batch
+// lock so an external ingest's WAL rollback cannot truncate it, and refuses to
+// write if the batch left the in-progress state while the lock was contended.
+func (m *Manager) appendLocalCheckpoint(batchID string, chunk embedkit.Chunk, missing []string) error {
+	recs := make([]VectorCheckpoint, len(chunk.Indices))
+	for i, idx := range chunk.Indices {
+		recs[i] = VectorCheckpoint{
+			Digest:    missing[idx],
+			Embedding: embed.EncodeEmbedding(chunk.Vectors[i], embed.EncodingFormatBase64),
+		}
+	}
+	unlock := m.lockBatch(batchID)
+	defer unlock()
+	if !m.canContinueLocalBatch(batchID) {
+		return errLocalDrainStopped
+	}
+	return m.store.AppendVectors(batchID, recs)
 }
 
 func validateEmbeddedChunk(chunk embedkit.Chunk) error {

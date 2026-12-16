@@ -842,6 +842,104 @@ func TestLocalCheckpointSerializesWithBatchLock(t *testing.T) {
 	}
 }
 
+func TestLocalCheckpointStopsWhenBatchCancelling(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: true}, store, emb, nil, nil, func() int { return 4 }, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	b := mustUploadAndCreate(t, mgr, "local-cancel.jsonl",
+		`{"custom_id":"c1","method":"POST","url":"/v1/embeddings","body":{"input":"cancel-one"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionLocal})
+	parsed, err := mgr.parseStoredInput(b.InputFileID)
+	if err != nil {
+		t.Fatalf("parseStoredInput: %v", err)
+	}
+
+	unlock := mgr.lockBatch(b.ID)
+	done := make(chan bool, 1)
+	go func() { done <- mgr.drainMissingChunks(b.ID, parsed, map[string]struct{}{}) }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for emb.callCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if emb.callCount() == 0 {
+		unlock()
+		t.Fatal("embedder was never called")
+	}
+	if _, err := store.UpdateBatch(b.ID, func(cur *Job) error {
+		cur.Status = StatusCancelling
+		return nil
+	}); err != nil {
+		unlock()
+		t.Fatalf("mark batch cancelling: %v", err)
+	}
+	unlock()
+
+	select {
+	case ok := <-done:
+		if ok {
+			t.Fatal("drainMissingChunks succeeded after batch moved to cancelling")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("drainMissingChunks did not stop after cancellation")
+	}
+	if digests, err := store.LoadVectorDigests(b.ID); err != nil || len(digests) != 0 {
+		t.Fatalf("cancelling batch wrote %d WAL records (err=%v), want none", len(digests), err)
+	}
+	cur, err := store.GetBatch(b.ID)
+	if err != nil || cur.Status != StatusCancelled {
+		t.Fatalf("batch status = %v (err=%v), want cancelled", cur.Status, err)
+	}
+}
+
+func TestIngestSpoolStripsBase64NewlinesBeforeReservation(t *testing.T) {
+	store := mustNewTestStore(t, t.TempDir(), time.Now())
+	emb := newDeterministicEmbedder()
+	digest := fmt.Sprintf("%064x", 1)
+	wrapped := embed.EncodeEmbedding(emb.vectorFor("newline-item"), embed.EncodingFormatBase64) +
+		"\r\n" + strings.Repeat("\n", 5998)
+
+	var payload bytes.Buffer
+	if err := json.NewEncoder(&payload).Encode(IngestLine{Type: MissRecordMiss, Digest: digest, Embedding: wrapped}); err != nil {
+		t.Fatalf("encode ingest line: %v", err)
+	}
+	spool, err := newIngestSpool(store)
+	if err != nil {
+		t.Fatalf("newIngestSpool: %v", err)
+	}
+	defer spool.cleanup()
+	if _, err := decodeIngestToSpool(bytes.NewReader(payload.Bytes()), map[string]string{digest: "newline-item"}, spool); err != nil {
+		t.Fatalf("decodeIngestToSpool: %v", err)
+	}
+	if spool.n != 1 {
+		t.Fatalf("spooled records = %d, want 1", spool.n)
+	}
+	dec, err := spool.rewind()
+	if err != nil {
+		t.Fatalf("rewind spool: %v", err)
+	}
+	info, err := os.Stat(spool.f.Name())
+	if err != nil {
+		t.Fatalf("stat spool: %v", err)
+	}
+	if info.Size() > spool.reserved {
+		t.Fatalf("spool file %d bytes exceeds %d-byte quota reservation", info.Size(), spool.reserved)
+	}
+	var got VectorCheckpoint
+	if err := dec.Decode(&got); err != nil {
+		t.Fatalf("decode spooled record: %v", err)
+	}
+	if strings.ContainsAny(got.Embedding, "\r\n") {
+		t.Fatal("spooled embedding still contains CR/LF")
+	}
+	if _, err := DecodeBase64Vector(got.Embedding); err != nil {
+		t.Fatalf("spooled embedding no longer decodes: %v", err)
+	}
+}
+
 func TestManagerLazyWALMaterializationAcrossWindowsWithoutCache(t *testing.T) {
 	dir := t.TempDir()
 	store := mustNewTestStore(t, dir, time.Now())

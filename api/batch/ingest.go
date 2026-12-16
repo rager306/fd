@@ -104,7 +104,10 @@ func decodeIngestToSpool(r io.Reader, allowedTexts map[string]string, spool *ing
 		if err := json.Unmarshal([]byte(raw), &rec); err != nil {
 			return nil, fmt.Errorf("%w: malformed JSONL at line %d", ErrInvalidBatchFile, lineNo)
 		}
-		vec, err := DecodeBase64Vector(rec.Embedding)
+		// base64.StdEncoding ignores CR/LF, but JSON escapes each as two bytes;
+		// strip them so the spool reservation matches the serialized record size.
+		embedding := normalizeBase64Embedding(rec.Embedding)
+		vec, err := DecodeBase64Vector(embedding)
 		if err != nil {
 			return nil, fmt.Errorf("%w: line %d: %w", ErrInvalidBatchFile, lineNo, err)
 		}
@@ -121,7 +124,7 @@ func decodeIngestToSpool(r io.Reader, allowedTexts map[string]string, spool *ing
 				continue
 			}
 			seen[rec.Digest] = struct{}{}
-			if err := spool.append(VectorCheckpoint{Digest: rec.Digest, Embedding: rec.Embedding}); err != nil {
+			if err := spool.append(VectorCheckpoint{Digest: rec.Digest, Embedding: embedding}); err != nil {
 				return nil, err
 			}
 		default:
@@ -132,6 +135,16 @@ func decodeIngestToSpool(r io.Reader, allowedTexts map[string]string, spool *ing
 		return nil, classifyIngestScanError(err)
 	}
 	return canaries, nil
+}
+
+// normalizeBase64Embedding removes the CR/LF bytes that base64.StdEncoding
+// accepts and ignores, keeping spooled embeddings canonical for exact size
+// accounting.
+func normalizeBase64Embedding(b64 string) string {
+	if !strings.ContainsAny(b64, "\r\n") {
+		return b64
+	}
+	return strings.NewReplacer("\r", "", "\n", "").Replace(b64)
 }
 
 // ingestAppender appends validated ingest vectors to the durable checkpoint WAL.
