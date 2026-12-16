@@ -719,6 +719,13 @@ func (m *Manager) tryCompleteLocalBatch(b *Job, parsed *ParsedBatch) (done, retr
 
 func (m *Manager) drainMissingChunks(batchID string, parsed *ParsedBatch, known map[string]struct{}) bool {
 	missing := collectMissingDigests(parsed.UniqueOrder, known)
+	if len(missing) == 0 {
+		return true
+	}
+	if !m.readyForLocalDrain(batchID) {
+		return false
+	}
+	chunkSize := m.effectiveChunkSize()
 	texts := make([]string, len(missing))
 	for i, dig := range missing {
 		texts[i] = parsed.UniqueTexts[dig]
@@ -728,9 +735,10 @@ func (m *Manager) drainMissingChunks(batchID string, parsed *ParsedBatch, known 
 		embedCache = m.cache
 	}
 	_, err := embedkit.Run(m.ctx, m.embedder, embedCache, texts, embedkit.Policy{
-		Order:         embedkit.Insertion,
-		ChunkSize:     m.effectiveChunkSize(),
-		ChunkFallback: defaultWorkerChunkSize,
+		Order:          embedkit.Insertion,
+		ChunkSize:      chunkSize,
+		ChunkFallback:  defaultWorkerChunkSize,
+		DiscardVectors: true,
 		Retry: embedkit.Retry{
 			MaxRetries: maxChunkEmbedRetryCount,
 			BaseDelay:  chunkRetryBaseDelay,
@@ -783,6 +791,10 @@ func (m *Manager) drainMissingChunks(batchID string, parsed *ParsedBatch, known 
 		m.failBatch(batchID, "backend_error", err.Error())
 	}
 	return false
+}
+
+func (m *Manager) readyForLocalDrain(batchID string) bool {
+	return m.canContinueLocalBatch(batchID) && m.waitUntilReadyAndIdle()
 }
 
 func validateEmbeddedChunk(chunk embedkit.Chunk) error {

@@ -149,6 +149,9 @@ type Policy struct {
 	// BackfillCanonicalOnly leaves vectors whose length differs from
 	// CanonicalDim out of the cache write.
 	BackfillCanonicalOnly bool
+	// DiscardVectors skips the result slice: Run allocates none and returns
+	// nil, leaving each chunk's vectors to the hooks.
+	DiscardVectors bool
 	// OnChunkResolved observes a chunk after its cache write.
 	OnChunkResolved func(chunk Chunk)
 	// OnChunkError receives an embed, validation, or checkpoint error; returning true ends Run.
@@ -156,9 +159,10 @@ type Policy struct {
 }
 
 // Run embeds texts, which must be distinct, and returns vectors parallel to
-// them. Each chunk is also handed to OnChunkResolved as it completes. The
-// error result is the first gate error or the first chunk error OnChunkError
-// did not waive, and the vectors are nil then.
+// them, or nil when Policy.DiscardVectors is set. Each chunk is also handed to
+// OnChunkResolved as it completes. The error result is the first gate error or
+// the first chunk error OnChunkError did not waive, and the vectors are nil
+// then.
 func Run(ctx context.Context, embedder embed.Embedder, cache Cache, texts []string, policy Policy) ([][]float32, error) {
 	chunkSize := NormalizeChunkSize(policy.ChunkSize, policy.ChunkFallback)
 	indices := arrange(texts, policy.Order)
@@ -169,7 +173,10 @@ func Run(ctx context.Context, embedder embed.Embedder, cache Cache, texts []stri
 			orderedTexts[i] = texts[idx]
 		}
 	}
-	vectors := make([][]float32, len(texts))
+	var vectors [][]float32
+	if !policy.DiscardVectors {
+		vectors = make([][]float32, len(texts))
+	}
 	for start := 0; start < len(indices); start += chunkSize {
 		end := min(start+chunkSize, len(indices))
 		chunk := Chunk{Indices: indices[start:end], Texts: orderedTexts[start:end]}
@@ -195,8 +202,10 @@ func runChunk(ctx context.Context, embedder embed.Embedder, cache Cache, chunk C
 		}
 		return err
 	}
-	for i, idx := range chunk.Indices {
-		vectors[idx] = chunk.Vectors[i]
+	if vectors != nil {
+		for i, idx := range chunk.Indices {
+			vectors[idx] = chunk.Vectors[i]
+		}
 	}
 	return nil
 }

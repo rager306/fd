@@ -162,6 +162,36 @@ func equalIntGroups(a, b [][]int) bool {
 	return slices.EqualFunc(a, b, slices.Equal)
 }
 
+func TestRunDiscardVectors(t *testing.T) {
+	cache := &recordingCache{}
+	resolved := 0
+	setsAtResolve := -1
+	got, err := Run(context.Background(), &recordingEmbedder{}, cache, []string{"aa", "b"}, Policy{
+		ChunkSize:      2,
+		DiscardVectors: true,
+		OnChunkResolved: func(chunk Chunk) {
+			resolved += len(chunk.Vectors)
+			setsAtResolve = len(cache.setCalls())
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+	if got != nil {
+		t.Fatalf("Run vectors = %v, want nil when DiscardVectors is set", got)
+	}
+	if resolved != 2 {
+		t.Fatalf("resolved vectors = %d, want 2", resolved)
+	}
+	if setsAtResolve != 1 {
+		t.Fatalf("cache writes at resolve = %d, want 1", setsAtResolve)
+	}
+	sets := cache.setCalls()
+	if len(sets) != 1 || !slices.Equal(sets[0].keys, []string{"aa", "b"}) {
+		t.Fatalf("cache sets = %+v, want one backfill of the chunk texts", sets)
+	}
+}
+
 type doneCanceledContext struct {
 	parent context.Context
 	done   chan struct{}

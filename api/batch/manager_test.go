@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +23,7 @@ type deterministicEmbedder struct {
 	mu          sync.Mutex
 	calls       int
 	seenTexts   []string
+	callSizes   []int
 	blockAfterN int
 	failFirstN  int
 	onBlock     func()
@@ -57,6 +59,7 @@ func (e *deterministicEmbedder) Embed(ctx context.Context, texts []string) ([][]
 	e.calls++
 	callNo := e.calls
 	e.seenTexts = append(e.seenTexts, texts...)
+	e.callSizes = append(e.callSizes, len(texts))
 	block := e.blockAfterN > 0 && callNo > e.blockAfterN
 	fail := e.failFirstN > 0 && callNo <= e.failFirstN
 	onBlock := e.onBlock
@@ -84,6 +87,12 @@ func (e *deterministicEmbedder) callCount() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.calls
+}
+
+func (e *deterministicEmbedder) sizes() []int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.callSizes)
 }
 
 func TestDecodeBase64VectorRejectsNonFiniteAndWrongDim(t *testing.T) {
@@ -293,6 +302,57 @@ func TestManagerLocalWorkerYieldsAndResumesAcrossRestart(t *testing.T) {
 	}
 	if emb2.callCount() != 1 || len(emb2.seenTexts) != 2 {
 		t.Fatalf("after restart emb2 calls=%d texts=%v, want 1 call with 2 remaining texts", emb2.callCount(), emb2.seenTexts)
+	}
+}
+
+func TestManagerChunkSizeResolvedAfterReadiness(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+
+	var ready atomic.Bool
+	var readyChecks atomic.Int64
+	var earlySizes atomic.Int64
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: true}, store, emb, nil, nil, func() int {
+		if !ready.Load() {
+			earlySizes.Add(1)
+			return 32
+		}
+		return 4
+	}, nil, MetricsHooks{})
+	mgr.SetReadyChecker(func() bool {
+		readyChecks.Add(1)
+		return ready.Load()
+	})
+	mgr.Start()
+	defer func() { _ = mgr.Close() }()
+
+	input := `{"custom_id":"c1","method":"POST","url":"/v1/embeddings","body":{"input":"t1"}}` + "\n" +
+		`{"custom_id":"c2","method":"POST","url":"/v1/embeddings","body":{"input":"t2"}}` + "\n" +
+		`{"custom_id":"c3","method":"POST","url":"/v1/embeddings","body":{"input":"t3"}}` + "\n" +
+		`{"custom_id":"c4","method":"POST","url":"/v1/embeddings","body":{"input":"t4"}}` + "\n" +
+		`{"custom_id":"c5","method":"POST","url":"/v1/embeddings","body":{"input":"t5"}}` + "\n" +
+		`{"custom_id":"c6","method":"POST","url":"/v1/embeddings","body":{"input":"t6"}}` + "\n"
+	b := mustUploadAndCreate(t, mgr, "chunk-size.jsonl", input, nil)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for readyChecks.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if readyChecks.Load() == 0 {
+		t.Fatal("worker never reached the readiness gate")
+	}
+	ready.Store(true)
+
+	got := waitForBatchComplete(t, store, b.ID)
+	if got.OutputFileID == "" {
+		t.Fatalf("batch did not complete: %+v", got)
+	}
+	if earlySizes.Load() != 0 {
+		t.Fatalf("chunk size sampled before readiness %d times", earlySizes.Load())
+	}
+	if sizes := emb.sizes(); !slices.Equal(sizes, []int{4, 2}) {
+		t.Fatalf("embed call sizes = %v, want [4 2] resolved after readiness", sizes)
 	}
 }
 

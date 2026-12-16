@@ -319,6 +319,7 @@ func batchEmbedPolicy(
 		ChunkSize:             teiChunkSize,
 		ChunkFallback:         maxQueueTEIChunkSize,
 		BackfillCanonicalOnly: true,
+		DiscardVectors:        true,
 		Gate:                  func(context.Context) error { return ctx.Err() },
 		ChunkNeeded: func(positions []int) bool {
 			return chunkHasPendingWaiter(positions, missIDs, idx.waiters, idx.states)
