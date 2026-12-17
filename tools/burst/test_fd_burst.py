@@ -443,6 +443,55 @@ class BurstCLITest(unittest.TestCase):
         self.assertEqual(post_calls, 1)
         self.assertIn("did not complete", stderr)
 
+    def test_cross_origin_redirect_does_not_forward_authorization(self) -> None:
+        received_auth: list[str | None] = []
+
+        class TargetHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                received_auth.append(self.headers.get("Authorization"))
+                body = json.dumps({"status": "completed"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                del format, args
+
+        target_srv = HTTPServer(("127.0.0.1", 0), TargetHandler)
+        target_port = target_srv.server_address[1]
+        target_thread = threading.Thread(target=target_srv.serve_forever, daemon=True)
+        target_thread.start()
+
+        class RedirectHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{target_port}/redirected")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                del format, args
+
+        redirect_srv = HTTPServer(("127.0.0.1", 0), RedirectHandler)
+        redirect_port = redirect_srv.server_address[1]
+        redirect_thread = threading.Thread(target=redirect_srv.serve_forever, daemon=True)
+        redirect_thread.start()
+        try:
+            status = fd_burst.fetch_batch_status(
+                f"http://127.0.0.1:{redirect_port}",
+                "batch_test1234567890",
+                "secret-fd-token",
+                timeout=5.0,
+            )
+            self.assertEqual(status.get("status"), "completed")
+            self.assertEqual(received_auth, [None])
+        finally:
+            redirect_srv.shutdown()
+            redirect_srv.server_close()
+            target_srv.shutdown()
+            target_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

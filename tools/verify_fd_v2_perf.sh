@@ -64,15 +64,14 @@ def input_for(batch_size, text_prefix):
 
 def request_embedding(batch_size, text_prefix="perf"):
     body = json.dumps({"model": model, "input": input_for(batch_size, text_prefix)}).encode()
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(
         f"{base_url}/v1/embeddings",
         data=body,
-        headers=headers,
+        headers={"Content-Type": "application/json"},
         method="POST",
     )
+    if api_key:
+        req.add_unredirected_header("Authorization", f"Bearer {api_key}")
     start = time.perf_counter()
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -88,14 +87,18 @@ def request_embedding(batch_size, text_prefix="perf"):
                 "error": "",
             }
     except urllib.error.HTTPError as exc:
-        elapsed_ms = (time.perf_counter() - start) * 1000
-        headers = dict(exc.headers.items())
+        try:
+            elapsed_ms = (time.perf_counter() - start) * 1000
+            headers = dict(exc.headers.items())
+            payload = exc.read()
+        finally:
+            exc.close()
         return {
             "ok": False,
             "status": exc.code,
             "latency_ms": elapsed_ms,
             "headers": headers,
-            "bytes": len(exc.read()),
+            "bytes": len(payload),
             "x_cache": x_cache(headers),
             "error": f"HTTPError:{exc.code}",
         }

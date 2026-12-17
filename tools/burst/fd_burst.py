@@ -80,6 +80,20 @@ def _sanitized_http_error(prefix: str, status_code: int, body: str) -> _HTTPErro
     return _HTTPError(f"{prefix} (HTTP {status_code}){suffix}", status_code)
 
 
+def _build_request(
+    url: str,
+    *,
+    method: str,
+    headers: dict[str, str] | None = None,
+    data: bytes | None = None,
+    bearer_token: str = "",
+) -> urllib.request.Request:
+    req = urllib.request.Request(url, data=data, headers=dict(headers or {}), method=method)
+    if bearer_token:
+        req.add_unredirected_header("Authorization", f"Bearer {bearer_token}")
+    return req
+
+
 def _urlopen_with_retry(
     req: urllib.request.Request,
     timeout: float,
@@ -91,10 +105,13 @@ def _urlopen_with_retry(
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.read()
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
+            try:
+                body = exc.read().decode("utf-8", errors="replace")
+            finally:
+                exc.close()
             if exc.code in (429, 502, 503, 504) and attempt < max_retries:
                 time.sleep(_retry_delay(attempt))
-                last_err = exc
+                last_err = _sanitized_http_error(f"HTTP {exc.code} from {req.full_url}", exc.code, body)
                 continue
             raise _sanitized_http_error(f"HTTP {exc.code} from {req.full_url}", exc.code, body) from exc
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
@@ -128,13 +145,11 @@ def spool_misses(
             miss_count = 0
             spool.seek(0)
             spool.truncate(0)
-            req = urllib.request.Request(
+            req = _build_request(
                 url,
-                headers={
-                    "Authorization": f"Bearer {fd_api_key}",
-                    "Accept": "application/x-ndjson",
-                },
                 method="GET",
+                headers={"Accept": "application/x-ndjson"},
+                bearer_token=fd_api_key,
             )
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -152,10 +167,13 @@ def spool_misses(
                 spool.seek(0)
                 return canaries, spool, miss_count
             except urllib.error.HTTPError as exc:
-                body = exc.read().decode("utf-8", errors="replace")
+                try:
+                    body = exc.read().decode("utf-8", errors="replace")
+                finally:
+                    exc.close()
                 if exc.code in (429, 502, 503, 504) and attempt < max_retries:
                     time.sleep(_retry_delay(attempt, retry_base_delay))
-                    last_err = exc
+                    last_err = _sanitized_http_error("GET /misses failed", exc.code, body)
                     continue
                 raise _sanitized_http_error("GET /misses failed", exc.code, body) from exc
             except (
@@ -203,8 +221,6 @@ def embed_chunk_tei(
 ) -> list[str]:
     base = tei_url.rstrip("/")
     headers = {"Content-Type": "application/json"}
-    if tei_api_key:
-        headers["Authorization"] = f"Bearer {tei_api_key}"
 
     if tei_api == "tei":
         endpoint = f"{base}/embed"
@@ -216,7 +232,7 @@ def embed_chunk_tei(
             payload["model"] = model_id
 
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(endpoint, data=data, headers=headers, method="POST")
+    req = _build_request(endpoint, method="POST", headers=headers, data=data, bearer_token=tei_api_key)
     raw = _urlopen_with_retry(req, timeout=timeout)
     parsed = json.loads(raw.decode("utf-8"))
 
@@ -305,13 +321,11 @@ def fetch_batch_status(
     timeout: float,
 ) -> dict[str, Any]:
     url = f"{fd_url.rstrip('/')}/v1/batches/{batch_id}"
-    req = urllib.request.Request(
+    req = _build_request(
         url,
-        headers={
-            "Authorization": f"Bearer {fd_api_key}",
-            "Accept": "application/json",
-        },
         method="GET",
+        headers={"Accept": "application/json"},
+        bearer_token=fd_api_key,
     )
     resp_bytes = _urlopen_with_retry(req, timeout=timeout)
     parsed = json.loads(resp_bytes.decode("utf-8"))
@@ -331,17 +345,14 @@ def post_ingest(
 ) -> dict[str, Any]:
     lines = [json.dumps(rec, separators=(",", ":")) for rec in (*canary_vectors, *miss_vectors)]
     raw = ("\n".join(lines) + "\n").encode("utf-8")
-    headers = {
-        "Authorization": f"Bearer {fd_api_key}",
-        "Content-Type": "application/x-ndjson",
-    }
+    headers = {"Content-Type": "application/x-ndjson"}
     body = raw
     if use_gzip:
         body = gzip.compress(raw, compresslevel=6)
         headers["Content-Encoding"] = "gzip"
 
     url = f"{fd_url.rstrip('/')}/v1/batches/{batch_id}/ingest"
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    req = _build_request(url, method="POST", headers=headers, data=body, bearer_token=fd_api_key)
     try:
         resp_bytes = _urlopen_with_retry(req, timeout=timeout, max_retries=1)
     except _HTTPError as exc:
