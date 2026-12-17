@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"slices"
@@ -811,7 +812,10 @@ func TestLocalCheckpointSerializesWithBatchLock(t *testing.T) {
 
 	// Hold the per-batch lock as IngestVectors does across its WAL baseline and
 	// rollback; a local checkpoint append must wait instead of racing it.
-	unlock := mgr.lockBatch(b.ID)
+	unlock, err := mgr.lockBatch(context.Background(), b.ID)
+	if err != nil {
+		t.Fatalf("lockBatch: %v", err)
+	}
 	done := make(chan bool, 1)
 	go func() { done <- mgr.drainMissingChunks(b.ID, parsed, map[string]struct{}{}) }()
 
@@ -858,7 +862,10 @@ func TestLocalCheckpointStopsWhenBatchCancelling(t *testing.T) {
 		t.Fatalf("parseStoredInput: %v", err)
 	}
 
-	unlock := mgr.lockBatch(b.ID)
+	unlock, err := mgr.lockBatch(context.Background(), b.ID)
+	if err != nil {
+		t.Fatalf("lockBatch: %v", err)
+	}
 	done := make(chan bool, 1)
 	go func() { done <- mgr.drainMissingChunks(b.ID, parsed, map[string]struct{}{}) }()
 
@@ -1697,4 +1704,130 @@ func assertCancelledReplayRollsBack(t *testing.T, total int) {
 	if walSize != 0 {
 		t.Fatalf("WAL size after cancelled replay = %d, want 0 (rolled back to baseline)", walSize)
 	}
+}
+
+func TestIngestVectorsDoesNotHoldBatchLockDuringUpload(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	b := mustUploadAndCreate(t, mgr, "slow-upload.jsonl",
+		`{"custom_id":"s0","method":"POST","url":"/v1/embeddings","body":{"input":"slow-upload-item"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionExternal})
+	canaries, misses := readExportedMisses(t, mgr, b.ID)
+	fullPayload := buildIngestPayload(emb, canaries, misses, false).Bytes()
+
+	pr, pw := io.Pipe()
+	defer func() { _ = pr.Close() }()
+	readStarted := make(chan struct{})
+	var once sync.Once
+	signalingReader := readerFunc(func(p []byte) (int, error) {
+		once.Do(func() { close(readStarted) })
+		return pr.Read(p)
+	})
+
+	type ingestResult struct {
+		summary *IngestSummary
+		err     error
+	}
+	resCh := make(chan ingestResult, 1)
+	go func() {
+		s, err := mgr.IngestVectors(context.Background(), b.ID, signalingReader)
+		resCh <- ingestResult{summary: s, err: err}
+	}()
+
+	<-readStarted
+	// Per-batch lock must remain free while IngestVectors is blocked reading r.
+	lockCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	unlock, err := mgr.lockBatch(lockCtx, b.ID)
+	if err != nil {
+		_ = pw.Close()
+		t.Fatalf("lockBatch blocked during upload decode: %v", err)
+	}
+	unlock()
+
+	if _, err := pw.Write(fullPayload); err != nil {
+		t.Fatalf("pipe write: %v", err)
+	}
+	_ = pw.Close()
+
+	res := <-resCh
+	if res.err != nil || res.summary == nil || res.summary.Status != StatusCompleted {
+		t.Fatalf("IngestVectors after unblocked upload err=%v summary=%+v", res.err, res.summary)
+	}
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+func TestManagerCloseDoesNotBlockOnContendedBatchLock(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: true}, store, emb, nil, nil, func() int { return 4 }, nil, MetricsHooks{})
+
+	b := mustUploadAndCreate(t, mgr, "close-contended.jsonl",
+		`{"custom_id":"k0","method":"POST","url":"/v1/embeddings","body":{"input":"close-contended-item"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionLocal})
+
+	// Hold the batch lock to simulate an in-flight external WAL replay.
+	unlock, err := mgr.lockBatch(context.Background(), b.ID)
+	if err != nil {
+		t.Fatalf("lockBatch: %v", err)
+	}
+	defer unlock()
+
+	mgr.Start()
+	deadline := time.Now().Add(3 * time.Second)
+	for emb.callCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if emb.callCount() == 0 {
+		t.Fatal("local worker never embedded a chunk before Close")
+	}
+	// Give the worker a moment to reach appendLocalCheckpoint's lockBatch wait.
+	time.Sleep(50 * time.Millisecond)
+
+	closed := make(chan error, 1)
+	go func() { closed <- mgr.Close() }()
+
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Manager.Close: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Manager.Close blocked on contended batch lock")
+	}
+}
+
+func TestIngestVectorsCancelsWhileWaitingForBatchLock(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	b := mustUploadAndCreate(t, mgr, "cancel-lock-wait.jsonl",
+		`{"custom_id":"w0","method":"POST","url":"/v1/embeddings","body":{"input":"cancel-lock-wait-item"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionExternal})
+	canaries, misses := readExportedMisses(t, mgr, b.ID)
+
+	unlock, err := mgr.lockBatch(context.Background(), b.ID)
+	if err != nil {
+		t.Fatalf("lockBatch: %v", err)
+	}
+	defer unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	_, err = mgr.IngestVectors(ctx, b.ID, buildIngestPayload(emb, canaries, misses, false))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("IngestVectors err = %v, want context.DeadlineExceeded", err)
+	}
+	assertNoIngestSpoolFiles(t, store)
 }

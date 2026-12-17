@@ -65,7 +65,7 @@ type Manager struct {
 	stopOnce sync.Once
 
 	batchLocksMu sync.Mutex
-	batchLocks   map[string]*sync.Mutex
+	batchLocks   map[string]chan struct{}
 
 	perfMu         sync.Mutex
 	cpuSecsPerText float64
@@ -104,7 +104,7 @@ func NewManager(
 		notifyCh:       make(chan struct{}, 1),
 		ctx:            ctx,
 		cancel:         cancel,
-		batchLocks:     make(map[string]*sync.Mutex),
+		batchLocks:     make(map[string]chan struct{}),
 		cpuSecsPerText: defaultCPUSecsPerText,
 	}
 }
@@ -115,16 +115,24 @@ func (m *Manager) SetReadyChecker(fn func() bool) {
 	m.isReadyFn = fn
 }
 
-func (m *Manager) lockBatch(batchID string) func() {
+func (m *Manager) lockBatch(ctx context.Context, batchID string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	m.batchLocksMu.Lock()
-	mu, ok := m.batchLocks[batchID]
+	sem, ok := m.batchLocks[batchID]
 	if !ok {
-		mu = &sync.Mutex{}
-		m.batchLocks[batchID] = mu
+		sem = make(chan struct{}, 1)
+		m.batchLocks[batchID] = sem
 	}
 	m.batchLocksMu.Unlock()
-	mu.Lock()
-	return mu.Unlock
+
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // Start launches the idle-aware local batch worker (if enabled) and the TTL GC loop.
@@ -403,9 +411,6 @@ func (m *Manager) ExportMisses(ctx context.Context, batchID string, w io.Writer)
 // accepting external GPU vectors into Valkey L2 and the batch's durable WAL.
 // Supports both full single-shot and partial chunked ingests.
 func (m *Manager) IngestVectors(ctx context.Context, batchID string, r io.Reader) (*IngestSummary, error) {
-	unlock := m.lockBatch(batchID)
-	defer unlock()
-
 	b, err := m.store.GetBatch(batchID)
 	if err != nil {
 		return nil, err
@@ -444,8 +449,16 @@ func (m *Manager) IngestVectors(ctx context.Context, batchID string, r io.Reader
 	}
 	m.observeParity("passed")
 
+	// Acquire the per-batch lock only for the status recheck, WAL replay, and
+	// finalization so slow uploads or parity checks never stall the local worker.
+	unlock, err := m.lockBatch(ctx, batchID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	// Re-verify batch is still in_progress before writing WAL or Valkey in case
-	// CancelBatch or SweepExpired ran while the stream was being decoded.
+	// CancelBatch, SweepExpired, or a concurrent ingest finished while spooling.
 	cur, err := m.store.GetBatch(batchID)
 	if err != nil {
 		return nil, err
@@ -603,12 +616,15 @@ func (m *Manager) runLocalBatch(b *Job) {
 }
 
 func (m *Manager) tryCompleteLocalBatch(b *Job, parsed *ParsedBatch) (done, retry bool) {
-	unlock := m.lockBatch(b.ID)
+	unlock, err := m.lockBatch(m.ctx, b.ID)
+	if err != nil {
+		return true, false
+	}
 	defer unlock()
 	if !m.canContinueLocalBatch(b.ID) {
 		return true, false
 	}
-	_, err := m.completeLazy(m.ctx, b, StatusInProgress, parsed, m.remainingTTL(b), 0, true)
+	_, err = m.completeLazy(m.ctx, b, StatusInProgress, parsed, m.remainingTTL(b), 0, true)
 	if err == nil || errors.Is(err, ErrInvalidState) {
 		return true, false
 	}
@@ -705,7 +721,10 @@ func (m *Manager) appendLocalCheckpoint(batchID string, chunk embedkit.Chunk, mi
 			Embedding: embed.EncodeEmbedding(chunk.Vectors[i], embed.EncodingFormatBase64),
 		}
 	}
-	unlock := m.lockBatch(batchID)
+	unlock, err := m.lockBatch(m.ctx, batchID)
+	if err != nil {
+		return errLocalDrainStopped
+	}
 	defer unlock()
 	if !m.canContinueLocalBatch(batchID) {
 		return errLocalDrainStopped
