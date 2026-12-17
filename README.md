@@ -245,9 +245,9 @@ Rate-limited responses carry `Retry-After` with the seconds until the next token
 
 ### Batch, cache, and queue behaviour
 
-`POST /v1/batch` takes `{"batches":[["a","b"],["c"]]}` and returns `{"batches":[[[...]],[[...]]]}` in group order. `POST /embeddings/batch` takes `{"inputs":["a"],"dimensions":1024,"encoding_format":"base64"}` and returns `{"embeddings":["..."],"count":1,"dimensions":1024}`; `encoding_format: "float"` returns arrays instead.
+`POST /v1/batch` takes `{"batches":[["a","b"],["c"]]}` and returns `{"batches":[[[...]],[[...]]]}` in group order. `POST /embeddings/batch` takes `{"inputs":["a"],"dimensions":1024,"encoding_format":"base64"}` and returns `{"embeddings":["..."],"count":1,"dimensions":1024}`; `encoding_format: "float"` returns each element as a JSON-encoded array string (for example `"[0.01,-0.02]"`), not a nested JSON array.
 
-`POST /v1/cache/flush` ignores its body and returns the number of L2 keys removed. `POST /v1/cache/delete` accepts `{"input":"text"}` or `{"input":["a","b"]}` (up to 128 inputs, exact whitespace preserved to match `/v1/embeddings` keys, optional `dimensions` 512 or 1024) and evicts the canonical L1 entry plus both `:d1024` and legacy `:d512` L2 keys for each text regardless of the requested dimension; it reports how many inputs it processed, not how many keys existed. Existing `VALKEY_CACHE_NO_EXPIRE=true` (or legacy `REDIS_CACHE_NO_EXPIRE=true`) deployments upgrading from pre-canonical caches should run `/v1/cache/flush` once to reclaim unreferenced legacy `:d512` keys.
+`POST /v1/cache/flush` ignores its body and returns `{"flushed":true,"deleted":N}`, where `deleted` is the number of L2 namespace keys removed. `POST /v1/cache/delete` accepts `{"input":"text"}` or `{"input":["a","b"]}` (up to 128 inputs, exact whitespace preserved to match `/v1/embeddings` keys, optional `dimensions` 512 or 1024) and evicts the canonical L1 entry plus both `:d1024` and legacy `:d512` L2 keys for each text regardless of the requested dimension; it reports how many inputs it processed, not how many keys existed. Existing `VALKEY_CACHE_NO_EXPIRE=true` (or legacy `REDIS_CACHE_NO_EXPIRE=true`) deployments upgrading from pre-canonical caches should run `/v1/cache/flush` once to reclaim unreferenced legacy `:d512` keys.
 
 The queue is enabled only with `FD_QUEUE_ENABLED=true`. `POST /v1/queue` accepts the same body as `/v1/embeddings`, enforces readiness/shutdown gating (`503 model_not_loaded` during warmup, `503 shutting_down` during shutdown, independent of `FD_MAX_IN_FLIGHT`) and shares the per-user rate limiter with `/v1/embeddings`, and returns `202` with `X-Request-Id`. `GET /v1/queue/:id` stays ungated so callers can poll existing jobs during shutdown. The queue worker integrates with the shared canonical 1024-d L1/L2 cache: each drain cycle collects up to `FD_QUEUE_BATCH_MAX_SIZE` items and 128 texts (still admitting an oversized single item), completes 100%-cache-hit items immediately without waiting on TEI, sends remaining unique misses in `<=32`-text length-sorted TEI chunks with per-chunk cache backfill, and isolates non-context TEI errors to only the items referencing the failed chunk. Terminal results are retained for five minutes after completion; pending requests reserve capacity until they finish. Results are lost on restart; items still queued at shutdown are marked failed when the worker drains them.
 
@@ -334,7 +334,7 @@ CORS allows `GET,POST,DELETE,OPTIONS` and the `Content-Type,Authorization,X-Requ
 | `FD_WARMUP_RECOVERY_ENABLED` | `true` | Set `false` for manual-restart-only behavior. |
 | `FD_TRACES_ENABLED` | `true` | Trace ring for `/v1/traces`; set `false` to disable. |
 
-The coalescer flushes when it has collected 32 texts or the window expires; callers block until their batch returns. Shutdown cancels the in-flight batch and fails pending jobs instead of dropping them.
+The coalescer flushes when it has collected the effective TEI sub-batch size (auto-discovered from TEI `/info` and capped at `32`; `32` when `/info` is unavailable) or the window expires; callers block until their batch returns. Shutdown cancels the in-flight batch and fails pending jobs instead of dropping them.
 
 ## Operations
 
@@ -484,6 +484,7 @@ Only `api/` is compiled into the service. Everything else is tooling, documentat
 | Document | Purpose |
 |----------|---------|
 | [`docs/same-host-embedding-service-contract.md`](docs/same-host-embedding-service-contract.md) | Canonical HTTP and runtime contract for same-host consumers. |
+| [`docs/solutions/architecture-patterns/shared-embedding-runner-invariants.md`](docs/solutions/architecture-patterns/shared-embedding-runner-invariants.md) | Invariants for the shared `api/internal/embedkit` cache-aside runner used by `/v1/embeddings`, `/v1/queue`, and local batch drains. |
 | [`docs/fd-v2.md`](docs/fd-v2.md) | Requirements and error catalog behind the current API. |
 | [`documents/te-perf-root-cause-m042.md`](documents/te-perf-root-cause-m042.md) | TEI queue-time and startup analysis, with direct-TEI timings. |
 | [`documents/tei-startup-mitigation-m045.md`](documents/tei-startup-mitigation-m045.md) | Local snapshot startup mode, inventory, and rollback. |

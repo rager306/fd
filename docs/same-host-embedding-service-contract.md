@@ -57,6 +57,7 @@ When `FD_BATCH_ENABLED=true` (opt-in; default `false`), `fd` exposes an OpenAI-c
 - **Batches:** `POST /v1/batches` (validates up to `FD_BATCH_MAX_REQUESTS`, default `50,000` JSONL requests targeting `/v1/embeddings`, deduplicates texts against L1/Valkey L2, populates `fd_estimate`, and completes immediately on 100% cache hit), `GET /v1/batches`, `GET /v1/batches/{id}`, and `POST /v1/batches/{id}/cancel` (`409 conflict` on terminal batches).
 - **Execution modes (`fd_options.execution_mode`):** `auto` (local worker when `cache_misses <= FD_BATCH_LOCAL_AUTO_MAX_TEXTS`, else external), `local` (idle-aware background TEI worker yielding when online `in_flight_requests > 0`; rejected if `FD_BATCH_LOCAL_WORKER_ENABLED=false`), or `external` (waits for GPU burst ingest).
 - **External GPU burst & Golden-Vector Parity Gate:** `GET /v1/batches/{id}/misses` streams 32 deterministic Russian/legal golden canary texts plus uncached unique misses (NDJSON); `POST /v1/batches/{id}/ingest` accepts gzipped or plain NDJSON base64 float32 vectors (full or partial chunked ingests, bounded by `FD_BATCH_MAX_STORAGE_BYTES`, returning `413 payload_too_large` on quota overflow) and validates canary parity against local TEI (`min_cosine >= 0.9995`, `max_l2_diff <= 0.002`) before writing to Valkey or materializing `output_file_id` (drifted models fail closed with `422 parity_mismatch`).
+- **Hardened ingest path:** Validated records spool to a temp file whose bytes are atomically reserved against `FD_BATCH_MAX_STORAGE_BYTES` before any WAL or cache write; replay runs in 128-vector windows with WAL rollback on failure, and the spool is deleted and its reservation released before output materialization. Base64 CR/LF bytes and non-canonical padding are normalized; conflicting duplicate digests (including canaries and cross-chunk retries) and corrupt gzip/deflate streams return `400 invalid_json`. Local batch checkpoint appends serialize under the per-batch lock.
 - All `GET` file/batch endpoints emit `Cache-Control: private, no-store`; CORS allows `GET,POST,DELETE,OPTIONS`.
 
 ---
@@ -202,7 +203,7 @@ The service enforces a TEI-only current runtime:
 
 1. **Backend selection is effectively fixed to TEI.** `EMBEDDING_BACKEND` may be omitted or set to `tei`; any other value is rejected at startup.
 2. **No per-request backend fallback.** A running instance does not switch runtimes mid-flight. A request either goes to TEI or returns an error.
-3. **TEI internal fallback is not fd behavior.** TEI's own CPU/Candle fallback warnings (logged by TEI itself) are a TEI runtime concern, not an fd-level fallback. fd sends a request to the configured TEI URL and reports any TEI error as a `500`.
+3. **TEI internal fallback is not fd behavior.** TEI's own CPU/Candle fallback warnings (logged by TEI itself) are a TEI runtime concern, not an fd-level fallback. fd sends a request to the configured TEI URL and returns `500 internal_error` for non-timeout TEI errors, while upstream timeouts return `504 request_timeout` with `Retry-After: 5`.
 4. **Cache miss path is not fallback.** Fetching from L2 or L1 on a cache miss is a cache behavior detail, not a backend or model fallback.
 5. **TEI local snapshot mode is startup mitigation only.** TEI is started with the cached USER-bge-m3 snapshot directory as `--model-id` so TEI takes its local-model branch instead of the Hugging Face Hub repo path that probes missing ONNX artifacts. It does not add an fd fallback backend; if the snapshot path changes, re-run a controlled startup proof.
 
@@ -224,7 +225,7 @@ Any change to `EMBEDDING_BACKEND` requires a service restart.
 | `404` | Error envelope (`not_found`) | Unknown path or batch/file/queue ID |
 | `405` | Error envelope (`method_not_allowed`) | Unsupported HTTP method on a registered path |
 | `409` | Error envelope (`conflict`) | Active-batch file deletion or invalid batch state transition |
-| `413` | Error envelope (`payload_too_large`, `batch_too_large`, `input_too_long`) | Body/stream exceeds size cap, item count exceeds cap, or input exceeds 8192 tokens |
+| `413` | Error envelope (`payload_too_large`, `batch_too_large`, `input_too_long`) | Body/stream cap exceeded, item count cap exceeded, `/v1/batch` or `/embeddings/batch` input >2048 chars, or `user` >256 bytes |
 | `422` | Error envelope (`parity_mismatch`) | External GPU vectors failed Golden-Vector Parity Gate on `/v1/batches/{id}/ingest` |
 | `429` | Error envelope (`rate_limit_exceeded`) + `Retry-After` | Per-IP or shared per-user (`/v1/embeddings`, `/v1/queue`) token bucket exhausted |
 | `500` | Error envelope (`internal_error`) | TEI inference error; cache or batch I/O error |
@@ -303,7 +304,7 @@ The following are explicitly **out of scope** for the `fd` same-host embedding s
 | Self-discovery | `GET /help?format=text` (human guide) or `GET /openapi.json` (machine schema) |
 | Backend detection | `GET /health` → `runtime.backend` (`"tei"` for current product builds) and `runtime.recommended_batch_size` |
 | Full readiness | Smoke `POST /v1/embeddings` → verify `data[0].dimensions` in response |
-| Request timeout | 30 s for `/v1/embeddings`; 120 s for `/embeddings/batch` and `/v1/batch`; 10 m (`FD_BATCH_IO_TIMEOUT`) for `/v1/files*` & `/v1/batches*`; 10 s minimum for health |
+| Request timeout | 30 s for `/v1/embeddings`; 120 s for `/embeddings/batch` and `/v1/batch`; 10 m (`FD_BATCH_IO_TIMEOUT`) for `/v1/files*` & `/v1/batches*`; 750 ms dependency probe budget for `/health` and `/v1/healthcheck` |
 | Retry on | Transport errors, HTTP 503, HTTP 504 (honoring `Retry-After`), HTTP 429 (honoring `Retry-After`) |
 | Do not retry on | HTTP 400, HTTP 409, HTTP 422, HTTP 500 |
 | Cache compatibility | Verify `runtime.cache_namespace` matches your expected namespace |

@@ -109,6 +109,45 @@ func (s *Store) remainingQuotaLocked() int64 {
 	return max(s.maxStorageBytes-s.usedBytes, 0)
 }
 
+// RemainingVectorWALBytes returns the bytes available for new vector WAL
+// records under the global storage quota, without crediting any batch's
+// existing WAL bytes. Returns 0 when no quota is set.
+func (s *Store) RemainingVectorWALBytes() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.remainingQuotaLocked()
+}
+
+// ReserveStorageBytes atomically charges n bytes against the global storage
+// quota for a temporary buffer that is not tracked as a stored file, such as
+// an in-flight ingest spool. It returns ErrStorageQuotaExceeded when the
+// reservation would exceed the quota; callers must release the charge via
+// ReleaseStorageBytes when the buffer is removed.
+func (s *Store) ReserveStorageBytes(n int64) error {
+	if n <= 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.maxStorageBytes > 0 {
+		if available := max(s.maxStorageBytes-s.usedBytes, 0); n > available {
+			return fmt.Errorf("%w: %d bytes requested, %d available", ErrStorageQuotaExceeded, n, available)
+		}
+	}
+	s.usedBytes += n
+	return nil
+}
+
+// ReleaseStorageBytes returns bytes previously charged by ReserveStorageBytes.
+func (s *Store) ReleaseStorageBytes(n int64) {
+	if n <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.usedBytes = max(s.usedBytes-n, 0)
+}
+
 // RemainingStorageForBatch returns the byte budget available for materializing
 // output/error files for batchID, crediting back batchID's WAL bytes because
 // the WAL is deleted immediately upon completion. Returns 0 when no quota is set.
@@ -208,8 +247,13 @@ func (s *Store) SaveFile(filename, purpose string, r io.Reader, maxBytes int64) 
 	}
 
 	contentPath := s.fileContentPath(id)
-	written, err := streamToFileAtomic(contentPath, r, effectiveLimit, limitErr)
+	quotaWriter := &quotaReservationWriter{store: s, limit: effectiveLimit, limitErr: limitErr}
+	written, err := streamToFileAtomic(contentPath, r, effectiveLimit, limitErr, func(dst io.Writer) io.Writer {
+		quotaWriter.dst = dst
+		return quotaWriter
+	})
 	if err != nil {
+		quotaWriter.release()
 		return nil, err
 	}
 
@@ -225,22 +269,64 @@ func (s *Store) SaveFile(filename, purpose string, r io.Reader, maxBytes int64) 
 		Status:    "processed",
 	}
 
+	reserved := quotaWriter.reserved
 	s.mu.Lock()
-	if s.maxStorageBytes > 0 && written > max(s.maxStorageBytes-s.usedBytes, 0) {
-		used := s.usedBytes
-		s.mu.Unlock()
-		_ = os.Remove(contentPath)
-		return nil, fmt.Errorf("%w: %d + %d exceeds %d bytes", ErrStorageQuotaExceeded, used, written, s.maxStorageBytes)
-	}
 	if err := writeJSONAtomic(s.fileMetaPath(id), obj); err != nil {
+		s.usedBytes = max(s.usedBytes-reserved, 0)
 		s.mu.Unlock()
 		_ = os.Remove(contentPath)
 		return nil, err
 	}
 	s.files[id] = cloneFileObject(obj)
-	s.usedBytes += written
+	s.usedBytes = max(s.usedBytes-reserved, 0) + written
 	s.mu.Unlock()
 	return obj, nil
+}
+
+// quotaReservationWriter reserves bytes against the store quota as an upload
+// streams to its temp file, then leaves them charged until SaveFile commits or
+// releases them on failure. This bounds total on-disk exposure across
+// concurrent uploads to the configured quota while preserving per-file limit
+// error classification.
+type quotaReservationWriter struct {
+	dst      io.Writer
+	store    *Store
+	limit    int64
+	limitErr error
+	written  int64
+	reserved int64
+}
+
+func (w *quotaReservationWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	n := int64(len(p))
+	if n > w.limit-w.written {
+		return 0, fmt.Errorf("%w: limit %d bytes", w.limitErr, w.limit)
+	}
+	if err := w.store.ReserveStorageBytes(n); err != nil {
+		return 0, err
+	}
+	w.reserved += n
+	written, err := w.dst.Write(p)
+	w.written += int64(written)
+	if int64(written) < n {
+		unused := n - int64(written)
+		w.store.ReleaseStorageBytes(unused)
+		w.reserved -= unused
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+	}
+	return written, err
+}
+
+func (w *quotaReservationWriter) release() {
+	if w.reserved > 0 {
+		w.store.ReleaseStorageBytes(w.reserved)
+		w.reserved = 0
+	}
 }
 
 // CreateGeneratedFile commits an already-prepared local temp file (such as a
@@ -507,6 +593,10 @@ func (s *Store) ActiveBatchCount() int {
 	return n
 }
 
+// vectorWALRecordOverhead is the per-record JSON envelope allowance used when
+// estimating a WAL append against the storage quota.
+const vectorWALRecordOverhead = 32
+
 // VectorCheckpoint is one durable line in batches/<id>.vectors.jsonl.
 type VectorCheckpoint struct {
 	Digest    string `json:"digest"`
@@ -534,7 +624,7 @@ func (s *Store) AppendVectors(batchID string, records []VectorCheckpoint) error 
 		avail := max(s.maxStorageBytes-s.usedBytes, 0)
 		var estBytes int64
 		for _, rec := range records {
-			recSize := int64(len(rec.Digest)) + int64(len(rec.Embedding)) + 32
+			recSize := int64(len(rec.Digest)+len(rec.Embedding)) + vectorWALRecordOverhead
 			if recSize > avail-estBytes {
 				return fmt.Errorf("%w: wal append exceeds %d byte quota (used=%d)", ErrStorageQuotaExceeded, s.maxStorageBytes, s.usedBytes)
 			}
@@ -571,6 +661,52 @@ func (s *Store) AppendVectors(batchID string, records []VectorCheckpoint) error 
 		s.walBytes[batchID] = info.Size()
 		s.usedBytes = max(s.usedBytes-prev+info.Size(), 0)
 	}
+	return nil
+}
+
+// VectorWALSize returns the current byte size of batchID's checkpoint WAL.
+func (s *Store) VectorWALSize(batchID string) (int64, error) {
+	if !ValidateID(batchIDPrefix, batchID) {
+		return 0, ErrInvalidID
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	info, err := os.Stat(s.batchVectorsPath(batchID))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("stat vector wal for %s: %w", batchID, err)
+	}
+	return info.Size(), nil
+}
+
+// TruncateVectorWAL restores batchID's checkpoint WAL to size bytes after a
+// failed multi-window append and keeps the quota accounting in sync.
+func (s *Store) TruncateVectorWAL(batchID string, size int64) error {
+	if !ValidateID(batchIDPrefix, batchID) {
+		return ErrInvalidID
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	//nolint:gosec // G304: batchID validated strictly by ValidateID above
+	f, err := os.OpenFile(s.batchVectorsPath(batchID), os.O_RDWR, filePerm)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open vector wal for %s: %w", batchID, err)
+	}
+	defer func() { _ = f.Close() }()
+	if err := f.Truncate(size); err != nil {
+		return fmt.Errorf("truncate vector wal for %s: %w", batchID, err)
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync vector wal for %s: %w", batchID, err)
+	}
+	prev := s.walBytes[batchID]
+	s.walBytes[batchID] = size
+	s.usedBytes = max(s.usedBytes-prev+size, 0)
 	return nil
 }
 
@@ -615,12 +751,11 @@ func (s *Store) LoadVectorDigests(batchID string) (map[string]struct{}, error) {
 	if !ValidateID(batchIDPrefix, batchID) {
 		return nil, ErrInvalidID
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	out := make(map[string]struct{})
+	s.mu.RLock()
 	//nolint:gosec // G304: batchID validated strictly by ValidateID above
 	f, err := os.Open(s.batchVectorsPath(batchID))
+	s.mu.RUnlock()
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return out, nil
@@ -919,7 +1054,7 @@ func cleanupTempFiles(dir string) {
 	}
 }
 
-func streamToFileAtomic(destPath string, r io.Reader, maxBytes int64, limitErr error) (int64, error) {
+func streamToFileAtomic(destPath string, r io.Reader, maxBytes int64, limitErr error, wrap func(io.Writer) io.Writer) (int64, error) {
 	if limitErr == nil {
 		limitErr = ErrFileTooLarge
 	}
@@ -941,9 +1076,16 @@ func streamToFileAtomic(destPath string, r io.Reader, maxBytes int64, limitErr e
 	if readLimit < math.MaxInt64 {
 		readLimit++
 	}
+	out := io.Writer(tmp)
+	if wrap != nil {
+		out = wrap(tmp)
+	}
 	limited := io.LimitReader(r, readLimit)
-	written, err := io.Copy(tmp, limited)
+	written, err := io.Copy(out, limited)
 	if err != nil {
+		if errors.Is(err, ErrFileTooLarge) || errors.Is(err, ErrStorageQuotaExceeded) {
+			return 0, err
+		}
 		return 0, fmt.Errorf("write upload file: %w", err)
 	}
 	if written == 0 {

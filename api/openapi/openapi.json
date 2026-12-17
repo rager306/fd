@@ -542,6 +542,15 @@
       "post": {
         "summary": "Upload batch input file",
         "description": "Upload a JSONL batch file via multipart/form-data or raw/gzip stream when FD_BATCH_ENABLED=true",
+        "parameters": [
+          {
+            "name": "Content-Encoding",
+            "in": "header",
+            "required": false,
+            "description": "Set to gzip to decompress a gzip-compressed raw JSONL upload",
+            "schema": { "type": "string", "enum": ["gzip"] }
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -830,13 +839,20 @@
     "/v1/batches/{id}/ingest": {
       "post": {
         "summary": "Ingest external GPU vectors",
-        "description": "Verify Golden-Vector Parity against local TEI and backfill external base64 vectors into Valkey and batch output when FD_BATCH_ENABLED=true",
+        "description": "Verify Golden-Vector Parity against local TEI and backfill external base64 vectors into Valkey and batch output when FD_BATCH_ENABLED=true. Accepts optional gzip Content-Encoding. Malformed JSONL, corrupt gzip/deflate, bad base64, unknown record type, or conflicting duplicate digest return 400 invalid_json; stream, line, or quota overflow returns 413 payload_too_large.",
         "parameters": [
           {
             "name": "id",
             "in": "path",
             "required": true,
             "schema": { "type": "string" }
+          },
+          {
+            "name": "Content-Encoding",
+            "in": "header",
+            "required": false,
+            "description": "Set to gzip to decompress a gzip-compressed NDJSON ingest stream",
+            "schema": { "type": "string", "enum": ["gzip"] }
           }
         ],
         "requestBody": {

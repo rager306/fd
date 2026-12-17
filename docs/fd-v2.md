@@ -123,13 +123,13 @@ Response (200):
 
 **R-P0-1**: Input length validation
 - Лимит BGE-M3 равен **8192 токенам**, не символам. API middleware не должен оценивать токены через `len(text)` или коэффициент chars/token: это неверно для русского и multilingual corpus.
-- Точный tokenizer принадлежит model backend. Backend отклоняет превышение токенового лимита; API сохраняет структурированный `413 input_too_long` и никогда не включает silent truncation.
+- TEI отправляется с `truncate: true`, поэтому превышение токенового лимита обрезается backend-ом. Transport-level guards остаются отдельными char/byte лимитами: aggregate `/v1/embeddings` input >1,200,000 chars → `413 payload_too_large`; `/embeddings/batch` и `/v1/batch` input >2048 chars, а также `user` >256 bytes → `413 input_too_long`.
 - `GET /info` обязан возвращать `max_input_length_tokens=8192`. Transport-level body/aggregate guards остаются отдельными byte/char safety limits и не выдаются за model capability.
 
 **R-P0-2**: Batch size validation
-- Если `len(input) > MAX_BATCH_SIZE` (recommend 32, настраивается), вернуть **413**:
+- Если `len(input) > MAX_BATCH_SIZE` (`128` на `/v1/embeddings` и `/embeddings/batch`; `/v1/batch` — до 100 групп по 32), вернуть **413**:
   ```json
-  {"error": {"code": "batch_too_large", "type": "invalid_request_error", "param": "input", "message": "batch size 100 exceeds max 32; split into smaller batches"}}
+  {"error": {"code": "batch_too_large", "type": "invalid_request_error", "param": "input", "message": "batch size 129 exceeds max 128; split into smaller batches"}}
   ```
 - Валидация ДО отправки в model (не silent 500).
 
@@ -253,8 +253,8 @@ fd_model_loaded 1
   "error": {
     "code": "input_too_long",
     "type": "invalid_request_error",
-    "param": "input",
-    "message": "input exceeds model max length 8192 tokens"
+    "param": "inputs[0]",
+    "message": "input[0] exceeds max length 2048 chars"
   }
 }
 ```
@@ -382,25 +382,25 @@ fd_model_loaded 1
 
 | HTTP | code | type | Когда | Message template |
 |---|---|---|---|---|
-| 400 | `input_required` | `invalid_request_error` | `input` field missing | `input is required` |
-| 413 | `input_too_long` | `invalid_request_error` | backend tokenizer reports input[i] > 8192 tokens | `input exceeds model max length 8192 tokens` |
-| 413 | `batch_too_large` | `invalid_request_error` | `len(input)` > max batch cap (`128` on `/v1/embeddings`, `FD_BATCH_MAX_REQUESTS` on `/v1/batches`) | `batch size {N} exceeds max {MAX}; split into smaller batches` |
+| 400 | `input_required` | `invalid_request_error` | `input` field missing/empty | `input is required (non-empty array of strings)` (variants: `inputs is required (non-empty array of strings)`, `batches is required (non-empty array of string arrays)`) |
+| 413 | `input_too_long` | `invalid_request_error` | `/embeddings/batch` or `/v1/batch` input > 2048 chars, or `user` > 256 bytes (TEI uses `Truncate: true`; `/v1/embeddings` enforces 1,200,000 total chars via `payload_too_large`) | `input[{i}] exceeds max length 2048 chars` / `batches[{i}][{j}] exceeds max length 2048 chars` / `user length {N} bytes exceeds max 256 bytes` |
+| 413 | `batch_too_large` | `invalid_request_error` | `len(input)` > 128 on `/v1/embeddings`/`/embeddings/batch`, > 100 groups or > 32 items per group on `/v1/batch`, or > `FD_BATCH_MAX_REQUESTS` on `/v1/batches` | `batch size {N} exceeds max 128; split into smaller batches` / `batch size {N} exceeds max 128` / `batch group count {N} exceeds max 100` / `inner batch size {N} exceeds max 32` / `batch file exceeds maximum request count: max {FD_BATCH_MAX_REQUESTS} requests` |
 | 400 | `dimensions_invalid` | `invalid_request_error` | `dimensions` not 512/1024 | `dimensions must be 1024 or 512, got {N}` |
-| 400 | `encoding_format_invalid` | `invalid_request_error` | `encoding_format` not `float`/`base64` | `encoding_format must be "float" or "base64"` |
-| 400 | `priority_invalid` | `invalid_request_error` | `priority` not `low`/`normal`/`high` | `priority must be "low", "normal", or "high"` |
+| 400 | `encoding_format_invalid` | `invalid_request_error` | `encoding_format` not `float`/`base64` | `encoding_format must be float or base64, got "{value}"` (type error: `encoding_format must be string, got {type}`) |
+| 400 | `priority_invalid` | `invalid_request_error` | `priority` not `low`/`normal`/`high` | `priority must be low, normal, or high, got "{value}"` (type error: `priority must be string, got {type}`) |
 | 400 | `invalid_json` | `invalid_request_error` | body malformed | `invalid JSON: {parser_error}` |
-| 401 | `unauthorized` | `authentication_error` | `Authorization` missing/wrong (fail-closed) | `missing or invalid API key` |
-| 404 | `not_found` | `not_found_error` | unknown path or resource ID | `path {path} not found` |
-| 405 | `method_not_allowed` | `invalid_request_error` | wrong HTTP method | `method not allowed` |
-| 409 | `conflict` | `invalid_request_error` | active-batch file deletion or invalid batch state transition | `batch resource conflict` |
-| 413 | `payload_too_large` | `invalid_request_error` | body/stream size > configured limit | `request body exceeds max {MAX_BODY_SIZE} bytes` |
+| 401 | `unauthorized` | `authentication_error` | `Authorization` missing/wrong or `FD_API_KEY` unset (fail-closed) | `missing bearer token` / `invalid bearer token` / `api key is not configured` |
+| 404 | `not_found` | `not_found_error` | unknown path or resource ID | `path {path} not found` / `batch resource not found` / `queue request not found` |
+| 405 | `method_not_allowed` | `invalid_request_error` | wrong HTTP method | `method {METHOD} not allowed on {path}` |
+| 409 | `conflict` | `invalid_request_error` | active-batch file deletion or invalid batch state transition | `file is referenced by an active batch` / `batch is not in a valid state for this operation: {detail}` |
+| 413 | `payload_too_large` | `invalid_request_error` | body/stream size > configured limit, `/v1/embeddings` aggregate input > 1,200,000 chars, or batch file/storage quota exceeded | `request body exceeds max 10485760 bytes` / `total input length {N} chars exceeds max 1200000 chars (≈ OpenAI 300k token limit)` / `{batch quota error}` |
 | 422 | `parity_mismatch` | `invalid_request_error` | external GPU vectors failed Golden-Vector Parity Gate on `/v1/batches/{id}/ingest` | `golden-vector parity gate rejected ingest (...)` |
-| 429 | `rate_limit_exceeded` | `rate_limit_error` | rate limit hit | `rate limit exceeded; retry after {seconds}s` |
-| 500 | `internal_error` | `internal_error` | unexpected server bug | `internal server error; request_id={X-Request-Id}` |
-| 503 | `model_not_loaded` | `overloaded_error` | model not loaded yet | `model not loaded; retry after {seconds}s` |
-| 503 | `model_overloaded` | `overloaded_error` | model overloaded | `model overloaded; retry after {seconds}s` |
-| 503 | `shutting_down` | `overloaded_error` | SIGTERM received | `service shutting down; retry after {seconds}s` |
-| 504 | `request_timeout` | `timeout_error` | upstream TEI call or handler deadline exceeded (`Retry-After: 5`) | `request timed out after {seconds}s` |
+| 429 | `rate_limit_exceeded` | `rate_limit_error` | rate limit hit | `rate limit exceeded` (`Retry-After` is an HTTP header, not embedded in the JSON body) |
+| 500 | `internal_error` | `internal_error` | unexpected server bug | `internal server error; request_id={X-Request-Id}` / `embedding generation failed` |
+| 503 | `model_not_loaded` | `overloaded_error` | model not loaded yet | `model warmup is not complete` (`Retry-After: 5` HTTP header) |
+| 503 | `model_overloaded` | `overloaded_error` | model overloaded or queue capacity full | `model capacity is exhausted` / `queue result capacity exhausted; retry shortly` / `queue is saturated; retry shortly` (`Retry-After: 5` HTTP header) |
+| 503 | `shutting_down` | `overloaded_error` | SIGTERM received | `server is shutting down` (`Retry-After: 30` HTTP header) |
+| 504 | `request_timeout` | `timeout_error` | upstream TEI call or handler deadline exceeded (`Retry-After: 5` HTTP header) | `embedding backend timed out; retry with a smaller batch or shorter inputs` |
 
 ---
 
@@ -522,7 +522,7 @@ security:
 T-H-1: POST /v1/embeddings {"input":["hello"]} → 200, dimensions=1024 in response
 T-H-2: POST /v1/embeddings {"input":["hello"],"dimensions":512} → 200, dimensions=512
 T-H-3: POST /v1/embeddings {"input":["a","b","c"]} → 200, 3 embeddings
-T-H-4: POST /v1/embeddings {"input":["a"]*32} → 200, 32 embeddings (max batch)
+T-H-4: POST /v1/embeddings {"input":["a"]*128} → 200, 128 embeddings (max batch)
 T-H-5: POST /v1/embeddings {"input":["a"],"encoding_format":"base64"} → 200, base64 string
 T-H-6: POST /v1/embeddings {"input":["a"],"priority":"high"} → 200
 T-H-7: GET /health → 200, body contains model_loaded: true
@@ -537,10 +537,10 @@ T-H-10: GET /version → 200, body contains version field
 T-E-1: POST /v1/embeddings {} → 400, code=input_required
 T-E-2: POST /v1/embeddings {"input":[]} → 400, code=input_required
 T-E-3: POST /v1/embeddings {"input":["a"],"dimensions":99999} → 400, code=dimensions_invalid
-T-E-4: POST /v1/embeddings {"input":[123]} → 400, code=invalid_request_error, NOT "json: cannot unmarshal"
+T-E-4: POST /v1/embeddings {"input":[123]} → 400, code=input_required, type=invalid_request_error, message="input must be an array of strings, got number", NOT "json: cannot unmarshal"
 T-E-5: POST /v1/embeddings {malformed → 400, code=invalid_json
-T-E-6: POST /v1/embeddings {"input":["a"]*100} → 413, code=batch_too_large
-T-E-7: POST /v1/embeddings with a tokenizer-verified >8192-token input → 413, code=input_too_long
+T-E-6: POST /v1/embeddings {"input":["a"]*129} → 413, code=batch_too_large
+T-E-7: POST /embeddings/batch {"inputs":["x"*2049]} or `/v1/batch` input >2048 chars, or `user` >256 bytes → 413, code=input_too_long; `/v1/embeddings` long inputs are truncated by TEI (`Truncate: true`) and aggregate >1,200,000 chars returns 413 payload_too_large
 T-E-8: GET /v1/embeddings → 405, NOT 404
 T-E-9: POST /v1/embeddings {"input":["a"]} (no auth, если R-P1-8) → 401, code=unauthorized
 T-E-10: GET /v9999 → 404, code=not_found
@@ -597,7 +597,7 @@ T-E-5: GET /docs → 200 (NOT 404)
 2. Initialize HTTP server (bind port 8000)
 3. /live returns 200 (process alive)
 4. /ready returns 503 (warmup not done)
-5. /health returns 503, status="down", warmup_done=false
+5. /health returns 503, status="degraded", warmup_done=false
 6. Load model into GPU (async, may take 5-30s)
 7. Run 1 dummy inference (warmup)
 8. /ready returns 200 (warmup done)
@@ -665,24 +665,25 @@ Server: exit 0
 ```
 Caller: POST /v1/embeddings {"input":[123]}
 Server: validate, type check fails
-Response: 400, code=invalid_request_error, param=input, message="input[0] must be string"
+Response: 400, code=input_required, type=invalid_request_error, param=input, message="input must be an array of strings, got number"
 Caller: fixes input, retries
 ```
 
 **F-7: Batch too large (caller bug)**
 ```
-Caller: POST /v1/embeddings {"input":["a"]*100}
-Server: validate, batch > 32
-Response: 413, code=batch_too_large, message="batch size 100 exceeds max 32"
-Caller: splits into chunks of 32, retries
+Caller: POST /v1/embeddings {"input":["a"]*129}
+Server: validate, batch > 128
+Response: 413, code=batch_too_large, message="batch size 129 exceeds max 128; split into smaller batches"
+Caller: splits into chunks of 128, retries
 ```
 
 **F-8: Input too long (caller bug)**
 ```
-Caller: POST /v1/embeddings {"input":["x"*10000]}
-Backend tokenizer: validate input[0] > 8192 tokens
-Response: 413, code=input_too_long, message="input exceeds model max length 8192 tokens"
-Caller: truncates, retries
+Caller: POST /v1/embeddings with 1,200,001 aggregate chars
+Response: 413, code=payload_too_large, param=input, message="total input length 1200001 chars exceeds max 1200000 chars (≈ OpenAI 300k token limit)"
+Caller: POST /embeddings/batch {"inputs":["x"*2049]} or /v1/batch input >2048 chars, or /v1/embeddings user >256 bytes
+Response: 413, code=input_too_long (TEI uses Truncate: true, so /v1/embeddings does not reject long inputs by token count)
+Caller: shortens inputs or user, retries
 ```
 
 **F-9: Server bug (unexpected panic)**
@@ -814,7 +815,7 @@ func MetricsMiddleware(next http.Handler) http.Handler {
 
 - ❌ Replace BGE-M3 with another model (separate milestone)
 - ❌ Multi-model support (F-P2-3 batch endpoint is OK, but multi-model = separate)
-- ❌ Persistent storage (cache is in-memory only)
+- ❌ Persistent storage (in-process L1 cache persistence is not a goal; optional Valkey L2 persistence and the opt-in persistent Batch API (`batch_data`) are documented in [docs/same-host-embedding-service-contract.md](./same-host-embedding-service-contract.md))
 - ❌ Distributed tracing (R-P2-6 traces endpoint is in-memory, not distributed)
 - ❌ Authentication beyond API key (no OAuth, no JWT)
 - ❌ Multi-tenant isolation

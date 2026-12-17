@@ -15,7 +15,7 @@ services:
     container_name: fd_tei_candidate
     restart: "no"
     ports:
-      - "30081:80"
+      - "127.0.0.1:30081:80"
     volumes:
       - model_ab_hf_cache:/data
     environment:

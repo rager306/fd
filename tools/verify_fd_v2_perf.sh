@@ -19,8 +19,9 @@ Runs fd v2 cache-hot steady-state performance checks:
 - repeated identical input returns X-Cache: HIT with latency < 5ms
 
 The report also includes non-blocking cache-miss diagnostics for real TEI/ONNX
-inference latency. Writes markdown results to
-benchmark-results/fd-v2-perf-validation-m041-s04.md by default.
+inference latency. Protected routes require FD_API_KEY in the environment
+(fail-closed 401 otherwise); the report never records the key. Writes markdown
+results to benchmark-results/fd-v2-perf-validation-m041-s04.md by default.
 HELP
   exit 0
 fi
@@ -30,6 +31,7 @@ mkdir -p "$(dirname "$OUT")"
 python3 - "$BASE_URL" "$OUT" "$MODEL" <<'PY'
 import concurrent.futures
 import json
+import os
 import statistics
 import sys
 import time
@@ -39,6 +41,7 @@ from pathlib import Path
 
 base_url, out_path, model = sys.argv[1:4]
 run_id = time.time_ns()
+api_key = os.environ.get("FD_API_KEY", "").strip()
 
 
 def percentile(values, pct):
@@ -67,6 +70,8 @@ def request_embedding(batch_size, text_prefix="perf"):
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    if api_key:
+        req.add_unredirected_header("Authorization", f"Bearer {api_key}")
     start = time.perf_counter()
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -82,14 +87,18 @@ def request_embedding(batch_size, text_prefix="perf"):
                 "error": "",
             }
     except urllib.error.HTTPError as exc:
-        elapsed_ms = (time.perf_counter() - start) * 1000
-        headers = dict(exc.headers.items())
+        try:
+            elapsed_ms = (time.perf_counter() - start) * 1000
+            headers = dict(exc.headers.items())
+            payload = exc.read()
+        finally:
+            exc.close()
         return {
             "ok": False,
             "status": exc.code,
             "latency_ms": elapsed_ms,
             "headers": headers,
-            "bytes": len(exc.read()),
+            "bytes": len(payload),
             "x_cache": x_cache(headers),
             "error": f"HTTPError:{exc.code}",
         }

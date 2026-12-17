@@ -54,21 +54,33 @@ RESULTS: list[Check] = []
 
 def request(method: str, path: str, body: Any = None, headers: dict[str, str] | None = None, timeout: int = 30) -> HTTPResult:
     data = None
-    merged_headers = dict(headers or {})
-    if API_KEY and not merged_headers.get("Authorization"):
-        merged_headers["Authorization"] = f"Bearer {API_KEY}"
+    merged_headers: dict[str, str] = {}
+    auth_header: str | None = None
+    for key, value in (headers or {}).items():
+        if key.lower() == "authorization":
+            auth_header = value
+        else:
+            merged_headers[key] = value
+    if API_KEY and auth_header is None:
+        auth_header = f"Bearer {API_KEY}"
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         merged_headers.setdefault("Content-Type", "application/json")
     req = urllib.request.Request(BASE_URL + path, data=data, headers=merged_headers, method=method)
+    if auth_header:
+        req.add_unredirected_header("Authorization", auth_header)
     started = time.perf_counter()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = resp.read()
             return HTTPResult(resp.status, payload, dict(resp.headers.items()), (time.perf_counter() - started) * 1000)
     except urllib.error.HTTPError as exc:
-        payload = exc.read()
-        return HTTPResult(exc.code, payload, dict(exc.headers.items()), (time.perf_counter() - started) * 1000, f"HTTPError:{exc.code}")
+        try:
+            payload = exc.read()
+            resp_headers = dict(exc.headers.items())
+        finally:
+            exc.close()
+        return HTTPResult(exc.code, payload, resp_headers, (time.perf_counter() - started) * 1000, f"HTTPError:{exc.code}")
     except Exception as exc:  # pragma: no cover - surfaced in artifact
         return HTTPResult(0, b"", {}, (time.perf_counter() - started) * 1000, repr(exc))
 

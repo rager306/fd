@@ -281,7 +281,7 @@ func TestWorkerChunk1FailureDoesNotAbortChunk2AndCompletesOnce(t *testing.T) {
 
 	counts := make(map[string]int)
 	outcomes := make(map[string]Result)
-	processBatchWithCallback(context.Background(), []Item{itemChunk1Only, itemSpan, itemChunk2Only}, emb, nil, func(item Item, res Result) {
+	processBatchWithChunkSize(context.Background(), []Item{itemChunk1Only, itemSpan, itemChunk2Only}, emb, nil, maxQueueTEIChunkSize, func(item Item, res Result) {
 		counts[item.ID]++
 		outcomes[item.ID] = res
 	})
@@ -325,7 +325,7 @@ func TestWorkerSortsMissesStablyByByteLengthAcrossChunks(t *testing.T) {
 	}}
 
 	var got Result
-	processBatchWithCallback(context.Background(), []Item{makeItem("sorted-1", inputs)}, emb, nil, func(_ Item, res Result) {
+	processBatchWithChunkSize(context.Background(), []Item{makeItem("sorted-1", inputs)}, emb, nil, maxQueueTEIChunkSize, func(_ Item, res Result) {
 		got = res
 	})
 	if got.Status != StatusCompleted || len(got.Embeddings) != len(inputs) {
@@ -357,7 +357,7 @@ func TestWorkerSkipsLaterChunkWhenAllWaitersAlreadyFailed(t *testing.T) {
 
 	completions := 0
 	var got Result
-	processBatchWithCallback(context.Background(), []Item{itemSpan}, emb, nil, func(_ Item, res Result) {
+	processBatchWithChunkSize(context.Background(), []Item{itemSpan}, emb, nil, maxQueueTEIChunkSize, func(_ Item, res Result) {
 		completions++
 		got = res
 	})
@@ -384,7 +384,7 @@ func TestWorkerBackfillCanonicalFiltersNonCanonicalVectors(t *testing.T) {
 	item.Dims = 512
 
 	var got Result
-	processBatchWithCallback(context.Background(), []Item{item}, emb, cache, func(_ Item, res Result) {
+	processBatchWithChunkSize(context.Background(), []Item{item}, emb, cache, maxQueueTEIChunkSize, func(_ Item, res Result) {
 		got = res
 	})
 	if got.Status != StatusCompleted || len(got.Embeddings) != 3 {
@@ -465,7 +465,7 @@ func TestWorkerMixedDimensionsShareCanonicalCacheAndTokens(t *testing.T) {
 	item1024.Dims = 1024
 
 	outcomes := make(map[string]Result)
-	processBatchWithCallback(context.Background(), []Item{item512, item1024}, emb, cache, func(item Item, res Result) {
+	processBatchWithChunkSize(context.Background(), []Item{item512, item1024}, emb, cache, maxQueueTEIChunkSize, func(item Item, res Result) {
 		outcomes[item.ID] = res
 	})
 

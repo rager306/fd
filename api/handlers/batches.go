@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"compress/flate"
 	"compress/gzip"
 	"encoding/json"
 	"errors"
@@ -492,6 +493,7 @@ func (w *lazyNDJSONWriter) Write(p []byte) (int, error) {
 
 func writeBatchError(c *gin.Context, param string, err error) {
 	var maxBytesErr *http.MaxBytesError
+	var corrupt flate.CorruptInputError
 	switch {
 	case errors.As(err, &maxBytesErr):
 		WriteError(c, CodePayloadTooLarge, param, fmt.Sprintf("request body exceeds max %d bytes", maxBytesErr.Limit))
@@ -506,7 +508,8 @@ func writeBatchError(c *gin.Context, param string, err error) {
 	case errors.Is(err, batch.ErrInvalidBatchFile),
 		errors.Is(err, gzip.ErrChecksum),
 		errors.Is(err, gzip.ErrHeader),
-		errors.Is(err, io.ErrUnexpectedEOF):
+		errors.Is(err, io.ErrUnexpectedEOF),
+		errors.As(err, &corrupt):
 		WriteError(c, CodeInvalidJSON, param, err.Error())
 	case errors.Is(err, batch.ErrParityMismatch):
 		WriteError(c, CodeParityMismatch, param, err.Error())

@@ -2,7 +2,6 @@ package batch
 
 import (
 	"bufio"
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +16,7 @@ import (
 
 	"fd-api/cache"
 	"fd-api/embed"
+	"fd-api/internal/embedkit"
 )
 
 const (
@@ -31,6 +31,8 @@ const (
 	metricResultSuccess     = "success"
 	metricResultError       = "error"
 )
+
+var errLocalDrainStopped = errors.New("local drain stopped")
 
 // MetricsHooks receives production batch lifecycle events for Prometheus.
 // Any nil callback is a no-op.
@@ -63,7 +65,7 @@ type Manager struct {
 	stopOnce sync.Once
 
 	batchLocksMu sync.Mutex
-	batchLocks   map[string]*sync.Mutex
+	batchLocks   map[string]chan struct{}
 
 	perfMu         sync.Mutex
 	cpuSecsPerText float64
@@ -102,7 +104,7 @@ func NewManager(
 		notifyCh:       make(chan struct{}, 1),
 		ctx:            ctx,
 		cancel:         cancel,
-		batchLocks:     make(map[string]*sync.Mutex),
+		batchLocks:     make(map[string]chan struct{}),
 		cpuSecsPerText: defaultCPUSecsPerText,
 	}
 }
@@ -113,16 +115,24 @@ func (m *Manager) SetReadyChecker(fn func() bool) {
 	m.isReadyFn = fn
 }
 
-func (m *Manager) lockBatch(batchID string) func() {
+func (m *Manager) lockBatch(ctx context.Context, batchID string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	m.batchLocksMu.Lock()
-	mu, ok := m.batchLocks[batchID]
+	sem, ok := m.batchLocks[batchID]
 	if !ok {
-		mu = &sync.Mutex{}
-		m.batchLocks[batchID] = mu
+		sem = make(chan struct{}, 1)
+		m.batchLocks[batchID] = sem
 	}
 	m.batchLocksMu.Unlock()
-	mu.Lock()
-	return mu.Unlock
+
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // Start launches the idle-aware local batch worker (if enabled) and the TTL GC loop.
@@ -401,9 +411,6 @@ func (m *Manager) ExportMisses(ctx context.Context, batchID string, w io.Writer)
 // accepting external GPU vectors into Valkey L2 and the batch's durable WAL.
 // Supports both full single-shot and partial chunked ingests.
 func (m *Manager) IngestVectors(ctx context.Context, batchID string, r io.Reader) (*IngestSummary, error) {
-	unlock := m.lockBatch(batchID)
-	defer unlock()
-
 	b, err := m.store.GetBatch(batchID)
 	if err != nil {
 		return nil, err
@@ -416,7 +423,14 @@ func (m *Manager) IngestVectors(ctx context.Context, batchID string, r io.Reader
 		return nil, err
 	}
 
-	candCanary, candMiss, rawMissB64, err := decodeIngestStream(r, parsed.UniqueTexts)
+	spool, err := newIngestSpool(m.store)
+	if err != nil {
+		m.observeChunk(RunnerExternal, metricResultError)
+		return nil, err
+	}
+	defer spool.cleanup()
+
+	candCanary, err := decodeIngestToSpool(r, parsed.UniqueTexts, spool)
 	if err != nil {
 		m.observeChunk(RunnerExternal, metricResultError)
 		return nil, err
@@ -435,8 +449,16 @@ func (m *Manager) IngestVectors(ctx context.Context, batchID string, r io.Reader
 	}
 	m.observeParity("passed")
 
+	// Acquire the per-batch lock only for the status recheck, WAL replay, and
+	// finalization so slow uploads or parity checks never stall the local worker.
+	unlock, err := m.lockBatch(ctx, batchID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	// Re-verify batch is still in_progress before writing WAL or Valkey in case
-	// CancelBatch or SweepExpired ran while the stream was being decoded.
+	// CancelBatch, SweepExpired, or a concurrent ingest finished while spooling.
 	cur, err := m.store.GetBatch(batchID)
 	if err != nil {
 		return nil, err
@@ -445,38 +467,14 @@ func (m *Manager) IngestVectors(ctx context.Context, batchID string, r io.Reader
 		return nil, fmt.Errorf("%w: batch status changed to %s during ingest", ErrInvalidState, cur.Status)
 	}
 
-	if err := m.persistIngestedVectors(ctx, batchID, parsed, candMiss, rawMissB64); err != nil {
+	if err := m.replayIngestSpool(ctx, batchID, parsed.UniqueTexts, spool, m.store.AppendVectors); err != nil {
 		return nil, err
 	}
-	return m.finalizeIngestProgress(ctx, cur, parsed, parityReport, len(candMiss))
-}
-
-func (m *Manager) persistIngestedVectors(
-	ctx context.Context,
-	batchID string,
-	parsed *ParsedBatch,
-	candMiss map[string][]float32,
-	rawMissB64 map[string]string,
-) error {
-	walRecs := make([]VectorCheckpoint, 0, len(candMiss))
-	cacheTexts := make([]string, 0, len(candMiss))
-	cacheVecs := make([][]float32, 0, len(candMiss))
-	for dig, vec := range candMiss {
-		walRecs = append(walRecs, VectorCheckpoint{Digest: dig, Embedding: rawMissB64[dig]})
-		cacheTexts = append(cacheTexts, parsed.UniqueTexts[dig])
-		cacheVecs = append(cacheVecs, vec)
-	}
-	if err := m.store.AppendVectors(batchID, walRecs); err != nil {
-		return err
-	}
-	if m.cache != nil && len(cacheTexts) > 0 {
-		for start := 0; start < len(cacheTexts); start += defaultCacheLookupSize {
-			end := min(start+defaultCacheLookupSize, len(cacheTexts))
-			m.cache.SetMany(ctx, cacheTexts[start:end], CanonicalDim, cacheVecs[start:end])
-		}
-	}
+	// Release the spooled disk before materialization so the WAL and output
+	// files never coexist with a full request-sized temp file.
+	spool.cleanup()
 	m.observeChunk(RunnerExternal, metricResultSuccess)
-	return nil
+	return m.finalizeIngestProgress(ctx, cur, parsed, parityReport, spool.n)
 }
 
 func (m *Manager) finalizeIngestProgress(
@@ -542,84 +540,6 @@ func allowedCanaryDigestSet() map[string]struct{} {
 		allowed[c.Digest] = struct{}{}
 	}
 	return allowed
-}
-
-func decodeIngestStream(r io.Reader, allowedTexts map[string]string) (
-	canaries map[string][]float32,
-	misses map[string][]float32,
-	missB64 map[string]string,
-	err error,
-) {
-	allowedCanaries := allowedCanaryDigestSet()
-	canaries = make(map[string][]float32, len(allowedCanaries))
-	misses = make(map[string][]float32)
-	missB64 = make(map[string]string)
-
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64<<10), maxIngestLineBytes)
-	lineNo := 0
-	for scanner.Scan() {
-		lineNo++
-		raw := strings.TrimSpace(scanner.Text())
-		if raw == "" {
-			continue
-		}
-		var rec IngestLine
-		if err := json.Unmarshal([]byte(raw), &rec); err != nil {
-			return nil, nil, nil, fmt.Errorf("%w: malformed JSONL at line %d", ErrInvalidBatchFile, lineNo)
-		}
-		vec, err := DecodeBase64Vector(rec.Embedding)
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("%w: line %d: %w", ErrInvalidBatchFile, lineNo, err)
-		}
-		if err := recordIngestLine(rec, vec, lineNo, allowedCanaries, allowedTexts, canaries, misses, missB64); err != nil {
-			return nil, nil, nil, err
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, nil, nil, classifyIngestScanError(err)
-	}
-	return canaries, misses, missB64, nil
-}
-
-func recordIngestLine(
-	rec IngestLine,
-	vec []float32,
-	lineNo int,
-	allowedCanaries map[string]struct{},
-	allowedTexts map[string]string,
-	canaries map[string][]float32,
-	misses map[string][]float32,
-	missB64 map[string]string,
-) error {
-	switch rec.Type {
-	case MissRecordCanary:
-		if _, ok := allowedCanaries[rec.Digest]; ok {
-			canaries[rec.Digest] = vec
-		}
-		return nil
-	case MissRecordMiss, "":
-		if _, ok := allowedTexts[rec.Digest]; ok {
-			misses[rec.Digest] = vec
-			missB64[rec.Digest] = rec.Embedding
-		}
-		return nil
-	default:
-		return fmt.Errorf("%w: unknown record type %q at line %d", ErrInvalidBatchFile, rec.Type, lineNo)
-	}
-}
-
-func classifyIngestScanError(err error) error {
-	switch {
-	case errors.Is(err, ErrFileTooLarge):
-		return err
-	case errors.Is(err, bufio.ErrTooLong):
-		return fmt.Errorf("%w: ingest JSONL line exceeds %d bytes", ErrFileTooLarge, maxIngestLineBytes)
-	case errors.Is(err, gzip.ErrChecksum), errors.Is(err, gzip.ErrHeader), errors.Is(err, io.ErrUnexpectedEOF):
-		return fmt.Errorf("%w: corrupt compressed stream", ErrInvalidBatchFile)
-	default:
-		return fmt.Errorf("read ingest stream: %w", err)
-	}
 }
 
 func (m *Manager) workerLoop() {
@@ -696,12 +616,15 @@ func (m *Manager) runLocalBatch(b *Job) {
 }
 
 func (m *Manager) tryCompleteLocalBatch(b *Job, parsed *ParsedBatch) (done, retry bool) {
-	unlock := m.lockBatch(b.ID)
+	unlock, err := m.lockBatch(m.ctx, b.ID)
+	if err != nil {
+		return true, false
+	}
 	defer unlock()
 	if !m.canContinueLocalBatch(b.ID) {
 		return true, false
 	}
-	_, err := m.completeLazy(m.ctx, b, StatusInProgress, parsed, m.remainingTTL(b), 0, true)
+	_, err = m.completeLazy(m.ctx, b, StatusInProgress, parsed, m.remainingTTL(b), 0, true)
 	if err == nil || errors.Is(err, ErrInvalidState) {
 		return true, false
 	}
@@ -716,29 +639,109 @@ func (m *Manager) tryCompleteLocalBatch(b *Job, parsed *ParsedBatch) (done, retr
 
 func (m *Manager) drainMissingChunks(batchID string, parsed *ParsedBatch, known map[string]struct{}) bool {
 	missing := collectMissingDigests(parsed.UniqueOrder, known)
-	for offset := 0; offset < len(missing); {
-		if !m.canContinueLocalBatch(batchID) || !m.waitUntilReadyAndIdle() {
-			return false
-		}
-		end := min(offset+m.effectiveChunkSize(), len(missing))
-		if err := m.embedAndCheckpointChunk(batchID, missing[offset:end], parsed.UniqueTexts, known); err != nil {
-			if m.ctx.Err() == nil {
-				m.observeChunk(RunnerLocal, metricResultError)
-				m.failBatch(batchID, "backend_error", err.Error())
-			}
-			return false
-		}
-		m.observeChunk(RunnerLocal, metricResultSuccess)
-		offset = end
-		_, _ = m.store.UpdateBatch(batchID, func(cur *Job) error {
-			if cur.Status != StatusInProgress {
-				return nil
-			}
-			cur.RequestCounts.Completed = countCoveredRequests(parsed, known)
-			return nil
-		})
+	if len(missing) == 0 {
+		return true
 	}
-	return true
+	if !m.readyForLocalDrain(batchID) {
+		return false
+	}
+	chunkSize := m.effectiveChunkSize()
+	texts := make([]string, len(missing))
+	for i, dig := range missing {
+		texts[i] = parsed.UniqueTexts[dig]
+	}
+	var embedCache embedkit.Cache
+	if m.cache != nil {
+		embedCache = m.cache
+	}
+	_, err := embedkit.Run(m.ctx, m.embedder, embedCache, texts, embedkit.Policy{
+		Order:          embedkit.Insertion,
+		ChunkSize:      chunkSize,
+		ChunkFallback:  defaultWorkerChunkSize,
+		DiscardVectors: true,
+		Retry: embedkit.Retry{
+			MaxRetries: maxChunkEmbedRetryCount,
+			BaseDelay:  chunkRetryBaseDelay,
+			Jitter:     chunkRetryBaseDelay,
+		},
+		Gate: func(context.Context) error {
+			if !m.canContinueLocalBatch(batchID) || !m.waitUntilReadyAndIdle() {
+				return errLocalDrainStopped
+			}
+			return nil
+		},
+		Validate: validateEmbeddedChunk,
+		OnChunkEmbedded: func(chunk embedkit.Chunk) {
+			if chunk.Elapsed > 0 && len(chunk.Texts) > 0 {
+				m.updateCPUSecsPerText(chunk.Elapsed.Seconds() / float64(len(chunk.Texts)))
+			}
+		},
+		Checkpoint: func(chunk embedkit.Chunk) error {
+			return m.appendLocalCheckpoint(batchID, chunk, missing)
+		},
+		OnChunkResolved: func(chunk embedkit.Chunk) {
+			for _, idx := range chunk.Indices {
+				known[missing[idx]] = struct{}{}
+			}
+			m.observeChunk(RunnerLocal, metricResultSuccess)
+			_, _ = m.store.UpdateBatch(batchID, func(cur *Job) error {
+				if cur.Status != StatusInProgress {
+					return nil
+				}
+				cur.RequestCounts.Completed = countCoveredRequests(parsed, known)
+				return nil
+			})
+		},
+	})
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, errLocalDrainStopped) {
+		return false
+	}
+	if m.ctx.Err() == nil {
+		m.observeChunk(RunnerLocal, metricResultError)
+		m.failBatch(batchID, "backend_error", err.Error())
+	}
+	return false
+}
+
+func (m *Manager) readyForLocalDrain(batchID string) bool {
+	return m.canContinueLocalBatch(batchID) && m.waitUntilReadyAndIdle()
+}
+
+// appendLocalCheckpoint persists one embedded local chunk under the per-batch
+// lock so an external ingest's WAL rollback cannot truncate it, and refuses to
+// write if the batch left the in-progress state while the lock was contended.
+func (m *Manager) appendLocalCheckpoint(batchID string, chunk embedkit.Chunk, missing []string) error {
+	recs := make([]VectorCheckpoint, len(chunk.Indices))
+	for i, idx := range chunk.Indices {
+		recs[i] = VectorCheckpoint{
+			Digest:    missing[idx],
+			Embedding: embed.EncodeEmbedding(chunk.Vectors[i], embed.EncodingFormatBase64),
+		}
+	}
+	unlock, err := m.lockBatch(m.ctx, batchID)
+	if err != nil {
+		return errLocalDrainStopped
+	}
+	defer unlock()
+	if !m.canContinueLocalBatch(batchID) {
+		return errLocalDrainStopped
+	}
+	return m.store.AppendVectors(batchID, recs)
+}
+
+func validateEmbeddedChunk(chunk embedkit.Chunk) error {
+	if len(chunk.Vectors) != len(chunk.Texts) {
+		return fmt.Errorf("embedder returned %d vectors, want %d", len(chunk.Vectors), len(chunk.Texts))
+	}
+	for _, vec := range chunk.Vectors {
+		if len(vec) != CanonicalDim {
+			return fmt.Errorf("embedder returned dim %d, want %d", len(vec), CanonicalDim)
+		}
+	}
+	return nil
 }
 
 func (m *Manager) canContinueLocalBatch(batchID string) bool {
@@ -771,77 +774,6 @@ func (m *Manager) remainingTTL(b *Job) time.Duration {
 		return ttl
 	}
 	return m.cfg.Retention
-}
-
-func (m *Manager) embedChunkWithRetry(texts []string) ([][]float32, error) {
-	var lastErr error
-	for attempt := 0; attempt <= maxChunkEmbedRetryCount; attempt++ {
-		if attempt > 0 {
-			jitter := time.Duration(rand.Int64N(int64(chunkRetryBaseDelay))) //nolint:gosec // G404: non-security backoff jitter
-			delay := time.Duration(attempt)*chunkRetryBaseDelay + jitter
-			timer := time.NewTimer(delay)
-			select {
-			case <-m.ctx.Done():
-				timer.Stop()
-				return nil, m.ctx.Err()
-			case <-timer.C:
-			}
-		}
-		vecs, err := m.embedder.Embed(m.ctx, texts)
-		if err == nil {
-			return vecs, nil
-		}
-		if m.ctx.Err() != nil {
-			return nil, m.ctx.Err()
-		}
-		lastErr = err
-	}
-	return nil, lastErr
-}
-
-func (m *Manager) embedAndCheckpointChunk(
-	batchID string,
-	chunkDigests []string,
-	uniqueTexts map[string]string,
-	known map[string]struct{},
-) error {
-	texts := make([]string, len(chunkDigests))
-	for i, dig := range chunkDigests {
-		texts[i] = uniqueTexts[dig]
-	}
-	started := m.now()
-	vecs, err := m.embedChunkWithRetry(texts)
-	if err != nil {
-		return err
-	}
-	if len(vecs) != len(texts) {
-		return fmt.Errorf("embedder returned %d vectors, want %d", len(vecs), len(texts))
-	}
-	elapsed := m.now().Sub(started).Seconds()
-	if elapsed > 0 && len(texts) > 0 {
-		m.updateCPUSecsPerText(elapsed / float64(len(texts)))
-	}
-
-	walRecs := make([]VectorCheckpoint, len(chunkDigests))
-	for i, dig := range chunkDigests {
-		if len(vecs[i]) != CanonicalDim {
-			return fmt.Errorf("embedder returned dim %d, want %d", len(vecs[i]), CanonicalDim)
-		}
-		walRecs[i] = VectorCheckpoint{
-			Digest:    dig,
-			Embedding: embed.EncodeEmbedding(vecs[i], embed.EncodingFormatBase64),
-		}
-	}
-	if err := m.store.AppendVectors(batchID, walRecs); err != nil {
-		return err
-	}
-	if m.cache != nil {
-		m.cache.SetMany(m.ctx, texts, CanonicalDim, vecs)
-	}
-	for _, dig := range chunkDigests {
-		known[dig] = struct{}{}
-	}
-	return nil
 }
 
 func (m *Manager) waitUntilReadyAndIdle() bool {
@@ -998,17 +930,26 @@ func (m *Manager) cleanupOrphanFiles(files ...*FileObject) {
 
 func (m *Manager) finalizeCancelled(batchID string) {
 	now := m.now().Unix()
+	changed := false
 	_, _ = m.store.UpdateBatch(batchID, func(b *Job) error {
+		if b.Status.IsTerminal() {
+			return nil
+		}
 		b.Status = StatusCancelled
 		b.CancelledAt = now
+		changed = true
 		return nil
 	})
+	if !changed {
+		return
+	}
 	m.store.RemoveVectorWAL(batchID)
 	m.observeJobState(string(StatusCancelled))
 }
 
 func (m *Manager) failBatch(batchID, code, msg string) {
 	now := m.now().Unix()
+	changed := false
 	_, _ = m.store.UpdateBatch(batchID, func(b *Job) error {
 		if b.Status.IsTerminal() {
 			return nil
@@ -1019,8 +960,12 @@ func (m *Manager) failBatch(batchID, code, msg string) {
 			Object: ObjectList,
 			Data:   []ItemError{{Code: code, Message: msg}},
 		}
+		changed = true
 		return nil
 	})
+	if !changed {
+		return
+	}
 	m.store.RemoveVectorWAL(batchID)
 	m.observeJobState(string(StatusFailed))
 }
@@ -1066,18 +1011,20 @@ func (m *Manager) lookupCachedDigestSet(ctx context.Context, parsed *ParsedBatch
 	if m.cache == nil || len(parsed.UniqueOrder) == 0 {
 		return out
 	}
+	hitValid := func(vector []float32) bool { return len(vector) == embedkit.CanonicalDim }
 	for start := 0; start < len(parsed.UniqueOrder); start += defaultCacheLookupSize {
 		end := min(start+defaultCacheLookupSize, len(parsed.UniqueOrder))
-		sliceDigests := parsed.UniqueOrder[start:end]
-		sliceTexts := make([]string, len(sliceDigests))
-		for i, dig := range sliceDigests {
-			sliceTexts[i] = parsed.UniqueTexts[dig]
+		page := parsed.UniqueOrder[start:end]
+		texts := make([]string, 0, len(page))
+		for _, dig := range page {
+			texts = append(texts, parsed.UniqueTexts[dig])
 		}
-		hits := m.cache.GetManyIfPresent(ctx, sliceTexts, CanonicalDim)
-		for idx, vec := range hits {
-			if len(vec) == CanonicalDim {
-				out[sliceDigests[idx]] = struct{}{}
-			}
+		hits := embedkit.Lookup(ctx, m.cache, texts, embedkit.LookupPolicy{
+			Dim:      embedkit.CanonicalDim,
+			HitValid: hitValid,
+		})
+		for idx := range hits {
+			out[page[idx]] = struct{}{}
 		}
 	}
 	return out

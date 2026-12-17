@@ -1,21 +1,19 @@
 package handlers
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"log/slog"
 	"net"
-	"slices"
 
 	"fd-api/embed"
+	"fd-api/internal/embedkit"
 
 	"github.com/gin-gonic/gin"
 )
 
 const (
-	batchTEISubBatchSize  = 32
-	canonicalEmbeddingDim = 1024
+	canonicalEmbeddingDim = embedkit.CanonicalDim
 	timeoutRetryAfterSec  = "5"
 	logKeyError           = "error"
 )
@@ -28,18 +26,11 @@ type uniqueMiss struct {
 	extraSlots []int
 }
 
-func normalizeTEISubBatchSize(size int) int {
-	if size <= 0 || size > batchTEISubBatchSize {
-		return batchTEISubBatchSize
-	}
-	return size
-}
-
 func resolveSubBatchSize(provider func() int) int {
 	if provider == nil {
-		return batchTEISubBatchSize
+		return embedkit.MaxChunkSize
 	}
-	return normalizeTEISubBatchSize(provider())
+	return embedkit.NormalizeChunkSize(provider(), embedkit.MaxChunkSize)
 }
 
 func isTimeoutError(ctx context.Context, err error) bool {
@@ -89,21 +80,35 @@ func loadBatchEmbeddings(ctx context.Context, cache EmbeddingCache, embedder emb
 		return vectors, false, nil
 	}
 
-	hits := cache.GetManyIfPresent(ctx, texts, dims)
+	hits := embedkit.Lookup(ctx, cache, texts, embedkit.LookupPolicy{Dim: dims})
 	uniqueMisses := collectUniqueMisses(texts, hits, vectors, dims)
 	if len(uniqueMisses) == 0 {
 		return vectors, false, nil
 	}
 
-	slices.SortStableFunc(uniqueMisses, func(a, b uniqueMiss) int {
-		return cmp.Compare(len(a.text), len(b.text))
+	missTexts := make([]string, len(uniqueMisses))
+	for i, item := range uniqueMisses {
+		missTexts[i] = item.text
+	}
+	resolved, err := embedkit.Run(ctx, embedder, cache, missTexts, embedkit.Policy{
+		Order:         embedkit.LengthStable,
+		ChunkSize:     chunkSize,
+		ChunkFallback: embedkit.MaxChunkSize,
+		Validate: func(chunk embedkit.Chunk) error {
+			if len(chunk.Vectors) != len(chunk.Texts) {
+				return errBatchEmbeddingCountMismatch
+			}
+			return nil
+		},
 	})
-
-	step := normalizeTEISubBatchSize(chunkSize)
-	for chunkStart := 0; chunkStart < len(uniqueMisses); chunkStart += step {
-		chunkEnd := min(chunkStart+step, len(uniqueMisses))
-		if err := embedAndBackfillChunk(ctx, cache, embedder, uniqueMisses[chunkStart:chunkEnd], vectors, dims); err != nil {
-			return nil, true, err
+	if err != nil {
+		return nil, true, err
+	}
+	for i, item := range uniqueMisses {
+		vec := truncateEmbedding(resolved[i], dims)
+		vectors[item.firstSlot] = vec
+		for _, slot := range item.extraSlots {
+			vectors[slot] = vec
 		}
 	}
 	return vectors, true, nil
@@ -145,29 +150,4 @@ func collectUniqueMisses(texts []string, hits map[int][]float32, vectors [][]flo
 		})
 	}
 	return uniqueMisses
-}
-
-func embedAndBackfillChunk(ctx context.Context, cache EmbeddingCache, embedder embed.Embedder, chunk []uniqueMiss, vectors [][]float32, dims int) error {
-	chunkTexts := make([]string, len(chunk))
-	for i, item := range chunk {
-		chunkTexts[i] = item.text
-	}
-
-	embs, err := embedder.Embed(ctx, chunkTexts)
-	if err != nil {
-		return err
-	}
-	if len(embs) != len(chunkTexts) {
-		return errBatchEmbeddingCountMismatch
-	}
-
-	cache.SetMany(ctx, chunkTexts, canonicalEmbeddingDim, embs)
-	for i, item := range chunk {
-		vec := truncateEmbedding(embs[i], dims)
-		vectors[item.firstSlot] = vec
-		for _, slot := range item.extraSlots {
-			vectors[slot] = vec
-		}
-	}
-	return nil
 }

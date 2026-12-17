@@ -13,6 +13,7 @@ import os
 import struct
 import threading
 import unittest
+from unittest import mock
 
 import fd_burst
 
@@ -31,6 +32,9 @@ class BurstCLITest(unittest.TestCase):
         self.misses_attempts = 0
         self.expected_total_misses = 3
         self.serve_zero_misses = False
+        self.openai_index_mode: str | None = None
+        self.ingest_conflict = False
+        self.batch_status_override = "completed"
         outer = self
 
         class MockHandler(BaseHTTPRequestHandler):
@@ -68,6 +72,36 @@ class BurstCLITest(unittest.TestCase):
                     self.end_headers()
                     self.wfile.write(payload)
                     return
+                if self.path == "/v1/batches/batch_test1234567890":
+                    if self.headers.get("Authorization") != "Bearer test-secret":
+                        self.send_response(401)
+                        self.end_headers()
+                        return
+                    status = outer.batch_status_override
+                    payload = {
+                        "batch_id": "batch_test1234567890",
+                        "status": status,
+                        "output_file_id": "file_out1234567890ab" if status == "completed" else "",
+                    }
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps(payload).encode("utf-8"))
+                    return
+                if self.path == "/upstream-error":
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(
+                        b'{"error":{"code":"invalid_input","type":"invalid_request_error",'
+                        b'"message":"RAW SENSITIVE CUSTOMER TEXT 400"}}'
+                    )
+                    return
+                if self.path == "/upstream-error-plain":
+                    self.send_response(500)
+                    self.end_headers()
+                    self.wfile.write(b"RAW SENSITIVE CUSTOMER TEXT 500")
+                    return
                 self.send_response(404)
                 self.end_headers()
 
@@ -93,6 +127,16 @@ class BurstCLITest(unittest.TestCase):
                         {"index": i, "embedding": fd_burst.encode_float32_base64(_det_vec(t))}
                         for i, t in enumerate(body["input"])
                     ]
+                    if outer.openai_index_mode == "reverse":
+                        data = list(reversed(data))
+                    elif outer.openai_index_mode == "missing_index":
+                        del data[0]["index"]
+                    elif outer.openai_index_mode == "duplicate_index":
+                        data[1]["index"] = data[0]["index"]
+                    elif outer.openai_index_mode == "bool_index":
+                        data[0]["index"] = True
+                    elif outer.openai_index_mode == "out_of_range":
+                        data[0]["index"] = len(data)
                     resp = json.dumps({"data": data}).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -101,6 +145,15 @@ class BurstCLITest(unittest.TestCase):
                     return
 
                 if self.path == "/v1/batches/batch_test1234567890/ingest":
+                    if outer.ingest_conflict:
+                        self.send_response(409)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(
+                            b'{"error":{"code":"batch_already_completed","type":"conflict",'
+                            b'"message":"SENSITIVE_INPUT_TEXT_LEAK"}}'
+                        )
+                        return
                     records = [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
                     outer.ingested_batches.append(records)
                     miss_seen = sum(
@@ -237,6 +290,207 @@ class BurstCLITest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(self.ingested_batches), 1)
         self.assertEqual([r["type"] for r in self.ingested_batches[0]], ["canary"])
+
+    def test_openai_embeddings_rejects_invalid_index_set(self) -> None:
+        base = f"http://127.0.0.1:{self.port}"
+        texts = ["text a", "text b", "text c"]
+        for mode in ("missing_index", "duplicate_index", "bool_index", "out_of_range"):
+            with self.subTest(mode=mode):
+                self.openai_index_mode = mode
+                with self.assertRaises(RuntimeError):
+                    fd_burst.embed_chunk_tei(base, texts, "openai", "", "model", 5.0)
+
+    def test_openai_embeddings_accepts_out_of_order_permutation(self) -> None:
+        self.openai_index_mode = "reverse"
+        base = f"http://127.0.0.1:{self.port}"
+        texts = ["text a", "text b", "text c"]
+        result = fd_burst.embed_chunk_tei(base, texts, "openai", "", "model", 5.0)
+        expected = [fd_burst.encode_float32_base64(_det_vec(t)) for t in texts]
+        self.assertEqual(result, expected)
+
+    def test_post_ingest_409_completed_returns_completed_summary(self) -> None:
+        self.ingest_conflict = True
+        self.batch_status_override = "completed"
+        base = f"http://127.0.0.1:{self.port}"
+        canary = [{"type": "canary", "digest": "c1", "embedding": "AAAA"}]
+        summary = fd_burst.post_ingest(
+            base, "batch_test1234567890", "test-secret", canary, [], False, 5.0
+        )
+        self.assertEqual(
+            summary,
+            {
+                "status": "completed",
+                "remaining_misses": 0,
+                "output_file_id": "file_out1234567890ab",
+                "vectors_ingested": 0,
+            },
+        )
+
+    def test_post_ingest_409_cancelled_reraises(self) -> None:
+        self.ingest_conflict = True
+        self.batch_status_override = "cancelled"
+        base = f"http://127.0.0.1:{self.port}"
+        canary = [{"type": "canary", "digest": "c1", "embedding": "AAAA"}]
+        with self.assertRaises(fd_burst._HTTPError) as ctx:
+            fd_burst.post_ingest(
+                base, "batch_test1234567890", "test-secret", canary, [], False, 5.0
+            )
+        self.assertEqual(ctx.exception.status_code, 409)
+
+    def test_urlopen_error_sanitizes_upstream_body(self) -> None:
+        base = f"http://127.0.0.1:{self.port}"
+        json_req = fd_burst.urllib.request.Request(f"{base}/upstream-error", method="GET")
+        with self.assertRaises(RuntimeError) as ctx:
+            fd_burst._urlopen_with_retry(json_req, timeout=5.0, max_retries=0)
+        msg = str(ctx.exception)
+        self.assertIn("HTTP 400", msg)
+        self.assertIn("error.code=invalid_input", msg)
+        self.assertIn("error.type=invalid_request_error", msg)
+        self.assertNotIn("RAW SENSITIVE CUSTOMER TEXT 400", msg)
+
+        plain_req = fd_burst.urllib.request.Request(f"{base}/upstream-error-plain", method="GET")
+        with self.assertRaises(RuntimeError) as plain_ctx:
+            fd_burst._urlopen_with_retry(plain_req, timeout=5.0, max_retries=0)
+        plain_msg = str(plain_ctx.exception)
+        self.assertIn("HTTP 500", plain_msg)
+        self.assertNotIn("RAW SENSITIVE CUSTOMER TEXT 500", plain_msg)
+
+    def test_main_catches_runtime_error_without_traceback_or_body_leak(self) -> None:
+        self.ingest_conflict = True
+        self.batch_status_override = "cancelled"
+        base = f"http://127.0.0.1:{self.port}"
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc = fd_burst.main([
+                "--fd-url", base,
+                "--batch-id", "batch_test1234567890",
+                "--tei-url", base,
+                "--tei-api", "tei",
+            ])
+        self.assertEqual(rc, 1)
+        stderr = err_buf.getvalue()
+        self.assertNotIn("Traceback", stderr)
+        self.assertNotIn("SENSITIVE_INPUT_TEXT_LEAK", stderr)
+        self.assertEqual(len(stderr.strip().splitlines()), 1)
+
+    def _run_two_window_completion(
+        self, summary: dict[str, object]
+    ) -> tuple[int, list[list[str]], int, str]:
+        spool = io.StringIO(
+            json.dumps({"type": "miss", "digest": "m1", "text": "miss one"}) + "\n"
+            + json.dumps({"type": "miss", "digest": "m2", "text": "miss two"}) + "\n"
+        )
+        canaries = [{"type": "canary", "digest": "c1", "text": "canary one"}]
+        embed_calls: list[list[str]] = []
+
+        def fake_embed(records: list[dict[str, str]], **kwargs: object) -> list[dict[str, str]]:
+            del kwargs
+            embed_calls.append([r["digest"] for r in records])
+            if len(embed_calls) > 2:
+                raise RuntimeError("should not embed stale window")
+            return [
+                {
+                    "type": r.get("type", "miss"),
+                    "digest": r["digest"],
+                    "embedding": "AAAA",
+                }
+                for r in records
+            ]
+
+        post_calls = 0
+
+        def fake_post(*args: object, **kwargs: object) -> dict[str, object]:
+            nonlocal post_calls
+            del args, kwargs
+            post_calls += 1
+            return dict(summary)
+
+        err_buf = io.StringIO()
+        with (
+            mock.patch.object(fd_burst, "spool_misses", return_value=(canaries, spool, 2)),
+            mock.patch.object(fd_burst, "embed_records", side_effect=fake_embed),
+            mock.patch.object(fd_burst, "post_ingest", side_effect=fake_post),
+            contextlib.redirect_stderr(err_buf),
+        ):
+            rc = fd_burst.main([
+                "--fd-url", "http://timeout.invalid",
+                "--batch-id", "batch_test1234567890",
+                "--tei-url", "http://timeout.invalid",
+                "--tei-api", "tei",
+                "--ingest-every", "1",
+            ])
+        return rc, embed_calls, post_calls, err_buf.getvalue()
+
+    def test_main_stops_after_completed_summary_before_stale_window(self) -> None:
+        rc, embed_calls, post_calls, _ = self._run_two_window_completion({
+            "status": "completed",
+            "remaining_misses": 0,
+            "output_file_id": "file-out",
+            "vectors_ingested": 0,
+            "parity": {},
+        })
+        self.assertEqual(rc, 0)
+        self.assertEqual(embed_calls, [["c1"], ["m1"]])
+        self.assertEqual(post_calls, 1)
+
+    def test_main_stops_after_completed_summary_with_remaining_misses_and_fails(self) -> None:
+        rc, embed_calls, post_calls, stderr = self._run_two_window_completion({
+            "status": "completed",
+            "remaining_misses": 1,
+        })
+        self.assertEqual(rc, 1)
+        self.assertEqual(embed_calls, [["c1"], ["m1"]])
+        self.assertEqual(post_calls, 1)
+        self.assertIn("did not complete", stderr)
+
+    def test_cross_origin_redirect_does_not_forward_authorization(self) -> None:
+        received_auth: list[str | None] = []
+
+        class TargetHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                received_auth.append(self.headers.get("Authorization"))
+                body = json.dumps({"status": "completed"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                del format, args
+
+        target_srv = HTTPServer(("127.0.0.1", 0), TargetHandler)
+        target_port = target_srv.server_address[1]
+        target_thread = threading.Thread(target=target_srv.serve_forever, daemon=True)
+        target_thread.start()
+
+        class RedirectHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{target_port}/redirected")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                del format, args
+
+        redirect_srv = HTTPServer(("127.0.0.1", 0), RedirectHandler)
+        redirect_port = redirect_srv.server_address[1]
+        redirect_thread = threading.Thread(target=redirect_srv.serve_forever, daemon=True)
+        redirect_thread.start()
+        try:
+            status = fd_burst.fetch_batch_status(
+                f"http://127.0.0.1:{redirect_port}",
+                "batch_test1234567890",
+                "secret-fd-token",
+                timeout=5.0,
+            )
+            self.assertEqual(status.get("status"), "completed")
+            self.assertEqual(received_auth, [None])
+        finally:
+            redirect_srv.shutdown()
+            redirect_srv.server_close()
+            target_srv.shutdown()
+            target_srv.server_close()
 
 
 if __name__ == "__main__":

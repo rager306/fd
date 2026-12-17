@@ -3,11 +3,15 @@ package batch
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +26,7 @@ type deterministicEmbedder struct {
 	mu          sync.Mutex
 	calls       int
 	seenTexts   []string
+	callSizes   []int
 	blockAfterN int
 	failFirstN  int
 	onBlock     func()
@@ -57,6 +62,7 @@ func (e *deterministicEmbedder) Embed(ctx context.Context, texts []string) ([][]
 	e.calls++
 	callNo := e.calls
 	e.seenTexts = append(e.seenTexts, texts...)
+	e.callSizes = append(e.callSizes, len(texts))
 	block := e.blockAfterN > 0 && callNo > e.blockAfterN
 	fail := e.failFirstN > 0 && callNo <= e.failFirstN
 	onBlock := e.onBlock
@@ -84,6 +90,12 @@ func (e *deterministicEmbedder) callCount() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.calls
+}
+
+func (e *deterministicEmbedder) sizes() []int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.callSizes)
 }
 
 func TestDecodeBase64VectorRejectsNonFiniteAndWrongDim(t *testing.T) {
@@ -296,6 +308,57 @@ func TestManagerLocalWorkerYieldsAndResumesAcrossRestart(t *testing.T) {
 	}
 }
 
+func TestManagerChunkSizeResolvedAfterReadiness(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+
+	var ready atomic.Bool
+	var readyChecks atomic.Int64
+	var earlySizes atomic.Int64
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: true}, store, emb, nil, nil, func() int {
+		if !ready.Load() {
+			earlySizes.Add(1)
+			return 32
+		}
+		return 4
+	}, nil, MetricsHooks{})
+	mgr.SetReadyChecker(func() bool {
+		readyChecks.Add(1)
+		return ready.Load()
+	})
+	mgr.Start()
+	defer func() { _ = mgr.Close() }()
+
+	input := `{"custom_id":"c1","method":"POST","url":"/v1/embeddings","body":{"input":"t1"}}` + "\n" +
+		`{"custom_id":"c2","method":"POST","url":"/v1/embeddings","body":{"input":"t2"}}` + "\n" +
+		`{"custom_id":"c3","method":"POST","url":"/v1/embeddings","body":{"input":"t3"}}` + "\n" +
+		`{"custom_id":"c4","method":"POST","url":"/v1/embeddings","body":{"input":"t4"}}` + "\n" +
+		`{"custom_id":"c5","method":"POST","url":"/v1/embeddings","body":{"input":"t5"}}` + "\n" +
+		`{"custom_id":"c6","method":"POST","url":"/v1/embeddings","body":{"input":"t6"}}` + "\n"
+	b := mustUploadAndCreate(t, mgr, "chunk-size.jsonl", input, nil)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for readyChecks.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if readyChecks.Load() == 0 {
+		t.Fatal("worker never reached the readiness gate")
+	}
+	ready.Store(true)
+
+	got := waitForBatchComplete(t, store, b.ID)
+	if got.OutputFileID == "" {
+		t.Fatalf("batch did not complete: %+v", got)
+	}
+	if earlySizes.Load() != 0 {
+		t.Fatalf("chunk size sampled before readiness %d times", earlySizes.Load())
+	}
+	if sizes := emb.sizes(); !slices.Equal(sizes, []int{4, 2}) {
+		t.Fatalf("embed call sizes = %v, want [4 2] resolved after readiness", sizes)
+	}
+}
+
 func TestManagerExternalBurstExportIngestAndParityGate(t *testing.T) {
 	dir := t.TempDir()
 	store := mustNewTestStore(t, dir, time.Now())
@@ -341,6 +404,24 @@ func assertDriftedIngestRejected(t *testing.T, mgr *Manager, emb *deterministicE
 	}
 	if _, hit := tiered.GetIfPresent(context.Background(), "ext-one", CanonicalDim); hit || parityFailed.Load() != 1 {
 		t.Fatal("drifted ingest must not populate cache and must record parity failure")
+	}
+	digests, err := mgr.store.LoadVectorDigests(batchID)
+	if err != nil || len(digests) != 0 {
+		t.Fatalf("drifted ingest wrote %d WAL records (err=%v), want none", len(digests), err)
+	}
+	assertNoIngestSpoolFiles(t, mgr.store)
+}
+
+func assertNoIngestSpoolFiles(t *testing.T, store *Store) {
+	t.Helper()
+	entries, err := os.ReadDir(store.filesDir)
+	if err != nil {
+		t.Fatalf("ReadDir files dir: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), "ingest-spool") {
+			t.Fatalf("ingest spool temp file leaked: %s", entry.Name())
+		}
 	}
 }
 
@@ -415,17 +496,516 @@ func TestManagerReadinessGateTransientRetryAndConcurrentIngestCancelRace(t *test
 	}
 }
 
+func TestManagerIngestSpoolsLargeChunkAcrossWindows(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	local := cache.NewLocalCacheWithBudget(2000, 32<<20, time.Minute)
+	defer func() { _ = local.Close() }()
+	tiered := cache.NewTieredCache(local, nil, time.Minute)
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, tiered, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	var input strings.Builder
+	const total = 200
+	for i := range total {
+		fmt.Fprintf(&input, `{"custom_id":"s%d","method":"POST","url":"/v1/embeddings","body":{"input":"spool-item-%d","encoding_format":"base64"}}`+"\n", i, i)
+	}
+	b := mustUploadAndCreate(t, mgr, "spool.jsonl", input.String(), &FDCreateOptions{ExecutionMode: ExecutionExternal})
+	canaries, misses := readExportedMisses(t, mgr, b.ID)
+	if len(misses) != total {
+		t.Fatalf("misses = %d, want %d", len(misses), total)
+	}
+
+	// More misses than one replay window, plus a duplicate record: the digest
+	// set must collapse duplicates within the request while the WAL and cache
+	// backfill stay correct across window boundaries.
+	const firstChunk = 150
+	s1, err := mgr.IngestVectors(context.Background(), b.ID, ingestPayloadWithDuplicate(t, emb, canaries, misses[:firstChunk], misses[0]))
+	assertIngestChunkPersisted(t, store, tiered, emb, b.ID, misses[:firstChunk], total, s1, err)
+	assertNoIngestSpoolFiles(t, store)
+
+	s2, err := mgr.IngestVectors(context.Background(), b.ID, buildIngestPayload(emb, canaries, misses[firstChunk:], false))
+	if err != nil || s2.Status != StatusCompleted || s2.RemainingMisses != 0 || s2.OutputFileID == "" {
+		t.Fatalf("chunked ingest 2 err=%v summary=%+v", err, s2)
+	}
+	records := readOutputRecords(t, store, s2.OutputFileID)
+	if len(records) != total {
+		t.Fatalf("output records = %d, want %d", len(records), total)
+	}
+	assertSpoolOutputRecords(t, emb, records, []int{0, ingestWindowSize - 1, ingestWindowSize, firstChunk - 1, total - 1})
+	assertNoIngestSpoolFiles(t, store)
+}
+
+func assertSpoolOutputRecords(t *testing.T, emb *deterministicEmbedder, records []outputRecord, indices []int) {
+	t.Helper()
+	for _, idx := range indices {
+		rec := records[idx]
+		if rec.CustomID != fmt.Sprintf("s%d", idx) || rec.Response == nil || len(rec.Response.Body.Data) != 1 {
+			t.Fatalf("record[%d] = %+v, want custom_id s%d with one embedding", idx, rec, idx)
+		}
+		want := embed.EncodeEmbedding(emb.vectorFor(fmt.Sprintf("spool-item-%d", idx)), embed.EncodingFormatBase64)
+		if rec.Response.Body.Data[0].Embedding != want {
+			t.Fatalf("record[%d] embedding does not match the spooled text across the window boundary", idx)
+		}
+	}
+}
+
+func TestManagerIngestReplayWindows(t *testing.T) {
+	emb := newDeterministicEmbedder()
+	batchID := "batch_0011223344556677"
+	for _, total := range []int{ingestWindowSize - 1, ingestWindowSize, ingestWindowSize + 1, 2 * ingestWindowSize, 300} {
+		t.Run(fmt.Sprintf("records=%d", total), func(t *testing.T) {
+			store := mustNewTestStore(t, t.TempDir(), time.Now())
+			mgr := NewManager(Config{StorageDir: t.TempDir()}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+			spool, err := newIngestSpool(store)
+			if err != nil {
+				t.Fatalf("newIngestSpool: %v", err)
+			}
+			defer spool.cleanup()
+			texts := make(map[string]string, total)
+			for i := range total {
+				digest := fmt.Sprintf("%064x", i+1)
+				text := fmt.Sprintf("replay-item-%d", i)
+				texts[digest] = text
+				rec := VectorCheckpoint{Digest: digest, Embedding: embed.EncodeEmbedding(emb.vectorFor(text), embed.EncodingFormatBase64)}
+				if err := spool.append(rec); err != nil {
+					t.Fatalf("spool append: %v", err)
+				}
+			}
+
+			var sizes []int
+			appendFn := func(_ string, recs []VectorCheckpoint) error {
+				sizes = append(sizes, len(recs))
+				return nil
+			}
+			if err := mgr.replayIngestSpool(context.Background(), batchID, texts, spool, appendFn); err != nil {
+				t.Fatalf("replayIngestSpool: %v", err)
+			}
+			var want []int
+			for start := 0; start < total; start += ingestWindowSize {
+				want = append(want, min(ingestWindowSize, total-start))
+			}
+			if !slices.Equal(sizes, want) {
+				t.Fatalf("append windows = %v, want %v", sizes, want)
+			}
+		})
+	}
+}
+
+func TestManagerIngestReplayRollsBackFailedWindow(t *testing.T) {
+	store := mustNewTestStore(t, t.TempDir(), time.Now())
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: t.TempDir()}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	spool, err := newIngestSpool(store)
+	if err != nil {
+		t.Fatalf("newIngestSpool: %v", err)
+	}
+	defer spool.cleanup()
+	texts := make(map[string]string)
+	total := 2 * ingestWindowSize
+	for i := range total {
+		digest := fmt.Sprintf("%064x", i+1)
+		text := fmt.Sprintf("rollback-item-%d", i)
+		texts[digest] = text
+		rec := VectorCheckpoint{Digest: digest, Embedding: embed.EncodeEmbedding(emb.vectorFor(text), embed.EncodingFormatBase64)}
+		if err := spool.append(rec); err != nil {
+			t.Fatalf("spool append: %v", err)
+		}
+	}
+
+	batchID := "batch_0011223344556677"
+	boom := errors.New("injected append failure")
+	calls := 0
+	appendFn := func(id string, recs []VectorCheckpoint) error {
+		calls++
+		if calls == 2 {
+			return boom
+		}
+		return store.AppendVectors(id, recs)
+	}
+	if err := mgr.replayIngestSpool(context.Background(), batchID, texts, spool, appendFn); !errors.Is(err, boom) {
+		t.Fatalf("replay err = %v, want injected failure", err)
+	}
+	if calls != 2 {
+		t.Fatalf("append calls = %d, want 2 (third window must not be attempted)", calls)
+	}
+	digests, err := store.LoadVectorDigests(batchID)
+	if err != nil || len(digests) != 0 {
+		t.Fatalf("failed replay left %d WAL records (err=%v), want rollback", len(digests), err)
+	}
+	// Rollback must release the written WAL bytes; only the still-open spool's
+	// reservation remains until cleanup removes it.
+	if used := store.UsedStorageBytes(); used != spool.reserved {
+		t.Fatalf("failed replay accounted %d bytes, want only %d reserved for the spool", used, spool.reserved)
+	}
+	spool.cleanup()
+	if used := store.UsedStorageBytes(); used != 0 {
+		t.Fatalf("failed replay left %d accounted bytes after spool cleanup, want 0", used)
+	}
+}
+
+func ingestPayloadWithDuplicate(t *testing.T, emb *deterministicEmbedder, canaries, misses []MissLine, dup MissLine) *bytes.Buffer {
+	t.Helper()
+	payload := buildIngestPayload(emb, canaries, misses, false)
+	var dupLine bytes.Buffer
+	err := json.NewEncoder(&dupLine).Encode(IngestLine{
+		Type:      MissRecordMiss,
+		Digest:    dup.Digest,
+		Embedding: embed.EncodeEmbedding(emb.vectorFor(dup.Text), embed.EncodingFormatBase64),
+	})
+	if err != nil {
+		t.Fatalf("encode duplicate ingest line: %v", err)
+	}
+	payload.Write(dupLine.Bytes())
+	return payload
+}
+
+func assertIngestChunkPersisted(t *testing.T, store *Store, tiered *cache.TieredCache, emb *deterministicEmbedder, batchID string, misses []MissLine, total int, s *IngestSummary, err error) {
+	t.Helper()
+	if err != nil || s.VectorsIngested != len(misses) || !s.Parity.Passed {
+		t.Fatalf("chunked ingest err=%v summary=%+v, want %d ingested", err, s, len(misses))
+	}
+	if s.Status != StatusInProgress || s.RemainingMisses != total-len(misses) {
+		t.Fatalf("chunked ingest status=%s remaining=%d, want in_progress/%d", s.Status, s.RemainingMisses, total-len(misses))
+	}
+	digests, err := store.LoadVectorDigests(batchID)
+	if err != nil || len(digests) != len(misses) {
+		t.Fatalf("WAL digests after chunk = %d (err=%v), want %d", len(digests), err, len(misses))
+	}
+	for _, miss := range misses {
+		if _, ok := digests[miss.Digest]; !ok {
+			t.Fatalf("WAL missing digest %s after chunk", miss.Digest)
+		}
+	}
+	for _, idx := range []int{0, ingestWindowSize - 1, ingestWindowSize, len(misses) - 1} {
+		if idx >= len(misses) {
+			continue
+		}
+		vec, hit := tiered.GetIfPresent(context.Background(), misses[idx].Text, CanonicalDim)
+		if !hit || !slices.Equal(vec, emb.vectorFor(misses[idx].Text)) {
+			t.Fatalf("cache backfill for record %d is missing or mismatched across the window boundary", idx)
+		}
+	}
+}
+
+func TestManagerIngestRejectsOverQuotaBeforeWriting(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStoreWithQuota(dir, time.Hour, 32<<10)
+	if err != nil {
+		t.Fatalf("NewStoreWithQuota: %v", err)
+	}
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	var input strings.Builder
+	const total = 10
+	for i := range total {
+		fmt.Fprintf(&input, `{"custom_id":"q%d","method":"POST","url":"/v1/embeddings","body":{"input":"quota-item-%d"}}`+"\n", i, i)
+	}
+	b := mustUploadAndCreate(t, mgr, "quota.jsonl", input.String(), &FDCreateOptions{ExecutionMode: ExecutionExternal})
+	canaries, misses := readExportedMisses(t, mgr, b.ID)
+
+	payload := buildIngestPayload(emb, canaries, misses, false)
+	if _, err := mgr.IngestVectors(context.Background(), b.ID, payload); !errors.Is(err, ErrStorageQuotaExceeded) {
+		t.Fatalf("over-quota ingest err = %v, want ErrStorageQuotaExceeded", err)
+	}
+	digests, err := store.LoadVectorDigests(b.ID)
+	if err != nil || len(digests) != 0 {
+		t.Fatalf("over-quota ingest wrote %d WAL records (err=%v), want none", len(digests), err)
+	}
+	assertNoIngestSpoolFiles(t, store)
+}
+
+func TestManagerIngestZeroRemainingQuotaRejectedWhileSpooling(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStoreWithQuota(dir, time.Hour, 32<<10)
+	if err != nil {
+		t.Fatalf("NewStoreWithQuota: %v", err)
+	}
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	b := mustUploadAndCreate(t, mgr, "zero-quota.jsonl",
+		`{"custom_id":"q0","method":"POST","url":"/v1/embeddings","body":{"input":"zero-quota-item"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionExternal})
+	canaries, misses := readExportedMisses(t, mgr, b.ID)
+
+	// Exhaust the quota after setup so RemainingVectorWALBytes() is exactly 0.
+	store.mu.Lock()
+	store.usedBytes = store.maxStorageBytes
+	store.mu.Unlock()
+
+	payload := buildIngestPayload(emb, canaries, misses, false)
+	_, err = mgr.IngestVectors(context.Background(), b.ID, payload)
+	if !errors.Is(err, ErrStorageQuotaExceeded) {
+		t.Fatalf("zero-budget ingest err = %v, want ErrStorageQuotaExceeded", err)
+	}
+	if !strings.Contains(err.Error(), "ingest spool") {
+		t.Fatalf("zero-budget ingest err = %v, want rejection while spooling rather than at replay", err)
+	}
+	digests, err := store.LoadVectorDigests(b.ID)
+	if err != nil || len(digests) != 0 {
+		t.Fatalf("zero-budget ingest wrote %d WAL records (err=%v), want none", len(digests), err)
+	}
+	assertNoIngestSpoolFiles(t, store)
+}
+
+func TestIngestSpoolReservesSharedQuotaAndReleasesOnCleanup(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStoreWithQuota(dir, time.Hour, 5<<10)
+	if err != nil {
+		t.Fatalf("NewStoreWithQuota: %v", err)
+	}
+	base := store.UsedStorageBytes()
+	rec := VectorCheckpoint{Digest: "d1", Embedding: strings.Repeat("A", 3<<10)}
+
+	first, err := newIngestSpool(store)
+	if err != nil {
+		t.Fatalf("newIngestSpool(first): %v", err)
+	}
+	if err := first.append(rec); err != nil {
+		t.Fatalf("first.append: %v", err)
+	}
+	if got := store.UsedStorageBytes(); got <= base {
+		t.Fatalf("spooled record did not reserve quota: base=%d used=%d", base, got)
+	}
+
+	// A concurrent ingest for another batch must see the reserved bytes and be
+	// rejected during spooling instead of overcommitting the shared quota.
+	second, err := newIngestSpool(store)
+	if err != nil {
+		first.cleanup()
+		t.Fatalf("newIngestSpool(second): %v", err)
+	}
+	if err := second.append(rec); !errors.Is(err, ErrStorageQuotaExceeded) {
+		first.cleanup()
+		second.cleanup()
+		t.Fatalf("second.append err = %v, want ErrStorageQuotaExceeded", err)
+	}
+	second.cleanup()
+	first.cleanup()
+	if got := store.UsedStorageBytes(); got != base {
+		t.Fatalf("UsedStorageBytes after spool cleanup = %d, want %d", got, base)
+	}
+	assertNoIngestSpoolFiles(t, store)
+}
+
+func TestLocalCheckpointSerializesWithBatchLock(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	// LocalWorkerEnabled permits ExecutionLocal batches; Start is not called so
+	// the test drives the drain directly under a held batch lock.
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: true}, store, emb, nil, nil, func() int { return 4 }, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	b := mustUploadAndCreate(t, mgr, "local-lock.jsonl",
+		`{"custom_id":"c1","method":"POST","url":"/v1/embeddings","body":{"input":"lock-one"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionLocal})
+	parsed, err := mgr.parseStoredInput(b.InputFileID)
+	if err != nil {
+		t.Fatalf("parseStoredInput: %v", err)
+	}
+
+	// Hold the per-batch lock as IngestVectors does across its WAL baseline and
+	// rollback; a local checkpoint append must wait instead of racing it.
+	unlock, err := mgr.lockBatch(context.Background(), b.ID)
+	if err != nil {
+		t.Fatalf("lockBatch: %v", err)
+	}
+	done := make(chan bool, 1)
+	go func() { done <- mgr.drainMissingChunks(b.ID, parsed, map[string]struct{}{}) }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for emb.callCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if emb.callCount() == 0 {
+		unlock()
+		t.Fatal("embedder was never called")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if digests, err := store.LoadVectorDigests(b.ID); err != nil || len(digests) != 0 {
+		unlock()
+		t.Fatalf("local checkpoint appended while batch lock held: %d records (err=%v)", len(digests), err)
+	}
+	unlock()
+
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("drainMissingChunks returned false")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("drainMissingChunks did not finish after lock release")
+	}
+	if digests, err := store.LoadVectorDigests(b.ID); err != nil || len(digests) == 0 {
+		t.Fatalf("local checkpoint missing after lock release: %d records (err=%v)", len(digests), err)
+	}
+}
+
+func TestLocalCheckpointStopsWhenBatchCancelling(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: true}, store, emb, nil, nil, func() int { return 4 }, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	b := mustUploadAndCreate(t, mgr, "local-cancel.jsonl",
+		`{"custom_id":"c1","method":"POST","url":"/v1/embeddings","body":{"input":"cancel-one"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionLocal})
+	parsed, err := mgr.parseStoredInput(b.InputFileID)
+	if err != nil {
+		t.Fatalf("parseStoredInput: %v", err)
+	}
+
+	unlock, err := mgr.lockBatch(context.Background(), b.ID)
+	if err != nil {
+		t.Fatalf("lockBatch: %v", err)
+	}
+	done := make(chan bool, 1)
+	go func() { done <- mgr.drainMissingChunks(b.ID, parsed, map[string]struct{}{}) }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for emb.callCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if emb.callCount() == 0 {
+		unlock()
+		t.Fatal("embedder was never called")
+	}
+	if _, err := store.UpdateBatch(b.ID, func(cur *Job) error {
+		cur.Status = StatusCancelling
+		return nil
+	}); err != nil {
+		unlock()
+		t.Fatalf("mark batch cancelling: %v", err)
+	}
+	unlock()
+
+	select {
+	case ok := <-done:
+		if ok {
+			t.Fatal("drainMissingChunks succeeded after batch moved to cancelling")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("drainMissingChunks did not stop after cancellation")
+	}
+	if digests, err := store.LoadVectorDigests(b.ID); err != nil || len(digests) != 0 {
+		t.Fatalf("cancelling batch wrote %d WAL records (err=%v), want none", len(digests), err)
+	}
+	cur, err := store.GetBatch(b.ID)
+	if err != nil || cur.Status != StatusCancelled {
+		t.Fatalf("batch status = %v (err=%v), want cancelled", cur.Status, err)
+	}
+}
+
+func TestIngestSpoolStripsBase64NewlinesBeforeReservation(t *testing.T) {
+	store := mustNewTestStore(t, t.TempDir(), time.Now())
+	emb := newDeterministicEmbedder()
+	digest := fmt.Sprintf("%064x", 1)
+	wrapped := embed.EncodeEmbedding(emb.vectorFor("newline-item"), embed.EncodingFormatBase64) +
+		"\r\n" + strings.Repeat("\n", 5998)
+
+	var payload bytes.Buffer
+	if err := json.NewEncoder(&payload).Encode(IngestLine{Type: MissRecordMiss, Digest: digest, Embedding: wrapped}); err != nil {
+		t.Fatalf("encode ingest line: %v", err)
+	}
+	spool, err := newIngestSpool(store)
+	if err != nil {
+		t.Fatalf("newIngestSpool: %v", err)
+	}
+	defer spool.cleanup()
+	if _, err := decodeIngestToSpool(bytes.NewReader(payload.Bytes()), map[string]string{digest: "newline-item"}, spool); err != nil {
+		t.Fatalf("decodeIngestToSpool: %v", err)
+	}
+	if spool.n != 1 {
+		t.Fatalf("spooled records = %d, want 1", spool.n)
+	}
+	dec, err := spool.rewind()
+	if err != nil {
+		t.Fatalf("rewind spool: %v", err)
+	}
+	info, err := os.Stat(spool.f.Name())
+	if err != nil {
+		t.Fatalf("stat spool: %v", err)
+	}
+	if info.Size() > spool.reserved {
+		t.Fatalf("spool file %d bytes exceeds %d-byte quota reservation", info.Size(), spool.reserved)
+	}
+	var got VectorCheckpoint
+	if err := dec.Decode(&got); err != nil {
+		t.Fatalf("decode spooled record: %v", err)
+	}
+	if strings.ContainsAny(got.Embedding, "\r\n") {
+		t.Fatal("spooled embedding still contains CR/LF")
+	}
+	if _, err := DecodeBase64Vector(got.Embedding); err != nil {
+		t.Fatalf("spooled embedding no longer decodes: %v", err)
+	}
+}
+
+func TestManagerIngestRejectsConflictingDuplicateDigest(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	b := mustUploadAndCreate(t, mgr, "dup-conflict.jsonl",
+		`{"custom_id":"d0","method":"POST","url":"/v1/embeddings","body":{"input":"dup-item-0"}}`+"\n"+
+			`{"custom_id":"d1","method":"POST","url":"/v1/embeddings","body":{"input":"dup-item-1"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionExternal})
+	canaries, misses := readExportedMisses(t, mgr, b.ID)
+	if len(misses) != 2 {
+		t.Fatalf("misses = %d, want 2", len(misses))
+	}
+
+	baseUsed := store.UsedStorageBytes()
+	payload := buildIngestPayload(emb, canaries, misses, false)
+	// Append a conflicting second vector for misses[0].Digest instead of an identical duplicate.
+	var conflict bytes.Buffer
+	err := json.NewEncoder(&conflict).Encode(IngestLine{
+		Type:      MissRecordMiss,
+		Digest:    misses[0].Digest,
+		Embedding: embed.EncodeEmbedding(emb.vectorFor("different-vector-for-same-digest"), embed.EncodingFormatBase64),
+	})
+	if err != nil {
+		t.Fatalf("encode conflicting duplicate line: %v", err)
+	}
+	payload.Write(conflict.Bytes())
+
+	_, err = mgr.IngestVectors(context.Background(), b.ID, payload)
+	if !errors.Is(err, ErrInvalidBatchFile) {
+		t.Fatalf("conflicting duplicate ingest err = %v, want ErrInvalidBatchFile", err)
+	}
+	if !strings.Contains(err.Error(), "conflicting duplicate") {
+		t.Fatalf("conflicting duplicate ingest err = %v, want conflicting duplicate message", err)
+	}
+	digests, err := store.LoadVectorDigests(b.ID)
+	if err != nil || len(digests) != 0 {
+		t.Fatalf("conflicting duplicate ingest wrote %d WAL records (err=%v), want none", len(digests), err)
+	}
+	if got := store.UsedStorageBytes(); got != baseUsed {
+		t.Fatalf("UsedStorageBytes after rejected ingest = %d, want %d", got, baseUsed)
+	}
+	assertNoIngestSpoolFiles(t, store)
+}
+
 func TestManagerLazyWALMaterializationAcrossWindowsWithoutCache(t *testing.T) {
 	dir := t.TempDir()
 	store := mustNewTestStore(t, dir, time.Now())
 	emb := newDeterministicEmbedder()
-	// Nil cache forces MaterializeOutputBatched to resolve all 150 vectors lazily
-	// from the WAL across multiple <=128-digest windows without retaining a full vector map.
+	// Nil cache forces MaterializeOutputBatched to resolve all vectors lazily from
+	// the WAL across multiple <=128-digest windows without retaining a full map.
 	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, nil, nil, func() int { return 8 }, nil, MetricsHooks{})
 	defer func() { _ = mgr.Close() }()
 
 	var input strings.Builder
-	const totalLines = 150
+	const totalLines = 300
 	for i := range totalLines {
 		fmt.Fprintf(&input, `{"custom_id":"w%d","method":"POST","url":"/v1/embeddings","body":{"input":"lazy-item-%d","dimensions":512,"encoding_format":"base64"}}`+"\n", i, i)
 	}
@@ -435,13 +1015,14 @@ func TestManagerLazyWALMaterializationAcrossWindowsWithoutCache(t *testing.T) {
 		t.Fatalf("misses = %d, want %d", len(misses), totalLines)
 	}
 
-	// Partial chunk 1 (75 misses) -> stays in_progress without loading prior vectors.
-	s1, err := mgr.IngestVectors(context.Background(), b.ID, buildIngestPayload(emb, canaries, misses[:75], false))
-	if err != nil || s1.Status != StatusInProgress || s1.RemainingMisses != 75 {
+	// Partial chunk 1 (150 misses, more than one replay window) -> stays
+	// in_progress without loading prior vectors.
+	s1, err := mgr.IngestVectors(context.Background(), b.ID, buildIngestPayload(emb, canaries, misses[:150], false))
+	if err != nil || s1.Status != StatusInProgress || s1.RemainingMisses != 150 {
 		t.Fatalf("partial ingest 1 err=%v summary=%+v", err, s1)
 	}
-	// Partial chunk 2 (remaining 75 misses) -> completes via batched lazy WAL reader.
-	s2, err := mgr.IngestVectors(context.Background(), b.ID, buildIngestPayload(emb, canaries, misses[75:], false))
+	// Partial chunk 2 (remaining 150 misses) -> completes via batched lazy WAL reader.
+	s2, err := mgr.IngestVectors(context.Background(), b.ID, buildIngestPayload(emb, canaries, misses[150:], false))
 	if err != nil || s2.Status != StatusCompleted || s2.RemainingMisses != 0 || s2.OutputFileID == "" {
 		t.Fatalf("final ingest err=%v summary=%+v", err, s2)
 	}
@@ -450,7 +1031,7 @@ func TestManagerLazyWALMaterializationAcrossWindowsWithoutCache(t *testing.T) {
 	if len(records) != totalLines {
 		t.Fatalf("output records = %d, want %d", len(records), totalLines)
 	}
-	assertBoundaryOutputRecords(t, emb, records, []int{0, 127, 128, totalLines - 1})
+	assertBoundaryOutputRecords(t, emb, records, []int{0, ingestWindowSize - 1, ingestWindowSize, 149, 150, totalLines - 1})
 }
 
 func assertBoundaryOutputRecords(t *testing.T, emb *deterministicEmbedder, records []outputRecord, indices []int) {
@@ -515,4 +1096,738 @@ func (e *evictingTestEmbedder) Embed(ctx context.Context, texts []string) ([][]f
 		e.onEmbed()
 	}
 	return vecs, err
+}
+
+func nonCanonicalBase64Variant(t *testing.T, b64 string) string {
+	t.Helper()
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	if !strings.HasSuffix(b64, "==") {
+		t.Fatalf("expected base64 padded with ==: %q", b64)
+	}
+	idx := strings.LastIndexAny(b64, alphabet)
+	if idx < 0 {
+		t.Fatalf("no base64 data char in %q", b64)
+	}
+	pos := strings.IndexByte(alphabet, b64[idx])
+	return b64[:idx] + string(alphabet[(pos+1)%64]) + b64[idx+1:]
+}
+
+func corruptGzipDeflateStream() []byte {
+	return []byte{0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff}
+}
+
+func TestIngestScanClassifiesCorruptDeflateAsInvalidBatchFile(t *testing.T) {
+	store := mustNewTestStore(t, t.TempDir(), time.Now())
+	spool, err := newIngestSpool(store)
+	if err != nil {
+		t.Fatalf("newIngestSpool: %v", err)
+	}
+	defer spool.cleanup()
+
+	gz, err := gzip.NewReader(bytes.NewReader(corruptGzipDeflateStream()))
+	if err != nil {
+		t.Fatalf("gzip.NewReader on valid header: %v", err)
+	}
+	defer func() { _ = gz.Close() }()
+	_, err = decodeIngestToSpool(gz, map[string]string{}, spool)
+	if !errors.Is(err, ErrInvalidBatchFile) {
+		t.Fatalf("corrupt deflate ingest err = %v, want ErrInvalidBatchFile", err)
+	}
+	if !strings.Contains(err.Error(), "corrupt compressed stream") {
+		t.Fatalf("corrupt deflate ingest err = %v, want corrupt compressed stream", err)
+	}
+}
+
+func TestManagerIngestRejectsConflictingDuplicateCanary(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	b := mustUploadAndCreate(t, mgr, "canary-conflict.jsonl",
+		`{"custom_id":"c0","method":"POST","url":"/v1/embeddings","body":{"input":"canary-conflict-item"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionExternal})
+	canaries, misses := readExportedMisses(t, mgr, b.ID)
+	if len(canaries) == 0 {
+		t.Fatal("expected exported canaries")
+	}
+	baseUsed := store.UsedStorageBytes()
+
+	payload := buildIngestPayload(emb, canaries, misses, false)
+	var conflict bytes.Buffer
+	if err := json.NewEncoder(&conflict).Encode(IngestLine{
+		Type:      MissRecordCanary,
+		Digest:    canaries[0].Digest,
+		Embedding: embed.EncodeEmbedding(emb.vectorFor("conflicting-canary-vector"), embed.EncodingFormatBase64),
+	}); err != nil {
+		t.Fatalf("encode conflicting canary: %v", err)
+	}
+	payload.Write(conflict.Bytes())
+
+	_, err := mgr.IngestVectors(context.Background(), b.ID, payload)
+	if !errors.Is(err, ErrInvalidBatchFile) {
+		t.Fatalf("conflicting canary ingest err = %v, want ErrInvalidBatchFile", err)
+	}
+	if !strings.Contains(err.Error(), "conflicting duplicate canary") {
+		t.Fatalf("conflicting canary ingest err = %v, want conflicting duplicate canary", err)
+	}
+	digests, err := store.LoadVectorDigests(b.ID)
+	if err != nil || len(digests) != 0 {
+		t.Fatalf("conflicting canary wrote %d WAL records (err=%v), want none", len(digests), err)
+	}
+	if got := store.UsedStorageBytes(); got != baseUsed {
+		t.Fatalf("UsedStorageBytes after rejected canary ingest = %d, want %d", got, baseUsed)
+	}
+	assertNoIngestSpoolFiles(t, store)
+}
+
+//nolint:gocyclo // end-to-end regression exercises chunk retry, dedup, and conflict paths.
+func TestManagerIngestCrossChunkRetryDedupAndConflict(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	b := mustUploadAndCreate(t, mgr, "cross-chunk.jsonl",
+		`{"custom_id":"x0","method":"POST","url":"/v1/embeddings","body":{"input":"cross-chunk-0"}}`+"\n"+
+			`{"custom_id":"x1","method":"POST","url":"/v1/embeddings","body":{"input":"cross-chunk-1"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionExternal})
+	canaries, misses := readExportedMisses(t, mgr, b.ID)
+	if len(misses) != 2 {
+		t.Fatalf("misses = %d, want 2", len(misses))
+	}
+
+	firstChunk := buildIngestPayload(emb, canaries, misses[:1], false)
+	if s1, err := mgr.IngestVectors(context.Background(), b.ID, firstChunk); err != nil || s1.Status != StatusInProgress {
+		t.Fatalf("chunk 1 err=%v summary=%+v", err, s1)
+	}
+	walSize1, err := store.VectorWALSize(b.ID)
+	if err != nil || walSize1 <= 0 {
+		t.Fatalf("VectorWALSize after chunk 1 = %d (err=%v)", walSize1, err)
+	}
+
+	// Retrying the identical chunk must succeed without appending duplicate WAL bytes.
+	retrySummary, err := mgr.IngestVectors(context.Background(), b.ID, buildIngestPayload(emb, canaries, misses[:1], false))
+	if err != nil || retrySummary.Status != StatusInProgress {
+		t.Fatalf("retry chunk 1 err=%v summary=%+v", err, retrySummary)
+	}
+	walSize2, err := store.VectorWALSize(b.ID)
+	if err != nil || walSize2 != walSize1 {
+		t.Fatalf("VectorWALSize after retry = %d (err=%v), want unchanged %d", walSize2, err, walSize1)
+	}
+
+	// A later chunk with a conflicting vector for an earlier digest must leave
+	// the existing WAL untouched.
+	beforeConflictUsed := store.UsedStorageBytes()
+	conflictPayload := buildIngestPayload(emb, canaries, misses[1:], false)
+	var conflict bytes.Buffer
+	if err := json.NewEncoder(&conflict).Encode(IngestLine{
+		Type:      MissRecordMiss,
+		Digest:    misses[0].Digest,
+		Embedding: embed.EncodeEmbedding(emb.vectorFor("conflicting-cross-chunk-vector"), embed.EncodingFormatBase64),
+	}); err != nil {
+		t.Fatalf("encode conflicting cross-chunk line: %v", err)
+	}
+	conflictPayload.Write(conflict.Bytes())
+
+	_, err = mgr.IngestVectors(context.Background(), b.ID, conflictPayload)
+	if !errors.Is(err, ErrInvalidBatchFile) {
+		t.Fatalf("cross-chunk conflict err = %v, want ErrInvalidBatchFile", err)
+	}
+	if !strings.Contains(err.Error(), "conflicting duplicate embedding for digest") {
+		t.Fatalf("cross-chunk conflict err = %v, want conflicting duplicate message", err)
+	}
+	walSizeAfterConflict, err := store.VectorWALSize(b.ID)
+	if err != nil || walSizeAfterConflict != walSize1 {
+		t.Fatalf("VectorWALSize after conflict = %d (err=%v), want %d", walSizeAfterConflict, err, walSize1)
+	}
+	digests, err := store.LoadVectorDigests(b.ID)
+	if err != nil || len(digests) != 1 {
+		t.Fatalf("WAL digests after conflict = %d (err=%v), want 1", len(digests), err)
+	}
+	if _, ok := digests[misses[0].Digest]; !ok {
+		t.Fatalf("baseline digest %s missing after conflict", misses[0].Digest)
+	}
+	if got := store.UsedStorageBytes(); got != beforeConflictUsed {
+		t.Fatalf("UsedStorageBytes after conflict = %d, want %d", got, beforeConflictUsed)
+	}
+	assertNoIngestSpoolFiles(t, store)
+}
+
+//nolint:gocyclo // regression exercises flush-before-conflict and rollback accounting paths.
+func TestIngestReplayCrossChunkConflictRollsBackEarlierWindow(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	batchID, err := GenerateID(batchIDPrefix)
+	if err != nil {
+		t.Fatalf("GenerateID: %v", err)
+	}
+	if err := store.SaveBatch(&Job{
+		ID: batchID, Object: ObjectBatch, Endpoint: EndpointEmbeddings,
+		CompletionWindow: DefaultCompletionWindow, Status: StatusInProgress,
+		CreatedAt: store.now().Unix(), ExpiresAt: store.now().Add(time.Hour).Unix(),
+	}); err != nil {
+		t.Fatalf("SaveBatch: %v", err)
+	}
+	baselineDigest := fmt.Sprintf("%064x", 999999)
+	baselineVec := emb.vectorFor("baseline-item")
+	if err := store.AppendVectors(batchID, []VectorCheckpoint{{
+		Digest:    baselineDigest,
+		Embedding: embed.EncodeEmbedding(baselineVec, embed.EncodingFormatBase64),
+	}}); err != nil {
+		t.Fatalf("seed AppendVectors: %v", err)
+	}
+	baselineSize, err := store.VectorWALSize(batchID)
+	if err != nil || baselineSize <= 0 {
+		t.Fatalf("VectorWALSize baseline = %d (err=%v)", baselineSize, err)
+	}
+	baselineUsed := store.UsedStorageBytes()
+	spool, err := newIngestSpool(store)
+	if err != nil {
+		t.Fatalf("newIngestSpool: %v", err)
+	}
+	defer spool.cleanup()
+	for i := range ingestWindowSize {
+		digest := fmt.Sprintf("%064x", i+1)
+		rec := VectorCheckpoint{
+			Digest:    digest,
+			Embedding: embed.EncodeEmbedding(emb.vectorFor(fmt.Sprintf("new-item-%d", i)), embed.EncodingFormatBase64),
+		}
+		if err := spool.append(rec); err != nil {
+			t.Fatalf("spool append %d: %v", i, err)
+		}
+	}
+	conflictRec := VectorCheckpoint{
+		Digest:    baselineDigest,
+		Embedding: embed.EncodeEmbedding(emb.vectorFor("conflicting-baseline-item"), embed.EncodingFormatBase64),
+	}
+	if err := spool.append(conflictRec); err != nil {
+		t.Fatalf("spool append conflict: %v", err)
+	}
+
+	err = mgr.replayIngestSpool(context.Background(), batchID, map[string]string{}, spool, store.AppendVectors)
+	if !errors.Is(err, ErrInvalidBatchFile) {
+		t.Fatalf("replay err = %v, want ErrInvalidBatchFile", err)
+	}
+	if !strings.Contains(err.Error(), "conflicting duplicate embedding for digest") {
+		t.Fatalf("replay err = %v, want conflicting duplicate message", err)
+	}
+	afterSize, err := store.VectorWALSize(batchID)
+	if err != nil || afterSize != baselineSize {
+		t.Fatalf("VectorWALSize after conflict = %d (err=%v), want rolled back to %d", afterSize, err, baselineSize)
+	}
+	digests, err := store.LoadVectorDigests(batchID)
+	if err != nil || len(digests) != 1 {
+		t.Fatalf("WAL digests after conflict = %d (err=%v), want 1", len(digests), err)
+	}
+	if _, ok := digests[baselineDigest]; !ok {
+		t.Fatalf("baseline digest %s missing after rollback", baselineDigest)
+	}
+	if got, want := store.UsedStorageBytes(), baselineUsed+spool.reserved; got != want {
+		t.Fatalf("UsedStorageBytes after rollback = %d, want %d", got, want)
+	}
+	spool.cleanup()
+	if got := store.UsedStorageBytes(); got != baselineUsed {
+		t.Fatalf("UsedStorageBytes after spool cleanup = %d, want %d", got, baselineUsed)
+	}
+	reader, err := store.OpenVectorWALReader(batchID)
+	if err != nil {
+		t.Fatalf("OpenVectorWALReader: %v", err)
+	}
+	defer func() { _ = reader.Close() }()
+	gotVec, ok := reader.Get(baselineDigest)
+	if !ok || !slices.Equal(gotVec, baselineVec) {
+		t.Fatalf("baseline vector changed after rollback (ok=%v)", ok)
+	}
+}
+
+//nolint:gocyclo // table-driven terminal-state regression checks multiple fields per status.
+func TestTerminalBatchesIgnoreLateCancelAndFailure(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Unix(1700000000, 0)
+	store := mustNewTestStore(t, dir, now)
+	emb := newDeterministicEmbedder()
+	events := []string{}
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m"}, store, emb, nil, nil, nil, nil, MetricsHooks{
+		OnJobState: func(status string) { events = append(events, status) },
+	})
+	defer func() { _ = mgr.Close() }()
+
+	for _, terminal := range []Status{StatusCompleted, StatusExpired} {
+		t.Run(string(terminal), func(t *testing.T) {
+			batchID, err := GenerateID(batchIDPrefix)
+			if err != nil {
+				t.Fatalf("GenerateID: %v", err)
+			}
+			if err := store.SaveBatch(&Job{
+				ID: batchID, Object: ObjectBatch, Endpoint: EndpointEmbeddings,
+				CompletionWindow: DefaultCompletionWindow, Status: StatusInProgress,
+				CreatedAt: now.Unix(), ExpiresAt: now.Add(time.Hour).Unix(),
+			}); err != nil {
+				t.Fatalf("SaveBatch: %v", err)
+			}
+			vec := emb.vectorFor("terminal-wal")
+			if err := store.AppendVectors(batchID, []VectorCheckpoint{{
+				Digest:    "terminal-digest",
+				Embedding: embed.EncodeEmbedding(vec, embed.EncodingFormatBase64),
+			}}); err != nil {
+				t.Fatalf("AppendVectors: %v", err)
+			}
+			if _, err := store.UpdateBatch(batchID, func(j *Job) error {
+				j.Status = terminal
+				if terminal == StatusCompleted {
+					j.CompletedAt = now.Unix() - 5
+				} else {
+					j.ExpiredAt = now.Unix() - 5
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("mark terminal: %v", err)
+			}
+			before, err := store.GetBatch(batchID)
+			if err != nil {
+				t.Fatalf("GetBatch before: %v", err)
+			}
+			walSizeBefore, err := store.VectorWALSize(batchID)
+			if err != nil {
+				t.Fatalf("VectorWALSize before: %v", err)
+			}
+			usedBefore := store.UsedStorageBytes()
+			eventsBefore := len(events)
+
+			mgr.finalizeCancelled(batchID)
+			mgr.failBatch(batchID, "late_error", "late failure")
+
+			after, err := store.GetBatch(batchID)
+			if err != nil {
+				t.Fatalf("GetBatch after: %v", err)
+			}
+			if after.Status != terminal || after.Status != before.Status {
+				t.Fatalf("status = %s, want unchanged %s", after.Status, terminal)
+			}
+			if after.CancelledAt != before.CancelledAt || after.FailedAt != before.FailedAt ||
+				after.CompletedAt != before.CompletedAt || after.ExpiredAt != before.ExpiredAt {
+				t.Fatalf("terminal timestamps mutated: before=%+v after=%+v", before, after)
+			}
+			if after.Errors != nil {
+				t.Fatalf("late failure attached errors: %+v", after.Errors)
+			}
+			walSizeAfter, err := store.VectorWALSize(batchID)
+			if err != nil || walSizeAfter != walSizeBefore {
+				t.Fatalf("WAL size after = %d (err=%v), want unchanged %d", walSizeAfter, err, walSizeBefore)
+			}
+			digests, err := store.LoadVectorDigests(batchID)
+			if err != nil || len(digests) != 1 {
+				t.Fatalf("WAL digests after = %d (err=%v), want 1", len(digests), err)
+			}
+			if got := store.UsedStorageBytes(); got != usedBefore {
+				t.Fatalf("UsedStorageBytes after = %d, want %d", got, usedBefore)
+			}
+			if len(events) != eventsBefore {
+				t.Fatalf("job state metrics fired for terminal batch: %v", events)
+			}
+		})
+	}
+}
+
+func TestManagerIngestAcceptsNonCanonicalBase64Duplicate(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	b := mustUploadAndCreate(t, mgr, "noncanonical.jsonl",
+		`{"custom_id":"n0","method":"POST","url":"/v1/embeddings","body":{"input":"noncanonical-item"}}`+"\n"+
+			`{"custom_id":"n1","method":"POST","url":"/v1/embeddings","body":{"input":"noncanonical-other"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionExternal})
+	canaries, misses := readExportedMisses(t, mgr, b.ID)
+	if len(misses) != 2 {
+		t.Fatalf("misses = %d, want 2", len(misses))
+	}
+
+	canonical := embed.EncodeEmbedding(emb.vectorFor(misses[0].Text), embed.EncodingFormatBase64)
+	nonCanonical := nonCanonicalBase64Variant(t, canonical)
+
+	payload := buildIngestPayload(emb, canaries, misses[:1], false)
+	var dupLine bytes.Buffer
+	if err := json.NewEncoder(&dupLine).Encode(IngestLine{
+		Type:      MissRecordMiss,
+		Digest:    misses[0].Digest,
+		Embedding: nonCanonical,
+	}); err != nil {
+		t.Fatalf("encode non-canonical duplicate: %v", err)
+	}
+	payload.Write(dupLine.Bytes())
+
+	summary, err := mgr.IngestVectors(context.Background(), b.ID, payload)
+	if err != nil || summary.Status != StatusInProgress || summary.RemainingMisses != 1 || !summary.Parity.Passed {
+		t.Fatalf("non-canonical duplicate ingest err=%v summary=%+v", err, summary)
+	}
+	digests, err := store.LoadVectorDigests(b.ID)
+	if err != nil || len(digests) != 1 {
+		t.Fatalf("WAL digests = %d (err=%v), want 1", len(digests), err)
+	}
+	if _, ok := digests[misses[0].Digest]; !ok {
+		t.Fatalf("WAL missing digest %s", misses[0].Digest)
+	}
+	assertNoIngestSpoolFiles(t, store)
+}
+
+func TestDecodeIngestToSpoolIgnoresUnknownCanaries(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	spool, err := newIngestSpool(store)
+	if err != nil {
+		t.Fatalf("newIngestSpool: %v", err)
+	}
+	defer spool.cleanup()
+
+	emb := newDeterministicEmbedder()
+	canaries := CanaryTexts()
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	// Conflicting embeddings for an unknown canary digest must be ignored before
+	// seenCanaries is populated so unknown canaries cannot retain unbounded RAM.
+	for _, seed := range []string{"unknown-canary-a", "unknown-canary-b"} {
+		if err := enc.Encode(IngestLine{
+			Type:      MissRecordCanary,
+			Digest:    "unknown-canary-digest",
+			Embedding: embed.EncodeEmbedding(emb.vectorFor(seed), embed.EncodingFormatBase64),
+		}); err != nil {
+			t.Fatalf("encode unknown canary: %v", err)
+		}
+	}
+	for _, c := range canaries {
+		if err := enc.Encode(IngestLine{
+			Type:      MissRecordCanary,
+			Digest:    c.Digest,
+			Embedding: embed.EncodeEmbedding(emb.vectorFor(c.Text), embed.EncodingFormatBase64),
+		}); err != nil {
+			t.Fatalf("encode canary: %v", err)
+		}
+	}
+
+	got, err := decodeIngestToSpool(&buf, map[string]string{}, spool)
+	if err != nil {
+		t.Fatalf("decodeIngestToSpool: %v", err)
+	}
+	if len(got) != len(canaries) {
+		t.Fatalf("canaries = %d, want %d", len(got), len(canaries))
+	}
+	if _, found := got["unknown-canary-digest"]; found {
+		t.Fatalf("unexpected unknown canary retained in result map")
+	}
+}
+
+type tightQuotaRetryFixture struct {
+	store             *Store
+	emb               *deterministicEmbedder
+	mgr               *Manager
+	batchID           string
+	canaries          []MissLine
+	misses            []MissLine
+	walSizeAfterFirst int64
+	recEst            int64
+}
+
+func newTightQuotaRetryFixture(t *testing.T) *tightQuotaRetryFixture {
+	t.Helper()
+	dir := t.TempDir()
+	store, err := NewStoreWithQuota(dir, time.Hour, 1<<20)
+	if err != nil {
+		t.Fatalf("NewStoreWithQuota: %v", err)
+	}
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	b := mustUploadAndCreate(t, mgr, "retry-quota.jsonl",
+		`{"custom_id":"r0","method":"POST","url":"/v1/embeddings","body":{"input":"retry-quota-0"}}`+"\n"+
+			`{"custom_id":"r1","method":"POST","url":"/v1/embeddings","body":{"input":"retry-quota-1"}}`+"\n"+
+			`{"custom_id":"r2","method":"POST","url":"/v1/embeddings","body":{"input":"retry-quota-2"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionExternal})
+	canaries, misses := readExportedMisses(t, mgr, b.ID)
+	if len(misses) != 3 {
+		t.Fatalf("misses = %d, want 3", len(misses))
+	}
+	if _, err := mgr.IngestVectors(context.Background(), b.ID, buildIngestPayload(emb, canaries, misses[:1], false)); err != nil {
+		t.Fatalf("first ingest: %v", err)
+	}
+	walSize, err := store.VectorWALSize(b.ID)
+	if err != nil {
+		t.Fatalf("VectorWALSize: %v", err)
+	}
+	recEst := vectorWALRecordSize(VectorCheckpoint{
+		Digest:    misses[0].Digest,
+		Embedding: embed.EncodeEmbedding(emb.vectorFor(misses[0].Text), embed.EncodingFormatBase64),
+	})
+	return &tightQuotaRetryFixture{
+		store:             store,
+		emb:               emb,
+		mgr:               mgr,
+		batchID:           b.ID,
+		canaries:          canaries,
+		misses:            misses,
+		walSizeAfterFirst: walSize,
+		recEst:            recEst,
+	}
+}
+
+func (f *tightQuotaRetryFixture) setRemainingQuota(extra int64) {
+	f.store.mu.Lock()
+	f.store.maxStorageBytes = f.store.usedBytes + extra
+	f.store.mu.Unlock()
+}
+
+func TestManagerIngestRetryUnderTightQuota(t *testing.T) {
+	fx := newTightQuotaRetryFixture(t)
+	// Room for spooling 1 record (+128B), strictly less than recEst left after spool.
+	fx.setRemainingQuota(fx.recEst + 128)
+
+	summary, err := fx.mgr.IngestVectors(context.Background(), fx.batchID, buildIngestPayload(fx.emb, fx.canaries, fx.misses[:1], false))
+	if err != nil || summary.Status != StatusInProgress || summary.RemainingMisses != 2 {
+		t.Fatalf("identical retry under tight quota err=%v summary=%+v", err, summary)
+	}
+	if gotSize, err := fx.store.VectorWALSize(fx.batchID); err != nil || gotSize != fx.walSizeAfterFirst {
+		t.Fatalf("WAL size after identical retry = %d (err=%v), want %d", gotSize, err, fx.walSizeAfterFirst)
+	}
+
+	// Conflicting retry under the exact same tight quota must fail as ErrInvalidBatchFile.
+	conflictEmb := newDeterministicEmbedder()
+	conflictEmb.scale = 1.5
+	conflictPayload := buildIngestPayload(fx.emb, fx.canaries, nil, false)
+	if err := json.NewEncoder(conflictPayload).Encode(IngestLine{
+		Type:      MissRecordMiss,
+		Digest:    fx.misses[0].Digest,
+		Embedding: embed.EncodeEmbedding(conflictEmb.vectorFor("conflict-other"), embed.EncodingFormatBase64),
+	}); err != nil {
+		t.Fatalf("encode conflicting retry: %v", err)
+	}
+	if _, err := fx.mgr.IngestVectors(context.Background(), fx.batchID, conflictPayload); !errors.Is(err, ErrInvalidBatchFile) {
+		t.Fatalf("conflicting retry under tight quota err = %v, want ErrInvalidBatchFile", err)
+	}
+	assertNoIngestSpoolFiles(t, fx.store)
+}
+
+func TestManagerIngestPartialRetryUnderDeltaQuota(t *testing.T) {
+	fx := newTightQuotaRetryFixture(t)
+	// Allow spooling 2 records + appending 1 new record, strictly less than 2*recEst free after spool.
+	fx.setRemainingQuota(3*fx.recEst + 64)
+
+	summary, err := fx.mgr.IngestVectors(context.Background(), fx.batchID, buildIngestPayload(fx.emb, fx.canaries, fx.misses[:2], false))
+	if err != nil || summary.Status != StatusInProgress || summary.RemainingMisses != 1 {
+		t.Fatalf("partial retry under delta quota err=%v summary=%+v", err, summary)
+	}
+	digests, err := fx.store.LoadVectorDigests(fx.batchID)
+	if err != nil || len(digests) != 2 {
+		t.Fatalf("WAL digests after partial retry = %d (err=%v), want 2", len(digests), err)
+	}
+	assertNoIngestSpoolFiles(t, fx.store)
+}
+
+func TestReplayIngestSpoolRollsBackOnContextCancel(t *testing.T) {
+	cases := []struct {
+		name  string
+		total int
+	}{
+		{name: "multi_window", total: ingestWindowSize + 5},
+		{name: "single_final_window", total: 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertCancelledReplayRollsBack(t, tc.total)
+		})
+	}
+}
+
+func assertCancelledReplayRollsBack(t *testing.T, total int) {
+	t.Helper()
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	// Nil cache explicitly verifies cancellation does not depend on cache writes.
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	var input strings.Builder
+	for i := range total {
+		fmt.Fprintf(&input, `{"custom_id":"c%d","method":"POST","url":"/v1/embeddings","body":{"input":"cancel-item-%d"}}`+"\n", i, i)
+	}
+	b := mustUploadAndCreate(t, mgr, "cancel-replay.jsonl", input.String(), &FDCreateOptions{ExecutionMode: ExecutionExternal})
+	parsed, err := mgr.parseStoredInput(b.InputFileID)
+	if err != nil {
+		t.Fatalf("parseStoredInput: %v", err)
+	}
+
+	spool, err := newIngestSpool(store)
+	if err != nil {
+		t.Fatalf("newIngestSpool: %v", err)
+	}
+	defer spool.cleanup()
+	for _, dig := range parsed.UniqueOrder {
+		if err := spool.append(VectorCheckpoint{
+			Digest:    dig,
+			Embedding: embed.EncodeEmbedding(emb.vectorFor(parsed.UniqueTexts[dig]), embed.EncodingFormatBase64),
+		}); err != nil {
+			t.Fatalf("spool.append: %v", err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	appendCalls := 0
+	err = mgr.replayIngestSpool(ctx, b.ID, parsed.UniqueTexts, spool, func(batchID string, records []VectorCheckpoint) error {
+		appendCalls++
+		if err := store.AppendVectors(batchID, records); err != nil {
+			return err
+		}
+		cancel()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("replayIngestSpool err = %v, want context.Canceled", err)
+	}
+	if appendCalls != 1 {
+		t.Fatalf("appendCalls = %d, want 1 (replay must stop after cancellation)", appendCalls)
+	}
+	walSize, err := store.VectorWALSize(b.ID)
+	if err != nil {
+		t.Fatalf("VectorWALSize: %v", err)
+	}
+	if walSize != 0 {
+		t.Fatalf("WAL size after cancelled replay = %d, want 0 (rolled back to baseline)", walSize)
+	}
+}
+
+func TestIngestVectorsDoesNotHoldBatchLockDuringUpload(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	b := mustUploadAndCreate(t, mgr, "slow-upload.jsonl",
+		`{"custom_id":"s0","method":"POST","url":"/v1/embeddings","body":{"input":"slow-upload-item"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionExternal})
+	canaries, misses := readExportedMisses(t, mgr, b.ID)
+	fullPayload := buildIngestPayload(emb, canaries, misses, false).Bytes()
+
+	pr, pw := io.Pipe()
+	defer func() { _ = pr.Close() }()
+	readStarted := make(chan struct{})
+	var once sync.Once
+	signalingReader := readerFunc(func(p []byte) (int, error) {
+		once.Do(func() { close(readStarted) })
+		return pr.Read(p)
+	})
+
+	type ingestResult struct {
+		summary *IngestSummary
+		err     error
+	}
+	resCh := make(chan ingestResult, 1)
+	go func() {
+		s, err := mgr.IngestVectors(context.Background(), b.ID, signalingReader)
+		resCh <- ingestResult{summary: s, err: err}
+	}()
+
+	<-readStarted
+	// Per-batch lock must remain free while IngestVectors is blocked reading r.
+	lockCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	unlock, err := mgr.lockBatch(lockCtx, b.ID)
+	if err != nil {
+		_ = pw.Close()
+		t.Fatalf("lockBatch blocked during upload decode: %v", err)
+	}
+	unlock()
+
+	if _, err := pw.Write(fullPayload); err != nil {
+		t.Fatalf("pipe write: %v", err)
+	}
+	_ = pw.Close()
+
+	res := <-resCh
+	if res.err != nil || res.summary == nil || res.summary.Status != StatusCompleted {
+		t.Fatalf("IngestVectors after unblocked upload err=%v summary=%+v", res.err, res.summary)
+	}
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+func TestManagerCloseDoesNotBlockOnContendedBatchLock(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: true}, store, emb, nil, nil, func() int { return 4 }, nil, MetricsHooks{})
+
+	b := mustUploadAndCreate(t, mgr, "close-contended.jsonl",
+		`{"custom_id":"k0","method":"POST","url":"/v1/embeddings","body":{"input":"close-contended-item"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionLocal})
+
+	// Hold the batch lock to simulate an in-flight external WAL replay.
+	unlock, err := mgr.lockBatch(context.Background(), b.ID)
+	if err != nil {
+		t.Fatalf("lockBatch: %v", err)
+	}
+	defer unlock()
+
+	mgr.Start()
+	deadline := time.Now().Add(3 * time.Second)
+	for emb.callCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if emb.callCount() == 0 {
+		t.Fatal("local worker never embedded a chunk before Close")
+	}
+	// Give the worker a moment to reach appendLocalCheckpoint's lockBatch wait.
+	time.Sleep(50 * time.Millisecond)
+
+	closed := make(chan error, 1)
+	go func() { closed <- mgr.Close() }()
+
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Manager.Close: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Manager.Close blocked on contended batch lock")
+	}
+}
+
+func TestIngestVectorsCancelsWhileWaitingForBatchLock(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	b := mustUploadAndCreate(t, mgr, "cancel-lock-wait.jsonl",
+		`{"custom_id":"w0","method":"POST","url":"/v1/embeddings","body":{"input":"cancel-lock-wait-item"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionExternal})
+	canaries, misses := readExportedMisses(t, mgr, b.ID)
+
+	unlock, err := mgr.lockBatch(context.Background(), b.ID)
+	if err != nil {
+		t.Fatalf("lockBatch: %v", err)
+	}
+	defer unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	_, err = mgr.IngestVectors(ctx, b.ID, buildIngestPayload(emb, canaries, misses, false))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("IngestVectors err = %v, want context.DeadlineExceeded", err)
+	}
+	assertNoIngestSpoolFiles(t, store)
 }
