@@ -153,9 +153,10 @@ func (h *BatchFilesHandler) cleanupPartialUpload(saved *batch.FileObject) {
 }
 
 func (h *BatchFilesHandler) uploadRawFile(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, h.manager.Config().MaxFileBytes+multipartOverheadBytes)
 	reader, closer, err := maybeGunzipReader(c)
 	if err != nil {
-		WriteError(c, CodeInvalidJSON, "file", "invalid gzip request body")
+		writeGunzipError(c, "file", err)
 		return
 	}
 	defer func() { _ = closer.Close() }()
@@ -360,7 +361,7 @@ func (h *BatchFilesHandler) IngestVectors(c *gin.Context) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxStream)
 	reader, closer, err := maybeGunzipReader(c)
 	if err != nil {
-		WriteError(c, CodeInvalidJSON, "body", "invalid gzip request body")
+		writeGunzipError(c, "body", err)
 		return
 	}
 	defer func() { _ = closer.Close() }()
@@ -489,6 +490,15 @@ func (w *lazyNDJSONWriter) start() {
 func (w *lazyNDJSONWriter) Write(p []byte) (int, error) {
 	w.start()
 	return w.c.Writer.Write(p)
+}
+
+func writeGunzipError(c *gin.Context, param string, err error) {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		WriteError(c, CodePayloadTooLarge, param, fmt.Sprintf("request body exceeds max %d bytes", maxBytesErr.Limit))
+		return
+	}
+	WriteError(c, CodeInvalidJSON, param, "invalid gzip request body")
 }
 
 func writeBatchError(c *gin.Context, param string, err error) {

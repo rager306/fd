@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"fd-api/internal/reqctx"
 )
 
 const (
@@ -890,6 +892,61 @@ func TestTEIClientEmbedDecodesJSONEscapedBase64(t *testing.T) {
 		if math.Float32bits(got[0][j]) != math.Float32bits(vec[j]) {
 			t.Fatalf("vec[0][%d] bits mismatch", j)
 		}
+	}
+}
+
+func TestTEIClientEmbedForwardsRequestIDAcrossRetries(t *testing.T) {
+	okBody := marshalTEIEmbeddings(t, makeTestVector(testExpectedDim, 1))
+	var attempts atomic.Int32
+	var mu sync.Mutex
+	var gotIDs []string
+	var present []bool
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		vals, ok := r.Header["X-Request-Id"]
+		mu.Lock()
+		present = append(present, ok)
+		if ok && len(vals) > 0 {
+			gotIDs = append(gotIDs, vals[0])
+		} else {
+			gotIDs = append(gotIDs, "")
+		}
+		mu.Unlock()
+		if attempts.Add(1) == 1 {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set(testContentTypeHdr, testContentTypeJSON)
+		_, _ = w.Write(okBody)
+	}))
+	defer server.Close()
+
+	client := NewTEIClient(server.URL, testTEIModel, server.Client())
+	client.retryBaseBackoff = time.Millisecond
+
+	ctxWithID := reqctx.WithRequestID(context.Background(), "req-trace-42")
+	if _, err := client.Embed(ctxWithID, []string{testInputFirst}); err != nil {
+		t.Fatalf("Embed with request ID failed: %v", err)
+	}
+
+	mu.Lock()
+	if len(gotIDs) != 2 || gotIDs[0] != "req-trace-42" || gotIDs[1] != "req-trace-42" || !present[0] || !present[1] {
+		mu.Unlock()
+		t.Fatalf("retry X-Request-Id headers = %v (present=%v), want [req-trace-42 req-trace-42]", gotIDs, present)
+	}
+	gotIDs = nil
+	present = nil
+	attempts.Store(1)
+	mu.Unlock()
+
+	if _, err := client.Embed(context.Background(), []string{testInputFirst}); err != nil {
+		t.Fatalf("Embed without request ID failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(present) != 1 || present[0] {
+		t.Fatalf("background ctx X-Request-Id present = %v (values=%v), want omitted", present, gotIDs)
 	}
 }
 

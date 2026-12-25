@@ -9,6 +9,7 @@ import (
 	"fd-api/buildinfo"
 	"fd-api/embed"
 	"fd-api/handlers"
+	"fd-api/internal/reqctx"
 
 	"github.com/gin-gonic/gin"
 )
@@ -20,6 +21,8 @@ const (
 	HeaderModelID = "X-Model-Id"
 	// HeaderDimensions reports the embedding dimensionality used for a response.
 	HeaderDimensions = "X-Dimensions"
+
+	maxRequestIDLen = 128
 )
 
 type headerWriter struct {
@@ -35,9 +38,10 @@ func HeadersMiddleware(info buildinfo.Info, modelID string) gin.HandlerFunc {
 	serverValue := "fd/" + info.Version
 	return func(c *gin.Context) {
 		requestID := c.GetHeader(HeaderRequestID)
-		if requestID == "" {
+		if !isValidRequestID(requestID) {
 			requestID = newRequestID()
 		}
+		c.Request = c.Request.WithContext(reqctx.WithRequestID(c.Request.Context(), requestID))
 		header := c.Writer.Header()
 		header.Set("Server", serverValue)
 		header.Set(HeaderRequestID, requestID)
@@ -101,6 +105,25 @@ func (w *headerWriter) setEmbeddingHeaders() {
 	default:
 		header.Set(HeaderDimensions, strconv.Itoa(dimensions))
 	}
+}
+
+func isValidRequestID(id string) bool {
+	if id == "" || len(id) > maxRequestIDLen {
+		return false
+	}
+	for i := range len(id) {
+		if !isRequestIDByte(id[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isRequestIDByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') ||
+		b == '.' || b == '_' || b == ':' || b == '-'
 }
 
 func newRequestID() string {

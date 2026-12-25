@@ -16,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"fd-api/internal/reqctx"
 )
 
 const (
@@ -257,6 +259,9 @@ func (c *TEIClient) doEmbedRequest(ctx context.Context, jsonBody []byte, expecte
 		return nil, false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if requestID := reqctx.RequestIDFromContext(ctx); requestID != "" {
+		req.Header.Set("X-Request-Id", requestID)
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
