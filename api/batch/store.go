@@ -380,6 +380,11 @@ func (s *Store) CreateGeneratedFileForBatch(batchID, filename, purpose, tempPath
 		s.mu.Unlock()
 		return nil, fmt.Errorf("commit generated file: %w", err)
 	}
+	if err := syncDirectory(s.filesDir); err != nil {
+		s.mu.Unlock()
+		_ = os.Remove(contentPath)
+		return nil, fmt.Errorf("sync generated file directory: %w", err)
+	}
 	if err := writeJSONAtomic(s.fileMetaPath(id), obj); err != nil {
 		s.mu.Unlock()
 		_ = os.Remove(contentPath)
@@ -1106,6 +1111,11 @@ func streamToFileAtomic(destPath string, r io.Reader, maxBytes int64, limitErr e
 	if err := os.Rename(tmpPath, destPath); err != nil {
 		return 0, fmt.Errorf("commit upload file: %w", err)
 	}
+	if err := syncDirectory(dir); err != nil {
+		success = true
+		_ = os.Remove(destPath)
+		return 0, fmt.Errorf("sync upload directory: %w", err)
+	}
 	success = true
 	return written, nil
 }
@@ -1122,10 +1132,15 @@ func writeJSONAtomic(destPath string, value any) error {
 	}
 	tmpPath := tmp.Name()
 	success := false
+	backupPath := ""
+	keepBackup := false
 	defer func() {
 		if !success {
 			_ = tmp.Close()
 			_ = os.Remove(tmpPath)
+		}
+		if backupPath != "" && !keepBackup {
+			_ = os.Remove(backupPath)
 		}
 	}()
 	if _, err := tmp.Write(payload); err != nil {
@@ -1140,10 +1155,80 @@ func writeJSONAtomic(destPath string, value any) error {
 	if err := os.Chmod(tmpPath, filePerm); err != nil {
 		return fmt.Errorf("chmod temp metadata file: %w", err)
 	}
+	var existed bool
+	backupPath, existed, err = createHardLinkBackup(destPath, dir)
+	if err != nil {
+		return err
+	}
 	if err := os.Rename(tmpPath, destPath); err != nil {
 		return fmt.Errorf("commit metadata file: %w", err)
 	}
+	if err := syncDirectory(dir); err != nil {
+		success = true
+		syncErr := fmt.Errorf("sync metadata directory: %w", err)
+		var rollbackErr error
+		if existed {
+			if rerr := os.Rename(backupPath, destPath); rerr != nil {
+				keepBackup = true
+				rollbackErr = fmt.Errorf("restore metadata backup: %w", rerr)
+			} else {
+				backupPath = ""
+			}
+		} else if rerr := os.Remove(destPath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			rollbackErr = fmt.Errorf("remove uncommitted metadata file: %w", rerr)
+		}
+		_ = syncDirectory(dir)
+		if rollbackErr != nil {
+			return errors.Join(syncErr, rollbackErr)
+		}
+		return syncErr
+	}
 	success = true
+	return nil
+}
+
+func createHardLinkBackup(destPath, dir string) (backupPath string, existed bool, err error) {
+	if _, statErr := os.Lstat(destPath); statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("stat existing metadata file: %w", statErr)
+	}
+	bf, err := os.CreateTemp(dir, "meta-backup-*.tmp")
+	if err != nil {
+		return "", false, fmt.Errorf("create metadata backup file: %w", err)
+	}
+	backupPath = bf.Name()
+	if err := bf.Close(); err != nil {
+		_ = os.Remove(backupPath)
+		return "", false, fmt.Errorf("close metadata backup placeholder: %w", err)
+	}
+	if err := os.Remove(backupPath); err != nil {
+		return "", false, fmt.Errorf("remove metadata backup placeholder: %w", err)
+	}
+	if err := os.Link(destPath, backupPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("link existing metadata file: %w", err)
+	}
+	return backupPath, true, nil
+}
+
+var syncDirectory = syncDir
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir) //nolint:gosec // G304: dir is derived from validated store paths
+	if err != nil {
+		return fmt.Errorf("open directory for sync: %w", err)
+	}
+	if err := d.Sync(); err != nil {
+		_ = d.Close()
+		return fmt.Errorf("sync directory: %w", err)
+	}
+	if err := d.Close(); err != nil {
+		return fmt.Errorf("close directory after sync: %w", err)
+	}
 	return nil
 }
 
@@ -1163,7 +1248,12 @@ func cloneJob(b *Job) *Job {
 	if b.Errors != nil {
 		errs := make([]ItemError, len(b.Errors.Data))
 		copy(errs, b.Errors.Data)
-		cp.Errors = &ErrorList{Object: b.Errors.Object, Data: errs}
+		cp.Errors = &ErrorList{
+			Object:      b.Errors.Object,
+			Data:        errs,
+			TotalErrors: b.Errors.TotalErrors,
+			Truncated:   b.Errors.Truncated,
+		}
 	}
 	if b.Metadata != nil {
 		cp.Metadata = make(map[string]string, len(b.Metadata))

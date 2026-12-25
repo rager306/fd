@@ -25,7 +25,7 @@ Returns a JSON object with a `status` field and optional `runtime` metadata bloc
     "model": "deepvk/USER-bge-m3",
     "dimensions": 1024,
     "production_default": true,
-    "cache_namespace": "embed:cache:v2:",
+    "cache_namespace": "embed:cache:v2:m<model-hash>:",
     "max_batch_requests": 4,
     "max_client_batch_size": 32,
     "max_batch_tokens": 8192,
@@ -174,10 +174,12 @@ Valkey keys are namespaced by:
 | Env var | Purpose |
 |---------|---------|
 | `EMBEDDING_CACHE_VERSION` | Schema/version namespace (default: `v2`) |
-| `EMBEDDING_MODEL_ID` | Optional model namespace component |
+| `EMBEDDING_MODEL_ID` | Model namespace component, hashed into the key (defaults to active `MODEL_ID` when unset) |
 | `EMBEDDING_MODEL_REVISION` | Optional revision namespace component |
 | `EMBEDDING_TOKENIZER_VERSION` | Optional tokenizer namespace component |
 | `EMBEDDING_CHUNKING_VERSION` | Optional chunking/splitting namespace component |
+
+The default effective namespace includes the hashed active model identity (`v2:m<12-hex-sha256>` when `MODEL_ID` is set and `EMBEDDING_MODEL_ID` is unset), so changing `MODEL_ID` without flushing Valkey is safe only because the effective namespace changes; if `EMBEDDING_MODEL_ID` is set explicitly, update it, bump `EMBEDDING_CACHE_VERSION`, or flush the namespace on model changes.
 
 The effective namespace string appears in `/health` as `runtime.cache_namespace`. Clients sharing a Valkey instance with other services should verify they use compatible or disjoint namespaces to avoid key collisions.
 

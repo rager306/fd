@@ -56,6 +56,9 @@ type ParsedBatch struct {
 	UniqueTexts     map[string]string
 	TotalTexts      int
 	EstimatedTokens int
+	// ValidationErrorCount is the total number of validation errors observed,
+	// including entries omitted after the 50-item valErrs display cap.
+	ValidationErrorCount int
 }
 
 // ParseInputFile streams and validates an OpenAI Batch JSONL input file using
@@ -71,6 +74,7 @@ func ParseInputFile(r io.Reader, maxRequests int) (*ParsedBatch, []ItemError, er
 	seenIDs := make(map[string]struct{})
 	var valErrs []ItemError
 	addErr := func(code, param, msg string, line int) {
+		parsed.ValidationErrorCount++
 		if len(valErrs) < maxValidationErrors {
 			valErrs = append(valErrs, ItemError{
 				Code:    code,

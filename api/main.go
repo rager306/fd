@@ -804,7 +804,7 @@ func run() error {
 	defer closeResource("local cache", localCache, logger)
 
 	// L2: Valkey binary cache with pool timeouts
-	valkeyOptions, err := cache.ValkeyCacheOptionsFromEnv("embed:cache:", valkeyPoolSize)
+	valkeyOptions, err := cache.ValkeyCacheOptionsFromEnv("embed:cache:", valkeyPoolSize, modelID)
 	if err != nil {
 		logger.Error("valkey cache config invalid", "error", err)
 		return err

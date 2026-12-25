@@ -59,10 +59,11 @@ type TEIClient struct {
 	now                     func() time.Time
 	sleep                   func(context.Context, time.Duration) error
 
-	mu                  sync.Mutex
-	consecutiveFailures int
-	circuitOpenUntil    time.Time
-	omitRequestModel    atomic.Bool
+	mu                   sync.Mutex
+	consecutiveFailures  int
+	circuitOpenUntil     time.Time
+	circuitProbeInFlight bool
+	omitRequestModel     atomic.Bool
 
 	// Observability hooks — filled by WithObservers, may be nil.
 	metrics struct {
@@ -228,7 +229,11 @@ func (c *TEIClient) Embed(ctx context.Context, texts []string) ([][]float32, err
 		}
 		lastErr = err
 		if !retriable || attempt == maxAttempts {
-			c.recordTEIFailure(retriable)
+			if !retriable && isInconclusiveTEIError(ctx, err) {
+				c.recordTEIProbeInconclusive()
+			} else {
+				c.recordTEIFailure(retriable)
+			}
 			if retriable && attempt == maxAttempts {
 				return nil, fmt.Errorf("TEI retry exhausted after %d attempts: %w", attempt, err)
 			}
@@ -449,12 +454,14 @@ func (c *TEIClient) checkCircuitOpen() error {
 	if c.circuitOpenUntil.IsZero() {
 		return nil
 	}
+	if c.circuitProbeInFlight {
+		return fmt.Errorf("TEI circuit open until %s after %d consecutive retriable failures (probe in flight)", c.circuitOpenUntil.Format(time.RFC3339Nano), c.consecutiveFailures)
+	}
 	now := c.now()
 	if now.Before(c.circuitOpenUntil) {
 		return fmt.Errorf("TEI circuit open until %s after %d consecutive retriable failures", c.circuitOpenUntil.Format(time.RFC3339Nano), c.consecutiveFailures)
 	}
-	c.circuitOpenUntil = time.Time{}
-	c.consecutiveFailures = 0
+	c.circuitProbeInFlight = true
 	return nil
 }
 
@@ -463,14 +470,35 @@ func (c *TEIClient) recordTEISuccess() {
 	defer c.mu.Unlock()
 	c.consecutiveFailures = 0
 	c.circuitOpenUntil = time.Time{}
+	c.circuitProbeInFlight = false
+}
+
+func isInconclusiveTEIError(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func (c *TEIClient) recordTEIProbeInconclusive() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.circuitProbeInFlight {
+		return
+	}
+	c.circuitProbeInFlight = false
+	c.circuitOpenUntil = c.now().Add(c.circuitCooldown)
 }
 
 func (c *TEIClient) recordTEIFailure(retriable bool) {
-	if !retriable {
-		return
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	wasProbe := c.circuitProbeInFlight
+	c.circuitProbeInFlight = false
+	if !retriable {
+		if wasProbe {
+			c.consecutiveFailures = 0
+			c.circuitOpenUntil = time.Time{}
+		}
+		return
+	}
 	c.consecutiveFailures++
 	if c.circuitFailureThreshold > 0 && c.consecutiveFailures >= c.circuitFailureThreshold {
 		c.circuitOpenUntil = c.now().Add(c.circuitCooldown)

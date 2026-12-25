@@ -288,7 +288,8 @@ Zero, negative, or unparseable values for any of the HTTP deadlines or `FD_TEI_T
 | `VALKEY_CACHE_NO_EXPIRE` | `false` | Disable L2 expiry. Mutually exclusive with a set `VALKEY_CACHE_TTL` (falls back to legacy `REDIS_CACHE_NO_EXPIRE`). |
 | `VALKEY_CACHE_KEY_FASTPATH` | `true` | String literals for 1024/512 dims; key format unchanged (falls back to legacy `REDIS_CACHE_KEY_FASTPATH`). |
 | `EMBEDDING_CACHE_VERSION` | `v2` | Primary namespace component. |
-| `EMBEDDING_MODEL_ID`, `EMBEDDING_MODEL_REVISION`, `EMBEDDING_TOKENIZER_VERSION`, `EMBEDDING_CHUNKING_VERSION` | empty | Optional namespace components, hashed into the key. |
+| `EMBEDDING_MODEL_ID` | active `MODEL_ID` | Model namespace component, hashed into the key; defaults to `MODEL_ID` when unset. |
+| `EMBEDDING_MODEL_REVISION`, `EMBEDDING_TOKENIZER_VERSION`, `EMBEDDING_CHUNKING_VERSION` | empty | Optional namespace components, hashed into the key. |
 | `FD_CACHE_MAX_SIZE` | `200000` | L1 entry budget; `0` disables it. |
 | `FD_CACHE_MAX_BYTES` | `536870912` | L1 payload budget (512 MiB); `0` disables it. |
 | `FD_CACHE_LOCAL_TTL` | `30s` | L1 entry TTL with ±10% jitter. |
@@ -398,7 +399,7 @@ The `api` container is a minimal shell-less non-root `FROM scratch` image (`USER
 | `503 model_not_loaded` | Warmup not complete | Wait for `/ready`; inspect warmup logs. |
 | `504 request_timeout` | CPU TEI call exceeded `FD_TEI_TIMEOUT` (oversized batch or very long text) | Retry after `Retry-After` (completed sub-batches are already cached); reduce batch size to `runtime.recommended_batch_size` or split long inputs. |
 | `/health` stays `503 degraded` | TEI still loading or unreachable | Check `docker compose logs tei`; recovery retries automatically. |
-| Embeddings look wrong after a model change | Old vectors in the L2 namespace | Change `EMBEDDING_CACHE_VERSION` or flush the namespace. |
+| Embeddings look wrong after a model change | Explicit `EMBEDDING_MODEL_ID` kept the old L2 namespace (when unset, `MODEL_ID` is hashed into the namespace automatically) | Update or unset `EMBEDDING_MODEL_ID`, bump `EMBEDDING_CACHE_VERSION`, or flush the namespace. |
 | `/metrics` returns `401` | It is a protected route | Add the bearer key. |
 
 ## Development

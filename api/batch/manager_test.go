@@ -254,6 +254,52 @@ func TestManagerValidationFailureCreatesFailedBatch(t *testing.T) {
 	if b.Status != StatusFailed || b.Errors == nil || len(b.Errors.Data) != 2 {
 		t.Fatalf("expected failed batch with 2 validation errors, got status=%s errors=%+v", b.Status, b.Errors)
 	}
+	if b.Errors.TotalErrors != 2 || b.Errors.Truncated {
+		t.Fatalf("expected total_errors=2 truncated=false, got total_errors=%d truncated=%v", b.Errors.TotalErrors, b.Errors.Truncated)
+	}
+	got, err := store.GetBatch(b.ID)
+	if err != nil {
+		t.Fatalf("GetBatch: %v", err)
+	}
+	if got.Errors == nil || got.Errors.TotalErrors != 2 || got.Errors.Truncated {
+		t.Fatalf("persisted batch expected total_errors=2 truncated=false, got %+v", got.Errors)
+	}
+}
+
+func TestManagerValidationFailureTruncationMetadata(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m"}, store, newDeterministicEmbedder(), nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	var bad strings.Builder
+	const totalInvalid = 55
+	for i := range totalInvalid {
+		fmt.Fprintf(&bad, `{"custom_id":"bad-%d","method":"POST","url":"/v1/embeddings","body":{"input":"x","dimensions":256}}`+"\n", i)
+	}
+	b := mustUploadAndCreate(t, mgr, "many-bad.jsonl", bad.String(), nil)
+	if b.Status != StatusFailed || b.Errors == nil {
+		t.Fatalf("expected failed batch with errors, got status=%s errors=%+v", b.Status, b.Errors)
+	}
+	if len(b.Errors.Data) != maxValidationErrors || b.Errors.TotalErrors != totalInvalid || !b.Errors.Truncated {
+		t.Fatalf("returned errors got len=%d total=%d truncated=%v, want len=%d total=%d truncated=true",
+			len(b.Errors.Data), b.Errors.TotalErrors, b.Errors.Truncated, maxValidationErrors, totalInvalid)
+	}
+	got, err := store.GetBatch(b.ID)
+	if err != nil {
+		t.Fatalf("GetBatch: %v", err)
+	}
+	if got.Errors == nil || len(got.Errors.Data) != maxValidationErrors || got.Errors.TotalErrors != totalInvalid || !got.Errors.Truncated {
+		t.Fatalf("persisted errors got %+v, want len=%d total=%d truncated=true", got.Errors, maxValidationErrors, totalInvalid)
+	}
+
+	parsed, emptyErrs, err := ParseInputFile(strings.NewReader(""), 10)
+	if err != nil {
+		t.Fatalf("ParseInputFile(empty): %v", err)
+	}
+	if len(emptyErrs) != 1 || parsed.ValidationErrorCount != 1 {
+		t.Fatalf("empty file got len=%d total=%d, want 1/1", len(emptyErrs), parsed.ValidationErrorCount)
+	}
 }
 
 func TestManagerLocalWorkerYieldsAndResumesAcrossRestart(t *testing.T) {
@@ -441,11 +487,10 @@ func assertChunkedValidIngestCompletes(t *testing.T, mgr *Manager, emb *determin
 	}
 }
 
-func TestManagerReadinessGateTransientRetryAndConcurrentIngestCancelRace(t *testing.T) {
+func TestManagerReadinessGateAndConcurrentIngestCancelRace(t *testing.T) {
 	dir := t.TempDir()
 	store := mustNewTestStore(t, dir, time.Now())
 	emb := newDeterministicEmbedder()
-	emb.failFirstN = 1 // first chunk call fails once; retry must recover
 
 	var ready atomic.Bool
 	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: true}, store, emb, nil, nil, func() int { return 4 }, nil, MetricsHooks{})
@@ -465,15 +510,15 @@ func TestManagerReadinessGateTransientRetryAndConcurrentIngestCancelRace(t *test
 		t.Fatalf("expected ErrInvalidBatchFile for local mode when worker disabled, got %v", err)
 	}
 
-	b := mustUploadAndCreate(t, mgr, "retry.jsonl", `{"custom_id":"r1","method":"POST","url":"/v1/embeddings","body":{"input":"retry-text"}}`+"\n", nil)
+	b := mustUploadAndCreate(t, mgr, "ready.jsonl", `{"custom_id":"r1","method":"POST","url":"/v1/embeddings","body":{"input":"ready-text"}}`+"\n", nil)
 	time.Sleep(100 * time.Millisecond)
 	if emb.callCount() != 0 {
 		t.Fatalf("worker ran before ready=true (calls=%d)", emb.callCount())
 	}
 	ready.Store(true)
 	got := waitForBatchComplete(t, store, b.ID)
-	if got.OutputFileID == "" || emb.callCount() < 2 {
-		t.Fatalf("expected transient retry to complete batch, got=%+v calls=%d", got, emb.callCount())
+	if got.OutputFileID == "" || emb.callCount() != 1 {
+		t.Fatalf("expected batch to complete in a single embed call, got=%+v calls=%d", got, emb.callCount())
 	}
 
 	// Concurrent ingest + cancel race check (-race).
@@ -493,6 +538,48 @@ func TestManagerReadinessGateTransientRetryAndConcurrentIngestCancelRace(t *test
 	finalJob, err := store.GetBatch(ext.ID)
 	if err != nil || !finalJob.Status.IsTerminal() {
 		t.Fatalf("expected terminal status after concurrent ingest/cancel, got err=%v job=%+v", err, finalJob)
+	}
+}
+
+func TestManagerLocalDrainDoesNotRetryFailedChunk(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	emb.failFirstN = 10 // fail every call
+
+	var chunkErrors atomic.Int32
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: true}, store, emb, nil, nil, func() int { return 4 }, nil, MetricsHooks{
+		OnChunk: func(runner, result string) {
+			if runner == RunnerLocal && result == metricResultError {
+				chunkErrors.Add(1)
+			}
+		},
+	})
+	defer func() { _ = mgr.Close() }()
+
+	b := mustUploadAndCreate(t, mgr, "fail-once.jsonl", `{"custom_id":"f1","method":"POST","url":"/v1/embeddings","body":{"input":"always-fail"}}`+"\n", nil)
+	parsed, err := mgr.parseStoredInput(b.InputFileID)
+	if err != nil {
+		t.Fatalf("parseStoredInput: %v", err)
+	}
+	if ok := mgr.drainMissingChunks(b.ID, parsed, map[string]struct{}{}); ok {
+		t.Fatal("expected drainMissingChunks to return false on permanent embedder failure")
+	}
+	if calls := emb.callCount(); calls != 1 {
+		t.Fatalf("Embed called %d times, want 1 (no outer retry)", calls)
+	}
+	if chunkErrors.Load() != 1 {
+		t.Fatalf("local error chunk metric count = %d, want 1", chunkErrors.Load())
+	}
+	got, err := store.GetBatch(b.ID)
+	if err != nil {
+		t.Fatalf("GetBatch: %v", err)
+	}
+	if got.Status != StatusFailed || got.Errors == nil || len(got.Errors.Data) != 1 || got.Errors.Data[0].Code != "backend_error" {
+		t.Fatalf("expected failed batch with backend_error, got status=%s errors=%+v", got.Status, got.Errors)
+	}
+	if got.Errors.TotalErrors != 0 || got.Errors.Truncated {
+		t.Fatalf("runtime failure must leave truncation metadata unset, got %+v", got.Errors)
 	}
 }
 
@@ -1830,4 +1917,148 @@ func TestIngestVectorsCancelsWhileWaitingForBatchLock(t *testing.T) {
 		t.Fatalf("IngestVectors err = %v, want context.DeadlineExceeded", err)
 	}
 	assertNoIngestSpoolFiles(t, store)
+}
+
+func TestLockBatchPrunesRefCountedEntries(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m"}, store, newDeterministicEmbedder(), nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	lockMapState := func(batchID string) (mapLen, refs int, exists bool) {
+		mgr.batchLocksMu.Lock()
+		defer mgr.batchLocksMu.Unlock()
+		entry, ok := mgr.batchLocks[batchID]
+		if !ok {
+			return len(mgr.batchLocks), 0, false
+		}
+		return len(mgr.batchLocks), entry.refs, true
+	}
+
+	const batchID = "batch_lock_prune"
+
+	// Already-canceled context must fail fast without creating an entry.
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if _, err := mgr.lockBatch(canceledCtx, batchID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-canceled lockBatch err = %v, want context.Canceled", err)
+	}
+	if n, _, exists := lockMapState(batchID); n != 0 || exists {
+		t.Fatalf("pre-canceled lockBatch mutated map: len=%d exists=%v", n, exists)
+	}
+
+	unlock1, err := mgr.lockBatch(context.Background(), batchID)
+	if err != nil {
+		t.Fatalf("lockBatch 1: %v", err)
+	}
+	if n, refs, exists := lockMapState(batchID); n != 1 || refs != 1 || !exists {
+		t.Fatalf("while held: len=%d refs=%d exists=%v, want 1/1/true", n, refs, exists)
+	}
+
+	// Start a waiter that will acquire after unlock1 releases.
+	waiterAcquired := make(chan func(), 1)
+	waiterErr := make(chan error, 1)
+	go func() {
+		u, err := mgr.lockBatch(context.Background(), batchID)
+		if err != nil {
+			waiterErr <- err
+			return
+		}
+		waiterAcquired <- u
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if _, refs, _ := lockMapState(batchID); refs == 2 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if n, refs, exists := lockMapState(batchID); n != 1 || refs != 2 || !exists {
+		t.Fatalf("with waiter: len=%d refs=%d exists=%v, want 1/2/true", n, refs, exists)
+	}
+
+	// A canceled waiter must decrement refs without leaking or breaking the other waiter.
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancelWait()
+	if _, err := mgr.lockBatch(waitCtx, batchID); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("canceled waiter err = %v, want context.DeadlineExceeded", err)
+	}
+	if n, refs, exists := lockMapState(batchID); n != 1 || refs != 2 || !exists {
+		t.Fatalf("after canceled waiter: len=%d refs=%d exists=%v, want 1/2/true", n, refs, exists)
+	}
+
+	// Release holder; waiter must acquire and map must still have 1 entry.
+	unlock1()
+	var unlock2 func()
+	select {
+	case err := <-waiterErr:
+		t.Fatalf("waiter lockBatch: %v", err)
+	case unlock2 = <-waiterAcquired:
+	case <-time.After(time.Second):
+		t.Fatal("waiter did not acquire after holder released")
+	}
+	if n, refs, exists := lockMapState(batchID); n != 1 || refs != 1 || !exists {
+		t.Fatalf("while waiter holds: len=%d refs=%d exists=%v, want 1/1/true", n, refs, exists)
+	}
+
+	// Release last holder; entry must be pruned.
+	unlock2()
+	if n, _, exists := lockMapState(batchID); n != 0 || exists {
+		t.Fatalf("after final release: len=%d exists=%v, want 0/false", n, exists)
+	}
+
+	// Sequential re-lock after prune must succeed and prune again.
+	unlock3, err := mgr.lockBatch(context.Background(), batchID)
+	if err != nil {
+		t.Fatalf("re-lock after prune: %v", err)
+	}
+	if n, refs, exists := lockMapState(batchID); n != 1 || refs != 1 || !exists {
+		t.Fatalf("while re-locked: len=%d refs=%d exists=%v, want 1/1/true", n, refs, exists)
+	}
+	unlock3()
+	if n, _, exists := lockMapState(batchID); n != 0 || exists {
+		t.Fatalf("after re-lock release: len=%d exists=%v, want 0/false", n, exists)
+	}
+}
+
+func TestLockBatchMutualExclusionAndPruneUnderContention(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m"}, store, newDeterministicEmbedder(), nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	const batchID = "batch_lock_race"
+	var inCritical atomic.Int32
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ctx := context.Background()
+			var cancel context.CancelFunc
+			if i%4 == 0 {
+				ctx, cancel = context.WithTimeout(ctx, 5*time.Millisecond)
+				defer cancel()
+			}
+			unlock, err := mgr.lockBatch(ctx, batchID)
+			if err != nil {
+				return
+			}
+			if inCritical.Add(1) != 1 {
+				t.Errorf("mutual exclusion violated for batch %s", batchID)
+			}
+			time.Sleep(2 * time.Millisecond)
+			inCritical.Add(-1)
+			unlock()
+		}(i)
+	}
+	wg.Wait()
+
+	mgr.batchLocksMu.Lock()
+	n := len(mgr.batchLocks)
+	mgr.batchLocksMu.Unlock()
+	if n != 0 {
+		t.Fatalf("batchLocks retained %d entries after contention settled, want 0", n)
+	}
 }

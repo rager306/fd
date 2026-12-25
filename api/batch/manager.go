@@ -20,16 +20,14 @@ import (
 )
 
 const (
-	defaultWorkerChunkSize  = 4
-	onlineYieldBaseDelay    = 150 * time.Millisecond
-	chunkRetryBaseDelay     = 250 * time.Millisecond
-	gcSweepInterval         = 5 * time.Minute
-	maxIngestLineBytes      = 1 << 20 // 1 MiB per vector JSONL record
-	defaultLocalBurstCap    = 32
-	ewmaSmoothingAlpha      = 0.25
-	maxChunkEmbedRetryCount = 2
-	metricResultSuccess     = "success"
-	metricResultError       = "error"
+	defaultWorkerChunkSize = 4
+	onlineYieldBaseDelay   = 150 * time.Millisecond
+	gcSweepInterval        = 5 * time.Minute
+	maxIngestLineBytes     = 1 << 20 // 1 MiB per vector JSONL record
+	defaultLocalBurstCap   = 32
+	ewmaSmoothingAlpha     = 0.25
+	metricResultSuccess    = "success"
+	metricResultError      = "error"
 )
 
 var errLocalDrainStopped = errors.New("local drain stopped")
@@ -65,7 +63,7 @@ type Manager struct {
 	stopOnce sync.Once
 
 	batchLocksMu sync.Mutex
-	batchLocks   map[string]chan struct{}
+	batchLocks   map[string]*batchLockEntry
 
 	perfMu         sync.Mutex
 	cpuSecsPerText float64
@@ -104,7 +102,7 @@ func NewManager(
 		notifyCh:       make(chan struct{}, 1),
 		ctx:            ctx,
 		cancel:         cancel,
-		batchLocks:     make(map[string]chan struct{}),
+		batchLocks:     make(map[string]*batchLockEntry),
 		cpuSecsPerText: defaultCPUSecsPerText,
 	}
 }
@@ -115,24 +113,43 @@ func (m *Manager) SetReadyChecker(fn func() bool) {
 	m.isReadyFn = fn
 }
 
+type batchLockEntry struct {
+	sem  chan struct{}
+	refs int
+}
+
 func (m *Manager) lockBatch(ctx context.Context, batchID string) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	m.batchLocksMu.Lock()
-	sem, ok := m.batchLocks[batchID]
+	entry, ok := m.batchLocks[batchID]
 	if !ok {
-		sem = make(chan struct{}, 1)
-		m.batchLocks[batchID] = sem
+		entry = &batchLockEntry{sem: make(chan struct{}, 1)}
+		m.batchLocks[batchID] = entry
 	}
+	entry.refs++
 	m.batchLocksMu.Unlock()
 
 	select {
-	case sem <- struct{}{}:
-		return func() { <-sem }, nil
+	case entry.sem <- struct{}{}:
+		return func() {
+			<-entry.sem
+			m.releaseBatchLockRef(batchID, entry)
+		}, nil
 	case <-ctx.Done():
+		m.releaseBatchLockRef(batchID, entry)
 		return nil, ctx.Err()
 	}
+}
+
+func (m *Manager) releaseBatchLockRef(batchID string, entry *batchLockEntry) {
+	m.batchLocksMu.Lock()
+	entry.refs--
+	if entry.refs == 0 {
+		delete(m.batchLocks, batchID)
+	}
+	m.batchLocksMu.Unlock()
 }
 
 // Start launches the idle-aware local batch worker (if enabled) and the TTL GC loop.
@@ -219,7 +236,7 @@ func (m *Manager) CreateBatch(ctx context.Context, req CreateBatchRequest) (*Job
 		return nil, err
 	}
 	if len(valErrs) > 0 {
-		return m.saveValidationFailure(b, valErrs)
+		return m.saveValidationFailure(b, valErrs, parsed.ValidationErrorCount)
 	}
 	job, err := m.scheduleValidatedBatch(ctx, b, parsed, execMode, ttl)
 	if err != nil {
@@ -266,12 +283,17 @@ func (m *Manager) newBatchJob(req CreateBatchRequest) (*Job, time.Duration, erro
 	}, ttl, nil
 }
 
-func (m *Manager) saveValidationFailure(b *Job, valErrs []ItemError) (*Job, error) {
+func (m *Manager) saveValidationFailure(b *Job, valErrs []ItemError, totalErrors int) (*Job, error) {
 	now := m.now().Unix()
 	updated, err := m.store.UpdateBatch(b.ID, func(cur *Job) error {
 		cur.Status = StatusFailed
 		cur.FailedAt = now
-		cur.Errors = &ErrorList{Object: ObjectList, Data: valErrs}
+		cur.Errors = &ErrorList{
+			Object:      ObjectList,
+			Data:        valErrs,
+			TotalErrors: totalErrors,
+			Truncated:   totalErrors > len(valErrs),
+		}
 		return nil
 	})
 	if err != nil {
@@ -659,11 +681,6 @@ func (m *Manager) drainMissingChunks(batchID string, parsed *ParsedBatch, known 
 		ChunkSize:      chunkSize,
 		ChunkFallback:  defaultWorkerChunkSize,
 		DiscardVectors: true,
-		Retry: embedkit.Retry{
-			MaxRetries: maxChunkEmbedRetryCount,
-			BaseDelay:  chunkRetryBaseDelay,
-			Jitter:     chunkRetryBaseDelay,
-		},
 		Gate: func(context.Context) error {
 			if !m.canContinueLocalBatch(batchID) || !m.waitUntilReadyAndIdle() {
 				return errLocalDrainStopped
