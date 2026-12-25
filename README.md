@@ -1,7 +1,7 @@
 # FD Embedding Service
 
 [![Go Quality](https://github.com/rager306/fd/actions/workflows/go-quality.yml/badge.svg?branch=master)](https://github.com/rager306/fd/actions/workflows/go-quality.yml)
-[![Go](https://img.shields.io/badge/Go-1.26.12-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.27.5-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 [![Version](https://img.shields.io/badge/version-1.0.3-blue)](./CHANGELOG.md)
 [![Contributor Covenant](https://img.shields.io/badge/Contributor%20Covenant-3.0-4baaaa.svg)](./CODE_OF_CONDUCT.md)
@@ -404,7 +404,7 @@ The `api` container is a minimal shell-less non-root `FROM scratch` image (`USER
 
 ## Development
 
-The module lives in `api/` and declares minimum `go 1.26.12`; CI reads that minimum from `api/go.mod`, while Docker builders (`api/Dockerfile`, `api/Dockerfile.tests`) intentionally track `golang:1.27.5-alpine` for Go 1.27 `jsonv2` coverage and security fixes (`make toolchain-check` enforces `Dockerfile >= go.mod` and CI tool pin parity). Run the full local CI gate from the repository root with `make check`:
+The module lives in `api/` and, along with `tests/integration/go.mod`, declares minimum `go 1.27.5`; CI reads `api/go.mod` via `go-version-file`, and both Docker builders (`api/Dockerfile`, `api/Dockerfile.tests`) track `golang:1.27.5-alpine` (`make toolchain-check` enforces `Dockerfile == go.mod` and CI tool pin parity). Run the full local CI gate from the repository root with `make check`:
 
 ```bash
 make check          # fmt, toolchain-check, vet, vet-integration, lint (18 linters), test (-short -race), test-python, vuln

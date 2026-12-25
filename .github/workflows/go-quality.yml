@@ -36,9 +36,9 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          # Dual-version policy: CI tests the minimum compatible toolchain from
-          # api/go.mod (1.26.12); container builders track 1.27.5 for Go 1.27
-          # jsonv2 coverage and security fixes.
+          # Aligned policy: module minimum (api/go.mod), CI (via
+          # go-version-file), and container builders all track Go 1.27.5.
+          # `make toolchain-check` enforces parity.
           go-version-file: api/go.mod
           cache: true
           cache-dependency-path: api/go.sum
@@ -52,7 +52,7 @@ jobs:
             exit 1
           fi
 
-      - name: Check toolchain pins and dual-version policy
+      - name: Check toolchain pins and aligned Go policy
         run: make toolchain-check
 
       - name: Run Go tests

@@ -12,7 +12,7 @@ Thanks for taking the time to contribute. This document covers the fastest paths
 
 ## Development environment
 
-Prerequisites: Go `1.26.12`+ (`api/go.mod` and `tests/integration/go.mod` pin minimum `go 1.26.12`, tested by CI via `go-version-file`; Docker builders track `golang:1.27.5-alpine` for Go 1.27 `jsonv2` coverage and security fixes), Docker with Compose v2, `golangci-lint` `v2.16.0` (or let `go run` fetch it), and `git`.
+Prerequisites: Go `1.27.5`+ (`api/go.mod`, `tests/integration/go.mod`, CI via `go-version-file`, and both Docker builders `api/Dockerfile` and `api/Dockerfile.tests` are aligned to Go `1.27.5`, enforced by `make toolchain-check`), Docker with Compose v2, `golangci-lint` `v2.16.0` (or let `go run` fetch it), and `git`.
 
 ```bash
 git clone https://github.com/rager306/fd.git

@@ -13,7 +13,7 @@ help:
 	@echo "  make check            Run all local CI gates (fmt, toolchain-check, vet, vet-integration, lint, test, test-python, vuln)"
 	@echo "  make fmt              Verify Go formatting without modifying files"
 	@echo "  make fmt-fix          Format Go files under api/ in place"
-	@echo "  make toolchain-check  Verify Go dual-version policy (Dockerfiles >= go.mod) and CI tool pins"
+	@echo "  make toolchain-check  Verify aligned Go toolchain policy (Dockerfiles == go.mod) and CI tool pins"
 	@echo "  make vet              Run go vet -tags=$(GO_TAGS)"
 	@echo "  make vet-integration  Vet and compile tests/integration without running it"
 	@echo "  make lint             Run golangci-lint v2 with --build-tags=$(GO_TAGS)"
@@ -47,7 +47,7 @@ toolchain-check:
 	[ "$$api_go" = "$$int_go" ] || { echo "toolchain-check: tests/integration/go.mod ($$int_go) != api/go.mod ($$api_go)"; exit 1; }; \
 	for pair in "api/Dockerfile:$$df_go" "api/Dockerfile.tests:$$dft_go"; do \
 		file=$${pair%%:*}; ver=$${pair#*:}; \
-		awk -v a="$$ver" -v b="$$api_go" 'BEGIN { split(a, pa, "."); split(b, pb, "."); for (i = 1; i <= 3; i++) { if (pa[i]+0 < pb[i]+0) exit 1; if (pa[i]+0 > pb[i]+0) exit 0 } exit 0 }' || { echo "toolchain-check: $$file Go $$ver < api/go.mod minimum $$api_go"; exit 1; }; \
+		[ "$$ver" = "$$api_go" ] || { echo "toolchain-check: $$file Go $$ver != api/go.mod ($$api_go)"; exit 1; }; \
 	done; \
 	[ "$$ci_lint" = "$(GOLANGCI_LINT_VERSION)" ] || { echo "toolchain-check: CI golangci-lint ($$ci_lint) != Makefile ($(GOLANGCI_LINT_VERSION))"; exit 1; }; \
 	[ "$$ci_vuln" = "$(GOVULNCHECK_VERSION)" ] || { echo "toolchain-check: CI govulncheck ($$ci_vuln) != Makefile ($(GOVULNCHECK_VERSION))"; exit 1; }; \
