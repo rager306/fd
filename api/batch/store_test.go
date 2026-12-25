@@ -581,24 +581,50 @@ func TestAtomicWriteAndStreamFailOnDirSyncError(t *testing.T) {
 	}
 }
 
-func TestStoreCreateGeneratedFileForBatchDirSyncFailure(t *testing.T) {
-	dir := t.TempDir()
-	now := time.Unix(1700000000, 0)
-	store := mustNewTestStore(t, dir, now)
-
+func writeStoreTempFile(t *testing.T, store *Store, content string) string {
+	t.Helper()
 	tmp, err := store.TempFile("gen")
 	if err != nil {
 		t.Fatalf("TempFile: %v", err)
 	}
 	tmpPath := tmp.Name()
-	if _, err := tmp.WriteString("{\"ok\":true}\n"); err != nil {
+	if _, err := tmp.WriteString(content); err != nil {
 		_ = tmp.Close()
 		t.Fatalf("write temp file: %v", err)
 	}
 	if err := tmp.Close(); err != nil {
 		t.Fatalf("close temp file: %v", err)
 	}
+	return tmpPath
+}
 
+func assertGeneratedFileRolledBack(t *testing.T, store *Store, label string) {
+	t.Helper()
+	if got := store.UsedStorageBytes(); got != 0 {
+		t.Fatalf("UsedStorageBytes %s = %d, want 0", label, got)
+	}
+	if files := store.ListFiles(); len(files) != 0 {
+		t.Fatalf("ListFiles count %s = %d, want 0", label, len(files))
+	}
+	entries, err := os.ReadDir(store.filesDir)
+	if err != nil {
+		t.Fatalf("ReadDir(filesDir) %s: %v", label, err)
+	}
+	if len(entries) != 0 {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("filesDir entries %s = %v, want empty", label, names)
+	}
+}
+
+func TestStoreCreateGeneratedFileForBatchDirSyncFailure(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Unix(1700000000, 0)
+	store := mustNewTestStore(t, dir, now)
+
+	tmpPath := writeStoreTempFile(t, store, "{\"ok\":true}\n")
 	sentinel := errors.New("injected generated dir sync failure")
 	orig := syncDirectory
 	var syncedDir string
@@ -618,39 +644,11 @@ func TestStoreCreateGeneratedFileForBatchDirSyncFailure(t *testing.T) {
 	if syncedDir != store.filesDir {
 		t.Fatalf("syncedDir = %q, want %q", syncedDir, store.filesDir)
 	}
-	if got := store.UsedStorageBytes(); got != 0 {
-		t.Fatalf("UsedStorageBytes = %d, want 0", got)
-	}
-	if files := store.ListFiles(); len(files) != 0 {
-		t.Fatalf("ListFiles count = %d, want 0", len(files))
-	}
-	entries, err := os.ReadDir(store.filesDir)
-	if err != nil {
-		t.Fatalf("ReadDir(filesDir): %v", err)
-	}
-	if len(entries) != 0 {
-		names := make([]string, 0, len(entries))
-		for _, e := range entries {
-			names = append(names, e.Name())
-		}
-		t.Fatalf("filesDir entries after dir sync failure = %v, want empty", names)
-	}
+	assertGeneratedFileRolledBack(t, store, "after dir sync failure")
 
 	// Also verify metadata dir-sync failure after content rename/sync succeeds
 	// rolls back both metadata and content with no file record or quota charge.
-	tmp2, err := store.TempFile("gen")
-	if err != nil {
-		t.Fatalf("TempFile 2: %v", err)
-	}
-	tmpPath2 := tmp2.Name()
-	if _, err := tmp2.WriteString("{\"ok\":true}\n"); err != nil {
-		_ = tmp2.Close()
-		t.Fatalf("write temp file 2: %v", err)
-	}
-	if err := tmp2.Close(); err != nil {
-		t.Fatalf("close temp file 2: %v", err)
-	}
-
+	tmpPath2 := writeStoreTempFile(t, store, "{\"ok\":true}\n")
 	calls := 0
 	syncDirectory = func(d string) error {
 		calls++
@@ -666,23 +664,7 @@ func TestStoreCreateGeneratedFileForBatchDirSyncFailure(t *testing.T) {
 	if obj2 != nil {
 		t.Fatalf("CreateGeneratedFileForBatch obj2 = %+v, want nil", obj2)
 	}
-	if got := store.UsedStorageBytes(); got != 0 {
-		t.Fatalf("UsedStorageBytes after metadata sync failure = %d, want 0", got)
-	}
-	if files := store.ListFiles(); len(files) != 0 {
-		t.Fatalf("ListFiles count after metadata sync failure = %d, want 0", len(files))
-	}
-	entries, err = os.ReadDir(store.filesDir)
-	if err != nil {
-		t.Fatalf("ReadDir(filesDir) after metadata sync failure: %v", err)
-	}
-	if len(entries) != 0 {
-		names := make([]string, 0, len(entries))
-		for _, e := range entries {
-			names = append(names, e.Name())
-		}
-		t.Fatalf("filesDir entries after metadata sync failure = %v, want empty", names)
-	}
+	assertGeneratedFileRolledBack(t, store, "after metadata sync failure")
 }
 
 func TestWriteJSONAtomicRestoresPreviousMetadataOnDirSyncError(t *testing.T) {
@@ -742,6 +724,13 @@ func TestWriteJSONAtomicRestoresPreviousMetadataOnDirSyncError(t *testing.T) {
 	}
 }
 
+func assertErrorListMetadata(t *testing.T, label string, errs *ErrorList, wantTotal int) {
+	t.Helper()
+	if errs == nil || errs.TotalErrors != wantTotal || !errs.Truncated {
+		t.Fatalf("%s Errors = %+v, want total_errors=%d truncated=true", label, errs, wantTotal)
+	}
+}
+
 func TestCloneJobAndStoreRoundTripPreserveErrorListMetadata(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Unix(1700000000, 0)
@@ -768,11 +757,9 @@ func TestCloneJobAndStoreRoundTripPreserveErrorListMetadata(t *testing.T) {
 	}
 
 	cloned := cloneJob(orig)
-	if cloned.Errors == nil {
-		t.Fatal("cloneJob dropped Errors")
-	}
-	if cloned.Errors.Object != ObjectList || cloned.Errors.TotalErrors != 75 || !cloned.Errors.Truncated {
-		t.Fatalf("cloneJob Errors = %+v, want object=%q total_errors=75 truncated=true", cloned.Errors, ObjectList)
+	assertErrorListMetadata(t, "cloneJob", cloned.Errors, 75)
+	if cloned.Errors.Object != ObjectList {
+		t.Fatalf("cloneJob Errors.Object = %q, want %q", cloned.Errors.Object, ObjectList)
 	}
 	cloned.Errors.Data[0].Message = "mutated"
 	if orig.Errors.Data[0].Message != "bad json" {
@@ -786,9 +773,7 @@ func TestCloneJobAndStoreRoundTripPreserveErrorListMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetBatch: %v", err)
 	}
-	if got.Errors == nil || got.Errors.TotalErrors != 75 || !got.Errors.Truncated {
-		t.Fatalf("GetBatch Errors = %+v, want total_errors=75 truncated=true", got.Errors)
-	}
+	assertErrorListMetadata(t, "GetBatch", got.Errors, 75)
 
 	updated, err := store.UpdateBatch(batchID, func(b *Job) error {
 		b.Errors.TotalErrors = 80
@@ -797,14 +782,11 @@ func TestCloneJobAndStoreRoundTripPreserveErrorListMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpdateBatch: %v", err)
 	}
-	if updated.Errors == nil || updated.Errors.TotalErrors != 80 || !updated.Errors.Truncated {
-		t.Fatalf("UpdateBatch Errors = %+v, want total_errors=80 truncated=true", updated.Errors)
-	}
+	assertErrorListMetadata(t, "UpdateBatch", updated.Errors, 80)
+
 	gotAfter, err := store.GetBatch(batchID)
 	if err != nil {
 		t.Fatalf("GetBatch after update: %v", err)
 	}
-	if gotAfter.Errors == nil || gotAfter.Errors.TotalErrors != 80 || !gotAfter.Errors.Truncated {
-		t.Fatalf("GetBatch after update Errors = %+v, want total_errors=80 truncated=true", gotAfter.Errors)
-	}
+	assertErrorListMetadata(t, "GetBatch after update", gotAfter.Errors, 80)
 }

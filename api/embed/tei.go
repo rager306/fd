@@ -186,11 +186,6 @@ func (c *TEIClient) Embed(ctx context.Context, texts []string) ([][]float32, err
 	if len(texts) == 0 {
 		return nil, fmt.Errorf("no texts provided")
 	}
-	if err := c.checkCircuitOpen(); err != nil {
-		c.observeError(teiErrReasonCircuitOpen)
-		return nil, err
-	}
-
 	// Send the FULL slice as TEI input. TEI accepts both single string and
 	// []string via the OpenAI-compatible endpoint (the spec's "input" field
 	// is defined as either). Previously this code used texts[0] only,
@@ -214,6 +209,12 @@ func (c *TEIClient) Embed(ctx context.Context, texts []string) ([][]float32, err
 		return nil, fmt.Errorf("marshal error: %w", err)
 	}
 
+	isProbe, err := c.checkCircuitOpen()
+	if err != nil {
+		c.observeError(teiErrReasonCircuitOpen)
+		return nil, err
+	}
+
 	c.reportBatchFill(len(texts))
 
 	maxAttempts := c.retryMaxAttempts
@@ -224,23 +225,19 @@ func (c *TEIClient) Embed(ctx context.Context, texts []string) ([][]float32, err
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		embeddings, retriable, err := c.doEmbedRequest(ctx, jsonBody, len(texts))
 		if err == nil {
-			c.recordTEISuccess()
+			c.recordTEISuccess(isProbe)
 			return embeddings, nil
 		}
 		lastErr = err
 		if !retriable || attempt == maxAttempts {
-			if !retriable && isInconclusiveTEIError(ctx, err) {
-				c.recordTEIProbeInconclusive()
-			} else {
-				c.recordTEIFailure(retriable)
-			}
+			c.recordTEIFailure(ctx, isProbe, retriable, err)
 			if retriable && attempt == maxAttempts {
 				return nil, fmt.Errorf("TEI retry exhausted after %d attempts: %w", attempt, err)
 			}
 			return nil, err
 		}
 		if err := c.sleep(ctx, c.retryBackoff(attempt)); err != nil {
-			c.recordTEIFailure(true)
+			c.recordTEIFailure(ctx, isProbe, false, err)
 			return nil, fmt.Errorf("TEI retry backoff: %w", err)
 		}
 	}
@@ -448,26 +445,29 @@ func (c *TEIClient) retryBackoff(attempt int) time.Duration {
 	return backoff/2 + time.Duration(rand.Int64N(int64(backoff/2)+1)) //nolint:gosec // G404: retry jitter only; unpredictability is not a security requirement
 }
 
-func (c *TEIClient) checkCircuitOpen() error {
+func (c *TEIClient) checkCircuitOpen() (isProbe bool, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.circuitOpenUntil.IsZero() {
-		return nil
+		return false, nil
 	}
 	if c.circuitProbeInFlight {
-		return fmt.Errorf("TEI circuit open until %s after %d consecutive retriable failures (probe in flight)", c.circuitOpenUntil.Format(time.RFC3339Nano), c.consecutiveFailures)
+		return false, fmt.Errorf("TEI circuit open until %s after %d consecutive retriable failures (probe in flight)", c.circuitOpenUntil.Format(time.RFC3339Nano), c.consecutiveFailures)
 	}
 	now := c.now()
 	if now.Before(c.circuitOpenUntil) {
-		return fmt.Errorf("TEI circuit open until %s after %d consecutive retriable failures", c.circuitOpenUntil.Format(time.RFC3339Nano), c.consecutiveFailures)
+		return false, fmt.Errorf("TEI circuit open until %s after %d consecutive retriable failures", c.circuitOpenUntil.Format(time.RFC3339Nano), c.consecutiveFailures)
 	}
 	c.circuitProbeInFlight = true
-	return nil
+	return true, nil
 }
 
-func (c *TEIClient) recordTEISuccess() {
+func (c *TEIClient) recordTEISuccess(isProbe bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.circuitProbeInFlight && !isProbe {
+		return
+	}
 	c.consecutiveFailures = 0
 	c.circuitOpenUntil = time.Time{}
 	c.circuitProbeInFlight = false
@@ -477,26 +477,23 @@ func isInconclusiveTEIError(ctx context.Context, err error) bool {
 	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
-func (c *TEIClient) recordTEIProbeInconclusive() {
+func (c *TEIClient) recordTEIFailure(ctx context.Context, isProbe, retriable bool, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.circuitProbeInFlight {
-		return
+	ownsProbe := isProbe && c.circuitProbeInFlight
+	if ownsProbe {
+		c.circuitProbeInFlight = false
 	}
-	c.circuitProbeInFlight = false
-	c.circuitOpenUntil = c.now().Add(c.circuitCooldown)
-}
-
-func (c *TEIClient) recordTEIFailure(retriable bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	wasProbe := c.circuitProbeInFlight
-	c.circuitProbeInFlight = false
 	if !retriable {
-		if wasProbe {
-			c.consecutiveFailures = 0
-			c.circuitOpenUntil = time.Time{}
+		if !ownsProbe {
+			return
 		}
+		if isInconclusiveTEIError(ctx, err) {
+			c.circuitOpenUntil = c.now().Add(c.circuitCooldown)
+			return
+		}
+		c.consecutiveFailures = 0
+		c.circuitOpenUntil = time.Time{}
 		return
 	}
 	c.consecutiveFailures++

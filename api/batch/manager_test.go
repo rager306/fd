@@ -1919,41 +1919,51 @@ func TestIngestVectorsCancelsWhileWaitingForBatchLock(t *testing.T) {
 	assertNoIngestSpoolFiles(t, store)
 }
 
-func TestLockBatchPrunesRefCountedEntries(t *testing.T) {
-	dir := t.TempDir()
-	store := mustNewTestStore(t, dir, time.Now())
-	mgr := NewManager(Config{StorageDir: dir, ModelID: "m"}, store, newDeterministicEmbedder(), nil, nil, nil, nil, MetricsHooks{})
-	defer func() { _ = mgr.Close() }()
-
-	lockMapState := func(batchID string) (mapLen, refs int, exists bool) {
-		mgr.batchLocksMu.Lock()
-		defer mgr.batchLocksMu.Unlock()
-		entry, ok := mgr.batchLocks[batchID]
-		if !ok {
-			return len(mgr.batchLocks), 0, false
-		}
-		return len(mgr.batchLocks), entry.refs, true
+func batchLockMapState(mgr *Manager, batchID string) (mapLen, refs int, exists bool) {
+	mgr.batchLocksMu.Lock()
+	defer mgr.batchLocksMu.Unlock()
+	entry, ok := mgr.batchLocks[batchID]
+	if !ok {
+		return len(mgr.batchLocks), 0, false
 	}
+	return len(mgr.batchLocks), entry.refs, true
+}
 
-	const batchID = "batch_lock_prune"
+func assertBatchLockState(t *testing.T, mgr *Manager, batchID, label string, wantLen, wantRefs int, wantExists bool) {
+	t.Helper()
+	n, refs, exists := batchLockMapState(mgr, batchID)
+	if n != wantLen || refs != wantRefs || exists != wantExists {
+		t.Fatalf("%s: len=%d refs=%d exists=%v, want %d/%d/%v", label, n, refs, exists, wantLen, wantRefs, wantExists)
+	}
+}
 
-	// Already-canceled context must fail fast without creating an entry.
+func waitForBatchLockRefs(mgr *Manager, batchID string, wantRefs int, timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if _, refs, _ := batchLockMapState(mgr, batchID); refs == wantRefs {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func assertLockBatchPreCanceledNoEntry(t *testing.T, mgr *Manager, batchID string) {
+	t.Helper()
 	canceledCtx, cancelNow := context.WithCancel(context.Background())
 	cancelNow()
 	if _, err := mgr.lockBatch(canceledCtx, batchID); !errors.Is(err, context.Canceled) {
 		t.Fatalf("pre-canceled lockBatch err = %v, want context.Canceled", err)
 	}
-	if n, _, exists := lockMapState(batchID); n != 0 || exists {
-		t.Fatalf("pre-canceled lockBatch mutated map: len=%d exists=%v", n, exists)
-	}
+	assertBatchLockState(t, mgr, batchID, "pre-canceled lockBatch mutated map", 0, 0, false)
+}
 
+func assertLockBatchWaiterAndCancelPrune(t *testing.T, mgr *Manager, batchID string) {
+	t.Helper()
 	unlock1, err := mgr.lockBatch(context.Background(), batchID)
 	if err != nil {
 		t.Fatalf("lockBatch 1: %v", err)
 	}
-	if n, refs, exists := lockMapState(batchID); n != 1 || refs != 1 || !exists {
-		t.Fatalf("while held: len=%d refs=%d exists=%v, want 1/1/true", n, refs, exists)
-	}
+	assertBatchLockState(t, mgr, batchID, "while held", 1, 1, true)
 
 	// Start a waiter that will acquire after unlock1 releases.
 	waiterAcquired := make(chan func(), 1)
@@ -1967,16 +1977,8 @@ func TestLockBatchPrunesRefCountedEntries(t *testing.T) {
 		waiterAcquired <- u
 	}()
 
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if _, refs, _ := lockMapState(batchID); refs == 2 {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
-	if n, refs, exists := lockMapState(batchID); n != 1 || refs != 2 || !exists {
-		t.Fatalf("with waiter: len=%d refs=%d exists=%v, want 1/2/true", n, refs, exists)
-	}
+	waitForBatchLockRefs(mgr, batchID, 2, time.Second)
+	assertBatchLockState(t, mgr, batchID, "with waiter", 1, 2, true)
 
 	// A canceled waiter must decrement refs without leaking or breaking the other waiter.
 	waitCtx, cancelWait := context.WithTimeout(context.Background(), 30*time.Millisecond)
@@ -1984,9 +1986,7 @@ func TestLockBatchPrunesRefCountedEntries(t *testing.T) {
 	if _, err := mgr.lockBatch(waitCtx, batchID); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("canceled waiter err = %v, want context.DeadlineExceeded", err)
 	}
-	if n, refs, exists := lockMapState(batchID); n != 1 || refs != 2 || !exists {
-		t.Fatalf("after canceled waiter: len=%d refs=%d exists=%v, want 1/2/true", n, refs, exists)
-	}
+	assertBatchLockState(t, mgr, batchID, "after canceled waiter", 1, 2, true)
 
 	// Release holder; waiter must acquire and map must still have 1 entry.
 	unlock1()
@@ -1998,28 +1998,34 @@ func TestLockBatchPrunesRefCountedEntries(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("waiter did not acquire after holder released")
 	}
-	if n, refs, exists := lockMapState(batchID); n != 1 || refs != 1 || !exists {
-		t.Fatalf("while waiter holds: len=%d refs=%d exists=%v, want 1/1/true", n, refs, exists)
-	}
+	assertBatchLockState(t, mgr, batchID, "while waiter holds", 1, 1, true)
 
 	// Release last holder; entry must be pruned.
 	unlock2()
-	if n, _, exists := lockMapState(batchID); n != 0 || exists {
-		t.Fatalf("after final release: len=%d exists=%v, want 0/false", n, exists)
-	}
+	assertBatchLockState(t, mgr, batchID, "after final release", 0, 0, false)
+}
 
-	// Sequential re-lock after prune must succeed and prune again.
+func assertLockBatchRelockAfterPrune(t *testing.T, mgr *Manager, batchID string) {
+	t.Helper()
 	unlock3, err := mgr.lockBatch(context.Background(), batchID)
 	if err != nil {
 		t.Fatalf("re-lock after prune: %v", err)
 	}
-	if n, refs, exists := lockMapState(batchID); n != 1 || refs != 1 || !exists {
-		t.Fatalf("while re-locked: len=%d refs=%d exists=%v, want 1/1/true", n, refs, exists)
-	}
+	assertBatchLockState(t, mgr, batchID, "while re-locked", 1, 1, true)
 	unlock3()
-	if n, _, exists := lockMapState(batchID); n != 0 || exists {
-		t.Fatalf("after re-lock release: len=%d exists=%v, want 0/false", n, exists)
-	}
+	assertBatchLockState(t, mgr, batchID, "after re-lock release", 0, 0, false)
+}
+
+func TestLockBatchPrunesRefCountedEntries(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m"}, store, newDeterministicEmbedder(), nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	const batchID = "batch_lock_prune"
+	assertLockBatchPreCanceledNoEntry(t, mgr, batchID)
+	assertLockBatchWaiterAndCancelPrune(t, mgr, batchID)
+	assertLockBatchRelockAfterPrune(t, mgr, batchID)
 }
 
 func TestLockBatchMutualExclusionAndPruneUnderContention(t *testing.T) {

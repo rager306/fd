@@ -25,7 +25,7 @@ Returns a JSON object with a `status` field and optional `runtime` metadata bloc
     "model": "deepvk/USER-bge-m3",
     "dimensions": 1024,
     "production_default": true,
-    "cache_namespace": "embed:cache:v2:m<model-hash>:",
+    "cache_namespace": "v2:m<12-hex-sha256>",
     "max_batch_requests": 4,
     "max_client_batch_size": 32,
     "max_batch_tokens": 8192,
@@ -181,7 +181,7 @@ Valkey keys are namespaced by:
 
 The default effective namespace includes the hashed active model identity (`v2:m<12-hex-sha256>` when `MODEL_ID` is set and `EMBEDDING_MODEL_ID` is unset), so changing `MODEL_ID` without flushing Valkey is safe only because the effective namespace changes; if `EMBEDDING_MODEL_ID` is set explicitly, update it, bump `EMBEDDING_CACHE_VERSION`, or flush the namespace on model changes.
 
-The effective namespace string appears in `/health` as `runtime.cache_namespace`. Clients sharing a Valkey instance with other services should verify they use compatible or disjoint namespaces to avoid key collisions.
+The effective namespace string appears in `/health` as `runtime.cache_namespace` (`ValkeyCacheNamespace.String()`, without the `embed:cache:` key prefix or trailing separator). Clients sharing a Valkey instance with other services should verify they use compatible or disjoint namespaces to avoid key collisions.
 
 ### Cache TTL and expiry
 

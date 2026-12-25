@@ -1099,25 +1099,32 @@ func streamToFileAtomic(destPath string, r io.Reader, maxBytes int64, limitErr e
 	if written > maxBytes {
 		return 0, fmt.Errorf("%w: limit %d bytes", limitErr, maxBytes)
 	}
+	committed, err := commitUploadFile(tmp, tmpPath, destPath, dir)
+	success = committed
+	if err != nil {
+		return 0, err
+	}
+	return written, nil
+}
+
+func commitUploadFile(tmp *os.File, tmpPath, destPath, dir string) (committed bool, err error) {
 	if err := tmp.Sync(); err != nil {
-		return 0, fmt.Errorf("sync upload file: %w", err)
+		return false, fmt.Errorf("sync upload file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return 0, fmt.Errorf("close upload file: %w", err)
+		return false, fmt.Errorf("close upload file: %w", err)
 	}
 	if err := os.Chmod(tmpPath, filePerm); err != nil {
-		return 0, fmt.Errorf("chmod upload file: %w", err)
+		return false, fmt.Errorf("chmod upload file: %w", err)
 	}
 	if err := os.Rename(tmpPath, destPath); err != nil {
-		return 0, fmt.Errorf("commit upload file: %w", err)
+		return false, fmt.Errorf("commit upload file: %w", err)
 	}
 	if err := syncDirectory(dir); err != nil {
-		success = true
 		_ = os.Remove(destPath)
-		return 0, fmt.Errorf("sync upload directory: %w", err)
+		return true, fmt.Errorf("sync upload directory: %w", err)
 	}
-	success = true
-	return written, nil
+	return true, nil
 }
 
 func writeJSONAtomic(destPath string, value any) error {
@@ -1126,35 +1133,21 @@ func writeJSONAtomic(destPath string, value any) error {
 		return fmt.Errorf("marshal %s: %w", filepath.Base(destPath), err)
 	}
 	dir := filepath.Dir(destPath)
-	tmp, err := os.CreateTemp(dir, "meta-*.tmp")
+	tmpPath, err := writeTempMetadataFile(dir, payload)
 	if err != nil {
-		return fmt.Errorf("create temp metadata file: %w", err)
+		return err
 	}
-	tmpPath := tmp.Name()
-	success := false
+	renamed := false
 	backupPath := ""
 	keepBackup := false
 	defer func() {
-		if !success {
-			_ = tmp.Close()
+		if !renamed {
 			_ = os.Remove(tmpPath)
 		}
 		if backupPath != "" && !keepBackup {
 			_ = os.Remove(backupPath)
 		}
 	}()
-	if _, err := tmp.Write(payload); err != nil {
-		return fmt.Errorf("write temp metadata file: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		return fmt.Errorf("sync temp metadata file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp metadata file: %w", err)
-	}
-	if err := os.Chmod(tmpPath, filePerm); err != nil {
-		return fmt.Errorf("chmod temp metadata file: %w", err)
-	}
 	var existed bool
 	backupPath, existed, err = createHardLinkBackup(destPath, dir)
 	if err != nil {
@@ -1163,28 +1156,63 @@ func writeJSONAtomic(destPath string, value any) error {
 	if err := os.Rename(tmpPath, destPath); err != nil {
 		return fmt.Errorf("commit metadata file: %w", err)
 	}
+	renamed = true
 	if err := syncDirectory(dir); err != nil {
-		success = true
 		syncErr := fmt.Errorf("sync metadata directory: %w", err)
 		var rollbackErr error
-		if existed {
-			if rerr := os.Rename(backupPath, destPath); rerr != nil {
-				keepBackup = true
-				rollbackErr = fmt.Errorf("restore metadata backup: %w", rerr)
-			} else {
-				backupPath = ""
-			}
-		} else if rerr := os.Remove(destPath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-			rollbackErr = fmt.Errorf("remove uncommitted metadata file: %w", rerr)
+		keepBackup, rollbackErr = rollbackMetadataRename(destPath, backupPath, dir, existed)
+		if existed && !keepBackup {
+			backupPath = ""
 		}
-		_ = syncDirectory(dir)
 		if rollbackErr != nil {
 			return errors.Join(syncErr, rollbackErr)
 		}
 		return syncErr
 	}
-	success = true
 	return nil
+}
+
+func writeTempMetadataFile(dir string, payload []byte) (string, error) {
+	tmp, err := os.CreateTemp(dir, "meta-*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("create temp metadata file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	ready := false
+	defer func() {
+		if !ready {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(payload); err != nil {
+		return "", fmt.Errorf("write temp metadata file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return "", fmt.Errorf("sync temp metadata file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("close temp metadata file: %w", err)
+	}
+	if err := os.Chmod(tmpPath, filePerm); err != nil {
+		return "", fmt.Errorf("chmod temp metadata file: %w", err)
+	}
+	ready = true
+	return tmpPath, nil
+}
+
+func rollbackMetadataRename(destPath, backupPath, dir string, existed bool) (keepBackup bool, err error) {
+	if existed {
+		if rerr := os.Rename(backupPath, destPath); rerr != nil {
+			_ = syncDirectory(dir)
+			return true, fmt.Errorf("restore metadata backup: %w", rerr)
+		}
+	} else if rerr := os.Remove(destPath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		_ = syncDirectory(dir)
+		return false, fmt.Errorf("remove uncommitted metadata file: %w", rerr)
+	}
+	_ = syncDirectory(dir)
+	return false, nil
 }
 
 func createHardLinkBackup(destPath, dir string) (backupPath string, existed bool, err error) {

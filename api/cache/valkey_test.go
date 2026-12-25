@@ -344,83 +344,81 @@ func TestValkeyCacheOptionsFromEnvNamespace(t *testing.T) {
 	}
 }
 
-func TestValkeyCacheOptionsFromEnvModelIDFallback(t *testing.T) {
-	t.Run("fallback_populates_model_id_and_namespace", func(t *testing.T) {
-		clearValkeyCacheEnv(t)
+func TestValkeyCacheOptionsFromEnvModelIDFallbackPopulatesNamespace(t *testing.T) {
+	clearValkeyCacheEnv(t)
 
-		opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "deepvk/USER-bge-m3")
-		if err != nil {
-			t.Fatalf("options: %v", err)
-		}
-		if opts.Namespace.ModelID != "deepvk/USER-bge-m3" {
-			t.Fatalf("ModelID=%q, want %q", opts.Namespace.ModelID, "deepvk/USER-bge-m3")
-		}
-		ns := opts.Namespace.String()
-		if !strings.HasPrefix(ns, "v2:m") {
-			t.Fatalf("Namespace.String()=%q, want prefix v2:m", ns)
-		}
-		if strings.Contains(ns, "deepvk/USER-bge-m3") {
-			t.Fatalf("Namespace.String()=%q should hash model ID instead of embedding raw value", ns)
-		}
-		c, err := NewValkeyCacheWithOptions("127.0.0.1:0", opts)
-		if err != nil {
-			t.Fatalf("new cache: %v", err)
-		}
-		defer closeValkeyCache(t, c)
-		key := c.key("hello", 1024)
-		if !strings.HasPrefix(key, "embed:cache:v2:m") {
-			t.Fatalf("key=%q, want prefix embed:cache:v2:m", key)
-		}
-		if key == (&ValkeyCache{prefix: "embed:cache:", namespace: "v2", keyFastPath: true}).key("hello", 1024) {
-			t.Fatalf("fallback model ID should isolate key from legacy v2 namespace")
-		}
-	})
+	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "deepvk/USER-bge-m3")
+	if err != nil {
+		t.Fatalf("options: %v", err)
+	}
+	if opts.Namespace.ModelID != "deepvk/USER-bge-m3" {
+		t.Fatalf("ModelID=%q, want %q", opts.Namespace.ModelID, "deepvk/USER-bge-m3")
+	}
+	ns := opts.Namespace.String()
+	if !strings.HasPrefix(ns, "v2:m") {
+		t.Fatalf("Namespace.String()=%q, want prefix v2:m", ns)
+	}
+	if strings.Contains(ns, "deepvk/USER-bge-m3") {
+		t.Fatalf("Namespace.String()=%q should hash model ID instead of embedding raw value", ns)
+	}
+	c, err := NewValkeyCacheWithOptions("127.0.0.1:0", opts)
+	if err != nil {
+		t.Fatalf("new cache: %v", err)
+	}
+	defer closeValkeyCache(t, c)
+	key := c.key("hello", 1024)
+	if !strings.HasPrefix(key, "embed:cache:v2:m") {
+		t.Fatalf("key=%q, want prefix embed:cache:v2:m", key)
+	}
+	if key == (&ValkeyCache{prefix: "embed:cache:", namespace: "v2", keyFastPath: true}).key("hello", 1024) {
+		t.Fatalf("fallback model ID should isolate key from legacy v2 namespace")
+	}
+}
 
-	t.Run("whitespace_fallback_is_trimmed", func(t *testing.T) {
-		clearValkeyCacheEnv(t)
+func TestValkeyCacheOptionsFromEnvModelIDFallbackTrimsWhitespace(t *testing.T) {
+	clearValkeyCacheEnv(t)
 
-		opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "  deepvk/USER-bge-m3  ")
-		if err != nil {
-			t.Fatalf("options: %v", err)
-		}
-		if opts.Namespace.ModelID != "deepvk/USER-bge-m3" {
-			t.Fatalf("ModelID=%q, want trimmed %q", opts.Namespace.ModelID, "deepvk/USER-bge-m3")
-		}
-		wantNS := (&ValkeyCacheNamespace{CacheVersion: "v2", ModelID: "deepvk/USER-bge-m3"}).String()
-		if got := opts.Namespace.String(); got != wantNS {
-			t.Fatalf("Namespace.String()=%q, want %q", got, wantNS)
-		}
-	})
+	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "  deepvk/USER-bge-m3  ")
+	if err != nil {
+		t.Fatalf("options: %v", err)
+	}
+	if opts.Namespace.ModelID != "deepvk/USER-bge-m3" {
+		t.Fatalf("ModelID=%q, want trimmed %q", opts.Namespace.ModelID, "deepvk/USER-bge-m3")
+	}
+	wantNS := (&ValkeyCacheNamespace{CacheVersion: "v2", ModelID: "deepvk/USER-bge-m3"}).String()
+	if got := opts.Namespace.String(); got != wantNS {
+		t.Fatalf("Namespace.String()=%q, want %q", got, wantNS)
+	}
+}
 
-	t.Run("explicit_env_wins_over_fallback", func(t *testing.T) {
-		clearValkeyCacheEnv(t)
-		t.Setenv("EMBEDDING_MODEL_ID", "custom/override-model")
+func TestValkeyCacheOptionsFromEnvModelIDExplicitEnvWins(t *testing.T) {
+	clearValkeyCacheEnv(t)
+	t.Setenv("EMBEDDING_MODEL_ID", "custom/override-model")
 
-		opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "deepvk/USER-bge-m3")
-		if err != nil {
-			t.Fatalf("options: %v", err)
-		}
-		if opts.Namespace.ModelID != "custom/override-model" {
-			t.Fatalf("ModelID=%q, want %q", opts.Namespace.ModelID, "custom/override-model")
-		}
-		wantNS := (&ValkeyCacheNamespace{CacheVersion: "v2", ModelID: "custom/override-model"}).String()
-		if got := opts.Namespace.String(); got != wantNS {
-			t.Fatalf("Namespace.String()=%q, want %q", got, wantNS)
-		}
-	})
+	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "deepvk/USER-bge-m3")
+	if err != nil {
+		t.Fatalf("options: %v", err)
+	}
+	if opts.Namespace.ModelID != "custom/override-model" {
+		t.Fatalf("ModelID=%q, want %q", opts.Namespace.ModelID, "custom/override-model")
+	}
+	wantNS := (&ValkeyCacheNamespace{CacheVersion: "v2", ModelID: "custom/override-model"}).String()
+	if got := opts.Namespace.String(); got != wantNS {
+		t.Fatalf("Namespace.String()=%q, want %q", got, wantNS)
+	}
+}
 
-	t.Run("whitespace_env_falls_back_to_default", func(t *testing.T) {
-		clearValkeyCacheEnv(t)
-		t.Setenv("EMBEDDING_MODEL_ID", "   ")
+func TestValkeyCacheOptionsFromEnvModelIDWhitespaceEnvFallsBack(t *testing.T) {
+	clearValkeyCacheEnv(t)
+	t.Setenv("EMBEDDING_MODEL_ID", "   ")
 
-		opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "  fallback-model  ")
-		if err != nil {
-			t.Fatalf("options: %v", err)
-		}
-		if opts.Namespace.ModelID != "fallback-model" {
-			t.Fatalf("ModelID=%q, want %q", opts.Namespace.ModelID, "fallback-model")
-		}
-	})
+	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "  fallback-model  ")
+	if err != nil {
+		t.Fatalf("options: %v", err)
+	}
+	if opts.Namespace.ModelID != "fallback-model" {
+		t.Fatalf("ModelID=%q, want %q", opts.Namespace.ModelID, "fallback-model")
+	}
 }
 
 func seedCanonicalValkeyTexts(t *testing.T, srv *fakeRESPServer, vc *ValkeyCache, total int) []string {

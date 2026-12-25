@@ -1208,30 +1208,85 @@ func TestTEIClientHalfOpenSingleProbeSucceeds(t *testing.T) {
 	}
 }
 
+type probeGate struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func newProbeGate() *probeGate {
+	return &probeGate{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+}
+
+func (g *probeGate) close() {
+	g.once.Do(func() { close(g.release) })
+}
+
+func tripTEICircuit(t *testing.T, client *TEIClient, count int) {
+	t.Helper()
+	for i := range count {
+		if _, err := client.Embed(context.Background(), []string{"x"}); err == nil {
+			t.Fatalf("call %d: Embed error = nil, want 503 error", i+1)
+		}
+	}
+}
+
+func startAsyncEmbed(ctx context.Context, client *TEIClient, text string) <-chan error {
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := client.Embed(ctx, []string{text})
+		errCh <- err
+	}()
+	return errCh
+}
+
+func assertCircuitOpenCall(t *testing.T, client *TEIClient, metrics *teiCircuitMetrics, calls *atomic.Int32, wantCalls int32, label string, wantSubstrs ...string) {
+	t.Helper()
+	metrics.reset()
+	_, err := client.Embed(context.Background(), []string{label})
+	if err == nil || !strings.Contains(err.Error(), "TEI circuit open") {
+		t.Fatalf("Embed(%s) err = %v, want TEI circuit open", label, err)
+	}
+	for _, sub := range wantSubstrs {
+		if !strings.Contains(err.Error(), sub) {
+			t.Fatalf("Embed(%s) err = %v, want substring %q", label, err, sub)
+		}
+	}
+	metrics.assertCircuitOpenFastFail(t)
+	if got := calls.Load(); got != wantCalls {
+		t.Fatalf("upstream calls on %s = %d, want %d", label, got, wantCalls)
+	}
+}
+
+func assertEmbedSuccess(t *testing.T, client *TEIClient, text string) {
+	t.Helper()
+	if _, err := client.Embed(context.Background(), []string{text}); err != nil {
+		t.Fatalf("Embed(%s) err = %v, want nil", text, err)
+	}
+}
+
 func TestTEIClientHalfOpenFailedRetriableProbeReopensCooldown(t *testing.T) {
 	okBody := marshalTEIBase64Embeddings(t, makeTestVector(testExpectedDim, 1))
 	clock := &fakeClock{now: time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)}
 
 	var calls atomic.Int32
-	probe1Started := make(chan struct{})
-	releaseProbe1 := make(chan struct{})
-	probe2Started := make(chan struct{})
-	releaseProbe2 := make(chan struct{})
-	var closeProbe1Once, closeProbe2Once sync.Once
-	closeRelease1 := func() { closeProbe1Once.Do(func() { close(releaseProbe1) }) }
-	closeRelease2 := func() { closeProbe2Once.Do(func() { close(releaseProbe2) }) }
+	probe1 := newProbeGate()
+	probe2 := newProbeGate()
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		switch calls.Add(1) {
 		case 1, 2, 3:
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 		case 4:
-			close(probe1Started)
-			<-releaseProbe1
+			close(probe1.started)
+			<-probe1.release
 			http.Error(w, "still unavailable", http.StatusServiceUnavailable)
 		case 5:
-			close(probe2Started)
-			<-releaseProbe2
+			close(probe2.started)
+			<-probe2.release
 			w.Header().Set(testContentTypeHdr, testContentTypeJSON)
 			_, _ = w.Write(okBody)
 		default:
@@ -1240,79 +1295,42 @@ func TestTEIClientHalfOpenFailedRetriableProbeReopensCooldown(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	defer closeRelease1()
-	defer closeRelease2()
+	defer probe1.close()
+	defer probe2.close()
 
 	metrics := &teiCircuitMetrics{}
 	client := NewTEIClient(server.URL, testTEIModel, server.Client()).WithObservers(metrics.observers())
 	client.retryMaxAttempts = 1
 	client.now = clock.Now
 
-	for i := range 3 {
-		if _, err := client.Embed(context.Background(), []string{"x"}); err == nil {
-			t.Fatalf("call %d: Embed error = nil, want 503 error", i+1)
-		}
-	}
+	tripTEICircuit(t, client, 3)
 
 	// First half-open probe fails with retriable 503.
 	clock.Advance(client.circuitCooldown)
-	probe1ErrCh := make(chan error, 1)
-	go func() {
-		_, err := client.Embed(context.Background(), []string{"probe1"})
-		probe1ErrCh <- err
-	}()
-	<-probe1Started
+	probe1ErrCh := startAsyncEmbed(context.Background(), client, "probe1")
+	<-probe1.started
+	assertCircuitOpenCall(t, client, metrics, &calls, 4, "blocked1")
 
-	metrics.reset()
-	if _, err := client.Embed(context.Background(), []string{"blocked1"}); err == nil || !strings.Contains(err.Error(), "TEI circuit open") {
-		t.Fatalf("concurrent Embed during probe1 err = %v, want TEI circuit open", err)
-	}
-	metrics.assertCircuitOpenFastFail(t)
-	if got := calls.Load(); got != 4 {
-		t.Fatalf("upstream calls during probe1 = %d, want 4", got)
-	}
-
-	closeRelease1()
+	probe1.close()
 	if err := <-probe1ErrCh; err == nil {
 		t.Fatal("probe1 Embed err = nil, want 503 error")
 	}
 
 	// Circuit is reopened for another full cooldown.
 	clock.Advance(client.circuitCooldown - time.Second)
-	metrics.reset()
-	if _, err := client.Embed(context.Background(), []string{"still-open"}); err == nil || !strings.Contains(err.Error(), "TEI circuit open") {
-		t.Fatalf("Embed before second cooldown elapsed err = %v, want TEI circuit open", err)
-	}
-	metrics.assertCircuitOpenFastFail(t)
-	if got := calls.Load(); got != 4 {
-		t.Fatalf("upstream calls during reopened cooldown = %d, want 4", got)
-	}
+	assertCircuitOpenCall(t, client, metrics, &calls, 4, "still-open")
 
 	// After the next cooldown, exactly one probe is admitted again.
 	clock.Advance(time.Second)
-	probe2ErrCh := make(chan error, 1)
-	go func() {
-		_, err := client.Embed(context.Background(), []string{"probe2"})
-		probe2ErrCh <- err
-	}()
-	<-probe2Started
+	probe2ErrCh := startAsyncEmbed(context.Background(), client, "probe2")
+	<-probe2.started
+	assertCircuitOpenCall(t, client, metrics, &calls, 5, "blocked2")
 
-	metrics.reset()
-	if _, err := client.Embed(context.Background(), []string{"blocked2"}); err == nil || !strings.Contains(err.Error(), "TEI circuit open") {
-		t.Fatalf("concurrent Embed during probe2 err = %v, want TEI circuit open", err)
-	}
-	metrics.assertCircuitOpenFastFail(t)
-	if got := calls.Load(); got != 5 {
-		t.Fatalf("upstream calls during probe2 = %d, want 5", got)
-	}
-
-	closeRelease2()
+	probe2.close()
 	if err := <-probe2ErrCh; err != nil {
 		t.Fatalf("probe2 Embed err = %v, want nil", err)
 	}
-	if _, err := client.Embed(context.Background(), []string{"after"}); err != nil {
-		t.Fatalf("post-probe2 Embed err = %v, want nil", err)
-	}
+	assertEmbedSuccess(t, client, "after")
 	if got := calls.Load(); got != 6 {
 		t.Fatalf("upstream calls after recovery = %d, want 6", got)
 	}
@@ -1364,10 +1382,7 @@ func TestTEIClientHalfOpenCanceledProbeKeepsCircuitOpen(t *testing.T) {
 	clock := &fakeClock{now: time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)}
 
 	var calls atomic.Int32
-	probeStarted := make(chan struct{})
-	releaseCanceledProbe := make(chan struct{})
-	var closeOnce sync.Once
-	closeRelease := func() { closeOnce.Do(func() { close(releaseCanceledProbe) }) }
+	probe := newProbeGate()
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch calls.Add(1) {
@@ -1375,10 +1390,10 @@ func TestTEIClientHalfOpenCanceledProbeKeepsCircuitOpen(t *testing.T) {
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 		case 4:
 			_, _ = io.Copy(io.Discard, r.Body)
-			close(probeStarted)
+			close(probe.started)
 			select {
 			case <-r.Context().Done():
-			case <-releaseCanceledProbe:
+			case <-probe.release:
 			}
 		default:
 			w.Header().Set(testContentTypeHdr, testContentTypeJSON)
@@ -1386,62 +1401,134 @@ func TestTEIClientHalfOpenCanceledProbeKeepsCircuitOpen(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	defer closeRelease()
+	defer probe.close()
 
 	metrics := &teiCircuitMetrics{}
 	client := NewTEIClient(server.URL, testTEIModel, server.Client()).WithObservers(metrics.observers())
 	client.retryMaxAttempts = 1
 	client.now = clock.Now
 
-	for i := range 3 {
-		if _, err := client.Embed(context.Background(), []string{"x"}); err == nil {
-			t.Fatalf("call %d: Embed error = nil, want 503 error", i+1)
-		}
-	}
+	tripTEICircuit(t, client, 3)
 
 	clock.Advance(client.circuitCooldown)
 	probeCtx, cancelProbe := context.WithCancel(context.Background())
 	defer cancelProbe()
 
-	probeErrCh := make(chan error, 1)
-	go func() {
-		_, err := client.Embed(probeCtx, []string{"canceled-probe"})
-		probeErrCh <- err
-	}()
-	<-probeStarted
+	probeErrCh := startAsyncEmbed(probeCtx, client, "canceled-probe")
+	<-probe.started
 	cancelProbe()
 
 	if err := <-probeErrCh; !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled probe err = %v, want context.Canceled", err)
 	}
 
-	metrics.reset()
-	if _, err := client.Embed(context.Background(), []string{"after-cancel"}); err == nil || !strings.Contains(err.Error(), "TEI circuit open") {
-		t.Fatalf("Embed after canceled probe err = %v, want TEI circuit open", err)
-	}
-	metrics.assertCircuitOpenFastFail(t)
-	if got := calls.Load(); got != 4 {
-		t.Fatalf("upstream calls after canceled probe = %d, want 4", got)
-	}
+	assertCircuitOpenCall(t, client, metrics, &calls, 4, "after-cancel")
 
 	clock.Advance(client.circuitCooldown - time.Second)
-	metrics.reset()
-	if _, err := client.Embed(context.Background(), []string{"still-open"}); err == nil || !strings.Contains(err.Error(), "TEI circuit open") {
-		t.Fatalf("Embed before re-armed cooldown elapsed err = %v, want TEI circuit open", err)
-	}
-	metrics.assertCircuitOpenFastFail(t)
-	if got := calls.Load(); got != 4 {
-		t.Fatalf("upstream calls during re-armed cooldown = %d, want 4", got)
-	}
+	assertCircuitOpenCall(t, client, metrics, &calls, 4, "still-open")
 
 	clock.Advance(time.Second)
-	if _, err := client.Embed(context.Background(), []string{"recovery-probe"}); err != nil {
-		t.Fatalf("recovery probe Embed err = %v, want nil", err)
-	}
-	if _, err := client.Embed(context.Background(), []string{"after-recovery"}); err != nil {
-		t.Fatalf("post-recovery Embed err = %v, want nil", err)
-	}
+	assertEmbedSuccess(t, client, "recovery-probe")
+	assertEmbedSuccess(t, client, "after-recovery")
 	if got := calls.Load(); got != 6 {
 		t.Fatalf("upstream calls after recovery = %d, want 6", got)
 	}
+}
+
+func runStaleNonProbeCase(t *testing.T, okBody []byte, cancelStale bool) {
+	t.Helper()
+	clock := &fakeClock{now: time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)}
+
+	var calls atomic.Int32
+	stale := newProbeGate()
+	probe := newProbeGate()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			_, _ = io.Copy(io.Discard, r.Body)
+			close(stale.started)
+			select {
+			case <-stale.release:
+			case <-r.Context().Done():
+				return
+			}
+			http.Error(w, "bad request", http.StatusBadRequest)
+		case 2, 3, 4:
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		case 5:
+			close(probe.started)
+			<-probe.release
+			w.Header().Set(testContentTypeHdr, testContentTypeJSON)
+			_, _ = w.Write(okBody)
+		default:
+			w.Header().Set(testContentTypeHdr, testContentTypeJSON)
+			_, _ = w.Write(okBody)
+		}
+	}))
+	defer server.Close()
+	defer stale.close()
+	defer probe.close()
+
+	metrics := &teiCircuitMetrics{}
+	client := NewTEIClient(server.URL, testTEIModel, server.Client()).WithObservers(metrics.observers())
+	client.retryMaxAttempts = 1
+	client.now = clock.Now
+
+	// Start slow non-probe request while circuit is closed.
+	staleCtx, cancelStaleReq := context.WithCancel(context.Background())
+	defer cancelStaleReq()
+	staleErrCh := startAsyncEmbed(staleCtx, client, "stale")
+	<-stale.started
+
+	tripTEICircuit(t, client, 3)
+
+	// Advance past cooldown and start the single half-open probe.
+	clock.Advance(client.circuitCooldown)
+	probeErrCh := startAsyncEmbed(context.Background(), client, "probe")
+	<-probe.started
+
+	// Finish the stale pre-open request while the real probe is in flight.
+	finishStaleNonProbe(t, cancelStale, cancelStaleReq, stale, staleErrCh)
+
+	// Stale completion must not clear probe ownership or close the circuit,
+	// even if the clock advances past another cooldown.
+	assertCircuitOpenCall(t, client, metrics, &calls, 5, "blocked", "probe in flight")
+	clock.Advance(client.circuitCooldown)
+	assertCircuitOpenCall(t, client, metrics, &calls, 5, "blocked-after-advance", "probe in flight")
+
+	// Release the real probe successfully and verify recovery.
+	probe.close()
+	if err := <-probeErrCh; err != nil {
+		t.Fatalf("probe Embed err = %v, want nil", err)
+	}
+	assertEmbedSuccess(t, client, "after-recovery")
+	if got := calls.Load(); got != 6 {
+		t.Fatalf("upstream calls after recovery = %d, want 6", got)
+	}
+}
+
+func finishStaleNonProbe(t *testing.T, cancel bool, cancelReq context.CancelFunc, stale *probeGate, errCh <-chan error) {
+	t.Helper()
+	if cancel {
+		cancelReq()
+		if err := <-errCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("stale canceled Embed err = %v, want context.Canceled", err)
+		}
+		return
+	}
+	stale.close()
+	if err := <-errCh; err == nil || !strings.Contains(err.Error(), "status 400") {
+		t.Fatalf("stale 400 Embed err = %v, want status 400", err)
+	}
+}
+
+func TestTEIClientStaleNonProbeDoesNotMutateActiveProbe(t *testing.T) {
+	okBody := marshalTEIBase64Embeddings(t, makeTestVector(testExpectedDim, 1))
+	t.Run("non_retriable_400", func(t *testing.T) {
+		runStaleNonProbeCase(t, okBody, false)
+	})
+	t.Run("canceled_context", func(t *testing.T) {
+		runStaleNonProbeCase(t, okBody, true)
+	})
 }
