@@ -324,7 +324,7 @@ func (m *Manager) scheduleValidatedBatch(ctx context.Context, b *Job, parsed *Pa
 	}
 	if misses == 0 {
 		b.FDEstimate = est
-		completedJob, err := m.completeLazy(ctx, b, StatusValidating, parsed, ttl, 0, true)
+		completedJob, err := m.completeLazy(ctx, b, StatusValidating, parsed, ttl, true)
 		if err == nil {
 			return completedJob, nil
 		}
@@ -542,7 +542,7 @@ func (m *Manager) finalizeIngestProgress(
 		RemainingMisses: remaining,
 	}
 	if remaining == 0 {
-		completedBatch, err := m.completeLazy(ctx, b, StatusInProgress, parsed, m.remainingTTL(b), 0, true)
+		completedBatch, err := m.completeLazy(ctx, b, StatusInProgress, parsed, m.remainingTTL(b), true)
 		if err == nil {
 			summary.Status = completedBatch.Status
 			summary.OutputFileID = completedBatch.OutputFileID
@@ -666,7 +666,7 @@ func (m *Manager) tryCompleteLocalBatch(b *Job, parsed *ParsedBatch) (done, retr
 	if !m.canContinueLocalBatch(b.ID) {
 		return true, false
 	}
-	_, err = m.completeLazy(m.ctx, b, StatusInProgress, parsed, m.remainingTTL(b), 0, true)
+	_, err = m.completeLazy(m.ctx, b, StatusInProgress, parsed, m.remainingTTL(b), true)
 	if err == nil || errors.Is(err, ErrInvalidState) {
 		return true, false
 	}
@@ -836,7 +836,6 @@ func (m *Manager) completeLazy(
 	expectedStatus Status,
 	parsed *ParsedBatch,
 	ttl time.Duration,
-	ingestedDelta int,
 	strict bool,
 ) (*Job, error) {
 	walReader, err := m.store.OpenVectorWALReader(b.ID)
@@ -868,7 +867,7 @@ func (m *Manager) completeLazy(
 	var observedStatus Status
 	updated, err := m.store.UpdateBatch(b.ID, func(cur *Job) error {
 		observedStatus = cur.Status
-		return applyBatchCompletion(cur, b, expectedStatus, len(parsed.Requests), completed, failed, ingestedDelta, outFile, errFile, now)
+		return applyBatchCompletion(cur, b, expectedStatus, len(parsed.Requests), completed, failed, outFile, errFile, now)
 	})
 	if err != nil {
 		m.cleanupOrphanFiles(outFile, errFile)
@@ -950,7 +949,7 @@ func (m *Manager) fillCachedVectors(
 func applyBatchCompletion(
 	cur, b *Job,
 	expectedStatus Status,
-	total, completed, failed, ingestedDelta int,
+	total, completed, failed int,
 	outFile, errFile *FileObject,
 	now int64,
 ) error {
@@ -968,9 +967,6 @@ func applyBatchCompletion(
 	if b.FDEstimate != nil && cur.FDEstimate == nil {
 		est := *b.FDEstimate
 		cur.FDEstimate = &est
-	}
-	if cur.FDEstimate != nil && ingestedDelta > 0 {
-		cur.FDEstimate.IngestedVectors += ingestedDelta
 	}
 	if outFile != nil {
 		cur.OutputFileID = outFile.ID
