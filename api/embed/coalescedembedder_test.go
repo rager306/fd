@@ -447,3 +447,220 @@ func TestCoalescingEmbedderRespectsDynamicMaxBatchTextsFn(t *testing.T) {
 		t.Fatalf("max downstream batch = %d, exceeds dynamic cap 4", maxBatch)
 	}
 }
+
+type ctxCancelObserverInner struct {
+	started     chan struct{}
+	ctxCanceled chan error
+	calls       atomic.Int32
+	lastTexts   []string
+	mu          sync.Mutex
+}
+
+func (i *ctxCancelObserverInner) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	i.calls.Add(1)
+	i.mu.Lock()
+	i.lastTexts = append([]string(nil), texts...)
+	i.mu.Unlock()
+	if i.started != nil {
+		select {
+		case <-i.started:
+		default:
+			close(i.started)
+		}
+	}
+	<-ctx.Done()
+	if i.ctxCanceled != nil {
+		i.ctxCanceled <- ctx.Err()
+	}
+	return nil, ctx.Err()
+}
+
+func TestCoalescingEmbedderSoleCallerCancelCancelsInner(t *testing.T) {
+	inner := &ctxCancelObserverInner{
+		started:     make(chan struct{}),
+		ctxCanceled: make(chan error, 1),
+	}
+	co := NewCoalescingEmbedder(inner, 10*time.Millisecond)
+	defer co.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := co.Embed(ctx, []string{"sole-cancel"})
+		errCh <- err
+	}()
+
+	select {
+	case <-inner.started:
+	case <-time.After(time.Second):
+		t.Fatal("inner Embed did not start")
+	}
+
+	cancel()
+	select {
+	case err := <-inner.ctxCanceled:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("inner ctx err = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceling sole caller did not cancel inner Embed ctx")
+	}
+	if err := <-errCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("caller err = %v, want context.Canceled", err)
+	}
+}
+
+func TestCoalescingEmbedderAllCallersCancelCancelsInner(t *testing.T) {
+	inner := &ctxCancelObserverInner{
+		started:     make(chan struct{}),
+		ctxCanceled: make(chan error, 1),
+	}
+	co := NewCoalescingEmbedder(inner, 30*time.Millisecond)
+	defer co.Close()
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	ctxB, cancelB := context.WithCancel(context.Background())
+	errACh := make(chan error, 1)
+	errBCh := make(chan error, 1)
+	go func() { _, err := co.Embed(ctxA, []string{"all-a"}); errACh <- err }()
+	go func() { _, err := co.Embed(ctxB, []string{"all-b"}); errBCh <- err }()
+
+	select {
+	case <-inner.started:
+	case <-time.After(time.Second):
+		t.Fatal("inner Embed did not start")
+	}
+
+	cancelA()
+	select {
+	case err := <-inner.ctxCanceled:
+		t.Fatalf("inner canceled prematurely after only one of two callers canceled: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	cancelB()
+	select {
+	case err := <-inner.ctxCanceled:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("inner ctx err = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceling all callers did not cancel inner Embed ctx")
+	}
+	if err := <-errACh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("caller A err = %v, want context.Canceled", err)
+	}
+	if err := <-errBCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("caller B err = %v, want context.Canceled", err)
+	}
+}
+
+func TestCoalescingEmbedderPreCanceledJobSkippedInFlush(t *testing.T) {
+	inner := &recordingCoalesceInner{}
+	co := NewCoalescingEmbedder(inner, 0)
+	defer co.Close()
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	resCanceled := make(chan coalescedResult, 1)
+	resLive := make(chan coalescedResult, 1)
+	co.flushBatch([]coalescedJob{
+		{ctx: canceledCtx, texts: []string{"skip-me"}, result: resCanceled},
+		{ctx: context.Background(), texts: []string{"keep-me"}, result: resLive},
+	})
+	if r := <-resCanceled; !errors.Is(r.err, context.Canceled) {
+		t.Fatalf("canceled job err = %v, want context.Canceled", r.err)
+	}
+	if r := <-resLive; r.err != nil || len(r.embeddings) != 1 {
+		t.Fatalf("live job result = %+v, want 1 embedding and nil err", r)
+	}
+	inner.mu.Lock()
+	defer inner.mu.Unlock()
+	if len(inner.calls) != 1 || len(inner.calls[0]) != 1 || inner.calls[0][0] != "keep-me" {
+		t.Fatalf("inner calls = %v, want [[keep-me]]", inner.calls)
+	}
+
+	// All pre-canceled: inner must not be called at all.
+	resOnly := make(chan coalescedResult, 1)
+	co.flushBatch([]coalescedJob{
+		{ctx: canceledCtx, texts: []string{"skip-only"}, result: resOnly},
+	})
+	if r := <-resOnly; !errors.Is(r.err, context.Canceled) {
+		t.Fatalf("only canceled job err = %v, want context.Canceled", r.err)
+	}
+	if len(inner.calls) != 1 {
+		t.Fatalf("inner calls = %d, want 1 (all-canceled flush must skip inner)", len(inner.calls))
+	}
+}
+
+type testCtxKey string
+
+type valueCaptureInner struct {
+	mu          sync.Mutex
+	gotVal      any
+	started     chan struct{}
+	ctxCanceled chan error
+	block       bool
+}
+
+func (v *valueCaptureInner) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	v.mu.Lock()
+	v.gotVal = ctx.Value(testCtxKey("req-id"))
+	v.mu.Unlock()
+	if v.started != nil {
+		close(v.started)
+	}
+	if v.block {
+		<-ctx.Done()
+		v.ctxCanceled <- ctx.Err()
+		return nil, ctx.Err()
+	}
+	out := make([][]float32, len(texts))
+	for i := range texts {
+		out[i] = []float32{1}
+	}
+	return out, nil
+}
+
+func TestCoalescingEmbedderSingleCallerPreservesContextValues(t *testing.T) {
+	inner := &valueCaptureInner{}
+	co := NewCoalescingEmbedder(inner, 10*time.Millisecond)
+	defer co.Close()
+
+	callerCtx := context.WithValue(context.Background(), testCtxKey("req-id"), "req-abc-123")
+	got, err := co.Embed(callerCtx, []string{"with-val"})
+	if err != nil || len(got) != 1 {
+		t.Fatalf("Embed err=%v len=%d, want nil/1", err, len(got))
+	}
+	inner.mu.Lock()
+	gotVal := inner.gotVal
+	inner.mu.Unlock()
+	if gotVal != "req-abc-123" {
+		t.Fatalf("inner ctx value = %v, want %q", gotVal, "req-abc-123")
+	}
+
+	// Single caller derived ctx must still cancel on Close.
+	blocking := &valueCaptureInner{
+		started:     make(chan struct{}),
+		ctxCanceled: make(chan error, 1),
+		block:       true,
+	}
+	co2 := NewCoalescingEmbedder(blocking, 10*time.Millisecond)
+	go func() {
+		_, _ = co2.Embed(callerCtx, []string{"close-cancels-sole"})
+	}()
+	select {
+	case <-blocking.started:
+	case <-time.After(time.Second):
+		t.Fatal("blocking inner Embed did not start")
+	}
+	co2.Close()
+	select {
+	case err := <-blocking.ctxCanceled:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("inner ctx err on Close = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close did not cancel single-caller inner Embed ctx")
+	}
+}

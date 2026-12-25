@@ -170,22 +170,22 @@ func (m *Manager) replayIngestSpool(
 	uniqueTexts map[string]string,
 	spool *ingestSpool,
 	appendVectors ingestAppender,
-) error {
+) (int, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return 0, err
 	}
 	if spool.n == 0 {
-		return nil
+		return 0, nil
 	}
 	baseline, err := m.store.VectorWALSize(batchID)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	var existing *VectorWALReader
 	if baseline > 0 {
 		existing, err = m.store.OpenVectorWALReader(batchID)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		defer func() { _ = existing.Close() }()
 	}
@@ -194,23 +194,23 @@ func (m *Manager) replayIngestSpool(
 		if existing != nil {
 			dec, err := spool.rewind()
 			if err != nil {
-				return err
+				return 0, err
 			}
 			needed, err = ingestWALBytesNeeded(ctx, dec, existing)
 			if err != nil {
-				return err
+				return 0, err
 			}
 			if needed == 0 {
-				return nil
+				return 0, nil
 			}
 		}
 		if available := m.store.RemainingVectorWALBytes(); needed > available {
-			return fmt.Errorf("%w: ingest needs %d bytes, %d available", ErrStorageQuotaExceeded, needed, available)
+			return 0, fmt.Errorf("%w: ingest needs %d bytes, %d available", ErrStorageQuotaExceeded, needed, available)
 		}
 	}
 	dec, err := spool.rewind()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	return m.replayIngestWindows(ctx, dec, batchID, uniqueTexts, baseline, existing, appendVectors)
 }
@@ -272,14 +272,17 @@ func (m *Manager) replayIngestWindows(
 	baseline int64,
 	existing *VectorWALReader,
 	appendVectors ingestAppender,
-) error {
+) (int, error) {
 	recs := make([]VectorCheckpoint, 0, ingestWindowSize)
 	texts := make([]string, 0, ingestWindowSize)
 	vecs := make([][]float32, 0, ingestWindowSize)
+	appended := 0
 	flush := func() error {
+		n := len(recs)
 		if err := m.flushIngestWindow(ctx, batchID, baseline, recs, texts, vecs, appendVectors); err != nil {
 			return err
 		}
+		appended += n
 		recs = recs[:0]
 		texts = texts[:0]
 		vecs = vecs[:0]
@@ -287,7 +290,7 @@ func (m *Manager) replayIngestWindows(
 	}
 	for {
 		if err := ctx.Err(); err != nil {
-			return m.rollbackIngestWAL(batchID, baseline, err)
+			return 0, m.rollbackIngestWAL(batchID, baseline, err)
 		}
 		var rec VectorCheckpoint
 		err := dec.Decode(&rec)
@@ -295,11 +298,11 @@ func (m *Manager) replayIngestWindows(
 			break
 		}
 		if err != nil {
-			return m.rollbackIngestWAL(batchID, baseline, fmt.Errorf("%w: read ingest spool: %w", ErrInvalidBatchFile, err))
+			return 0, m.rollbackIngestWAL(batchID, baseline, fmt.Errorf("%w: read ingest spool: %w", ErrInvalidBatchFile, err))
 		}
 		present, err := checkExistingWALRecord(existing, rec)
 		if err != nil {
-			return m.rollbackIngestWAL(batchID, baseline, err)
+			return 0, m.rollbackIngestWAL(batchID, baseline, err)
 		}
 		if present {
 			continue
@@ -310,18 +313,21 @@ func (m *Manager) replayIngestWindows(
 		if m.cache != nil {
 			vec, err := DecodeBase64Vector(rec.Embedding)
 			if err != nil {
-				return m.rollbackIngestWAL(batchID, baseline, fmt.Errorf("%w: spooled ingest record: %w", ErrInvalidBatchFile, err))
+				return 0, m.rollbackIngestWAL(batchID, baseline, fmt.Errorf("%w: spooled ingest record: %w", ErrInvalidBatchFile, err))
 			}
 			texts = append(texts, uniqueTexts[rec.Digest])
 			vecs = append(vecs, vec)
 		}
 		if len(recs) == ingestWindowSize {
 			if err := flush(); err != nil {
-				return err
+				return 0, err
 			}
 		}
 	}
-	return flush()
+	if err := flush(); err != nil {
+		return 0, err
+	}
+	return appended, nil
 }
 
 func (m *Manager) flushIngestWindow(

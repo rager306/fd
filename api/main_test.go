@@ -1079,3 +1079,153 @@ func TestNewHTTPServerWithTEITimeoutExpandsDefaultWriteDeadline(t *testing.T) {
 		t.Fatalf("WriteTimeout with 180s TEI timeout = %s, want 225s (35s+180s+10s)", srvLongTEI.WriteTimeout)
 	}
 }
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type shutdownTestEmbedder struct {
+	started chan struct{}
+	release chan struct{}
+	done    chan struct{}
+	block   bool
+	ignore  bool
+}
+
+func (e *shutdownTestEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	if e.started != nil {
+		select {
+		case <-e.started:
+		default:
+			close(e.started)
+		}
+	}
+	if e.done != nil {
+		defer close(e.done)
+	}
+	if e.block {
+		if e.ignore {
+			<-e.release
+		} else {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-e.release:
+			}
+		}
+	}
+	out := make([][]float32, len(texts))
+	for i := range texts {
+		out[i] = []float32{1}
+	}
+	return out, nil
+}
+
+func newTestQueueEngine(t *testing.T, emb embed.Embedder, shutdownTimeout time.Duration, logBuf io.Writer) (engine *gin.Engine, stop func()) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	state := lifecycle.NewState()
+	state.MarkWarmupDone()
+	logger := slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	stop = mountQueueRoutes(r, queueRoutesConfig{
+		queueLimits: queueLimits{
+			queueCap:         8,
+			resultMaxBytes:   1 << 20,
+			resultMaxEntries: 16,
+			batchMaxSize:     4,
+			batchWindow:      5 * time.Millisecond,
+		},
+		modelID:         "test-model",
+		embeddingClient: emb,
+		lifecycleState:  state,
+		userRateLimit:   func(c *gin.Context) { c.Next() },
+		shutdownTimeout: shutdownTimeout,
+		logger:          logger,
+	})
+	return r, stop
+}
+
+func submitQueueTestRequest(t *testing.T, r *gin.Engine) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/v1/queue", strings.NewReader(`{"input":"hello"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("POST /v1/queue status = %d body=%s, want 202", w.Code, w.Body.String())
+	}
+}
+
+func TestResolveQueueShutdownTimeout(t *testing.T) {
+	if got := resolveQueueShutdownTimeout(0); got != defaultTEITimeout {
+		t.Fatalf("resolveQueueShutdownTimeout(0) = %s, want %s", got, defaultTEITimeout)
+	}
+	if got := resolveQueueShutdownTimeout(-time.Second); got != defaultTEITimeout {
+		t.Fatalf("resolveQueueShutdownTimeout(-1s) = %s, want %s", got, defaultTEITimeout)
+	}
+	if got := resolveQueueShutdownTimeout(45 * time.Second); got != 45*time.Second {
+		t.Fatalf("resolveQueueShutdownTimeout(45s) = %s, want 45s", got)
+	}
+}
+
+func TestMountQueueRoutesShutdownWaitsAndLogsConfiguredTimeout(t *testing.T) {
+	emb := &shutdownTestEmbedder{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		done:    make(chan struct{}),
+		block:   true,
+		ignore:  true,
+	}
+	var logBuf syncLogBuffer
+	r, stop := newTestQueueEngine(t, emb, 60*time.Millisecond, &logBuf)
+	submitQueueTestRequest(t, r)
+
+	<-emb.started
+	start := time.Now()
+	stop()
+	elapsed := time.Since(start)
+	close(emb.release)
+	<-emb.done
+
+	if elapsed < 50*time.Millisecond {
+		t.Fatalf("stop returned after %s, expected to wait for ~60ms shutdownTimeout", elapsed)
+	}
+	if !strings.Contains(logBuf.String(), "60ms") {
+		t.Fatalf("expected timeout warning to include configured timeout 60ms, got log: %s", logBuf.String())
+	}
+}
+
+func TestMountQueueRoutesShutdownDrainsWithinTimeout(t *testing.T) {
+	emb := &shutdownTestEmbedder{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		done:    make(chan struct{}),
+		block:   true,
+		ignore:  false,
+	}
+	var logBuf syncLogBuffer
+	r, stop := newTestQueueEngine(t, emb, 500*time.Millisecond, &logBuf)
+	submitQueueTestRequest(t, r)
+
+	<-emb.started
+	stop()
+	<-emb.done
+
+	if strings.Contains(logBuf.String(), "did not stop within shutdown timeout") {
+		t.Fatalf("unexpected shutdown timeout warning: %s", logBuf.String())
+	}
+}

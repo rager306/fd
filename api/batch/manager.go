@@ -489,14 +489,31 @@ func (m *Manager) IngestVectors(ctx context.Context, batchID string, r io.Reader
 		return nil, fmt.Errorf("%w: batch status changed to %s during ingest", ErrInvalidState, cur.Status)
 	}
 
-	if err := m.replayIngestSpool(ctx, batchID, parsed.UniqueTexts, spool, m.store.AppendVectors); err != nil {
+	appended, err := m.replayIngestSpool(ctx, batchID, parsed.UniqueTexts, spool, m.store.AppendVectors)
+	if err != nil {
 		return nil, err
 	}
 	// Release the spooled disk before materialization so the WAL and output
 	// files never coexist with a full request-sized temp file.
 	spool.cleanup()
 	m.observeChunk(RunnerExternal, metricResultSuccess)
-	return m.finalizeIngestProgress(ctx, cur, parsed, parityReport, spool.n)
+	return m.finalizeIngestProgress(ctx, cur, parsed, parityReport, appended)
+}
+
+func (m *Manager) recordIngestedVectorCount(batchID string, count int) error {
+	if count <= 0 {
+		return nil
+	}
+	_, err := m.store.UpdateBatch(batchID, func(cur *Job) error {
+		if cur.Status != StatusInProgress {
+			return fmt.Errorf("%w: batch status is %s", ErrInvalidState, cur.Status)
+		}
+		if cur.FDEstimate != nil {
+			cur.FDEstimate.IngestedVectors += count
+		}
+		return nil
+	})
+	return err
 }
 
 func (m *Manager) finalizeIngestProgress(
@@ -506,6 +523,12 @@ func (m *Manager) finalizeIngestProgress(
 	parityReport ParityReport,
 	ingestedCount int,
 ) (*IngestSummary, error) {
+	// Persist the WAL-appended delta immediately so a subsequent failure or
+	// cancellation in loadKnownDigests/completeLazy never causes a retry to
+	// permanently undercount already-persisted vectors.
+	if err := m.recordIngestedVectorCount(b.ID, ingestedCount); err != nil {
+		return nil, err
+	}
 	known, err := m.loadKnownDigests(ctx, b.ID, parsed)
 	if err != nil {
 		return nil, err
@@ -519,7 +542,7 @@ func (m *Manager) finalizeIngestProgress(
 		RemainingMisses: remaining,
 	}
 	if remaining == 0 {
-		completedBatch, err := m.completeLazy(ctx, b, StatusInProgress, parsed, m.remainingTTL(b), ingestedCount, true)
+		completedBatch, err := m.completeLazy(ctx, b, StatusInProgress, parsed, m.remainingTTL(b), 0, true)
 		if err == nil {
 			summary.Status = completedBatch.Status
 			summary.OutputFileID = completedBatch.OutputFileID
@@ -541,9 +564,6 @@ func (m *Manager) finalizeIngestProgress(
 	updated, err := m.store.UpdateBatch(b.ID, func(cur *Job) error {
 		if cur.Status != StatusInProgress {
 			return fmt.Errorf("%w: batch status is %s", ErrInvalidState, cur.Status)
-		}
-		if cur.FDEstimate != nil {
-			cur.FDEstimate.IngestedVectors += ingestedCount
 		}
 		cur.RequestCounts.Completed = countCoveredRequests(parsed, known)
 		return nil
@@ -648,6 +668,9 @@ func (m *Manager) tryCompleteLocalBatch(b *Job, parsed *ParsedBatch) (done, retr
 	}
 	_, err = m.completeLazy(m.ctx, b, StatusInProgress, parsed, m.remainingTTL(b), 0, true)
 	if err == nil || errors.Is(err, ErrInvalidState) {
+		return true, false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || m.ctx.Err() != nil {
 		return true, false
 	}
 	if errors.Is(err, errMissingVector) {
@@ -822,12 +845,16 @@ func (m *Manager) completeLazy(
 	}
 	defer func() { _ = walReader.Close() }()
 
+	matCtx, cancelMat := m.materializationContext(ctx)
+	defer cancelMat()
+
 	now := m.now().Unix()
 	outFile, errFile, completed, failed, err := MaterializeOutputBatched(
+		matCtx,
 		m.store,
 		b.ID,
 		parsed,
-		m.resolveBatchVectorWindow(ctx, parsed, walReader),
+		m.resolveBatchVectorWindow(matCtx, parsed, walReader),
 		m.cfg.ModelID,
 		ttl,
 		strict,
@@ -853,6 +880,23 @@ func (m *Manager) completeLazy(
 	m.store.RemoveVectorWAL(b.ID)
 	m.observeJobState(string(StatusCompleted))
 	return updated, nil
+}
+
+func (m *Manager) materializationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		return m.ctx, func() {}
+	}
+	if ctx == m.ctx || m.ctx == nil {
+		return ctx, func() {}
+	}
+	merged, cancel := context.WithCancelCause(ctx)
+	stop := context.AfterFunc(m.ctx, func() {
+		cancel(context.Cause(m.ctx))
+	})
+	return merged, func() {
+		stop()
+		cancel(nil)
+	}
 }
 
 func (m *Manager) resolveBatchVectorWindow(

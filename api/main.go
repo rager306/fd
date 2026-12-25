@@ -513,8 +513,16 @@ type queueRoutesConfig struct {
 	lifecycleState    *lifecycle.State
 	userRateLimit     gin.HandlerFunc
 	teiSubBatchSizeFn func() int
+	shutdownTimeout   time.Duration
 	metrics           *observability.Metrics
 	logger            *slog.Logger
+}
+
+func resolveQueueShutdownTimeout(d time.Duration) time.Duration {
+	if d <= 0 {
+		return defaultTEITimeout
+	}
+	return d
 }
 
 func queueConfigLimitsFromEnv() (queueLimits, error) {
@@ -567,12 +575,15 @@ func mountQueueRoutes(r *gin.Engine, cfg queueRoutesConfig) func() {
 		Cache:             cfg.cache,
 		Observers:         workerObservers,
 	})
+	shutdownTimeout := resolveQueueShutdownTimeout(cfg.shutdownTimeout)
 	return func() {
 		queueCancel()
+		timer := time.NewTimer(shutdownTimeout)
+		defer timer.Stop()
 		select {
 		case <-queueDone:
-		case <-time.After(2 * time.Second):
-			cfg.logger.Warn("queue worker did not stop within 2s")
+		case <-timer.C:
+			cfg.logger.Warn("queue worker did not stop within shutdown timeout", "timeout", shutdownTimeout.String())
 		}
 		closeResource("queue result store", resultStore, cfg.logger)
 	}
@@ -981,6 +992,7 @@ func run() error {
 			lifecycleState:    lifecycleState,
 			userRateLimit:     userRateLimit,
 			teiSubBatchSizeFn: teiCaps.EffectiveSubBatchSize,
+			shutdownTimeout:   teiTimeout,
 			metrics:           metrics,
 			logger:            logger,
 		}
