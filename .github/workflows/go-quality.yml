@@ -52,6 +52,9 @@ jobs:
             exit 1
           fi
 
+      - name: Check toolchain pins and dual-version policy
+        run: make toolchain-check
+
       - name: Run Go tests
         working-directory: api
         run: go test -tags=go_json ./... -short -race -count=1
