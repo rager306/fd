@@ -26,7 +26,7 @@ Use **GitNexus** (`gitnexus` CLI/MCP, store in `.gitnexus/`, kept out of git by 
 
 - **Check callers before editing a symbol.** Run `node .gitnexus/run.cjs impact <symbol>` plus `git grep -n <symbol>` before changing signatures, behavior, or removing code; state the callers you checked in the PR description.
 - **Treat empty or `UNKNOWN` impact output as unknown, not unused.** Dynamic dispatch, interfaces, reflection, and bare-identifier references may produce zero graph edges; always confirm with `git grep` before modifying or deleting a symbol.
-- **Run `make check` before committing or opening a PR.** This runs the native toolchain (Go `1.26.12`+, `golangci-lint` `v2.12.2` with `.golangci.yml`, `govulncheck`) with `-tags=go_json`, matching `.github/workflows/go-quality.yml`.
+- **Run `make check` before committing or opening a PR.** This runs the native toolchain (Go `1.27.5`+, `golangci-lint` `v2.16.0` with `.golangci.yml`, `govulncheck`) with `-tags=go_json`, matching `.github/workflows/go-quality.yml`.
 - **Keep published Compose ports on loopback (`127.0.0.1`).** Never expose `api`, `tei`, or `valkey` on `0.0.0.0`.
 - **Keep `api/go.mod` and `api/go.sum` unchanged** unless a dependency change is explicitly scoped and justified.
 
@@ -39,6 +39,7 @@ Use **GitNexus** (`gitnexus` CLI/MCP, store in `.gitnexus/`, kept out of git by 
 
 ## Workflow and Knowledge Notes
 
+- **Conversation language:** user-facing dialogue in this repository is **Russian**; reply and write user summaries in Russian.
 - `docs/solutions/` — created on demand when `ce-compound` records a verified solution note (YAML frontmatter `module`, `tags`, `problem_type`); check it if present when implementing or debugging in a documented area.
 - `.compound-engineering/artifacts/explainers/` — tracked longitudinal repository audit reports (`review-DD-MM-YYYY.md`/`.jsonl` and `manifest.json`).
 - `CODING_STANDARDS.md` — rules for code defect classes in this repository; read before writing or reviewing code, and update when a change establishes or retires a rule.
