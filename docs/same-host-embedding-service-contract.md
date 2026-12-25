@@ -10,6 +10,61 @@ This document is the canonical consumer contract for local services calling `fd`
 
 ## 1. Endpoints
 
+All live HTTP routes (27 paths / 31 operations) match `GET /openapi.json` and `GET /help`:
+
+| Group | Method | Path | Auth | Gate / notes |
+|---|---|---|---|---|
+| Probes | `GET` | `/live` | public | Liveness probe (process alive, no dependency touch) |
+| Probes | `GET` | `/ready` | public | Readiness probe (`200` after warmup, `503` before/during shutdown) |
+| Probes | `GET` | `/health` | public | Deep check of TEI, Valkey, and runtime metadata |
+| Probes | `GET` | `/v1/healthcheck` | public | Alias for `GET /health` |
+| Docs | `GET` | `/openapi.json` | public | OpenAPI 3.1 schema |
+| Docs | `GET` | `/docs` | public | Swagger UI |
+| Docs | `GET` | `/help` | public | Live self-describing guide (JSON or `?format=text`) |
+| Observability | `GET` | `/version` | bearer | Build version, hash, and date |
+| Observability | `GET` | `/info` | bearer | Model metadata and limits |
+| Observability | `GET` | `/metrics` | bearer | Prometheus text exposition format |
+| Observability | `GET` | `/v1/traces` | bearer | Recent non-probe request traces |
+| Observability | `GET` | `/warmup` | bearer | Current warmup status |
+| Observability | `POST` | `/warmup` | bearer | Trigger warmup on demand |
+| Inference | `POST` | `/v1/embeddings` | bearer | OpenAI-compatible embeddings (per-user + per-IP rate limit) |
+| Inference | `POST` | `/v1/batch` | bearer | Multi-group synchronous batch embeddings (per-IP rate limit) |
+| Inference | `POST` | `/embeddings/batch` | bearer | Legacy synchronous batch embeddings (per-IP rate limit) |
+| Cache | `POST` | `/v1/cache/delete` | bearer | Delete canonical L1/L2 entries for provided texts |
+| Cache | `POST` | `/v1/cache/flush` | bearer | Clear L1 and unlink namespace keys in Valkey |
+| Async queue | `POST` | `/v1/queue` | bearer | `FD_QUEUE_ENABLED=true`; enqueue embedding request (`202`) |
+| Async queue | `GET` | `/v1/queue/{id}` | bearer | `FD_QUEUE_ENABLED=true`; poll result (ungated during shutdown) |
+| Batch API | `POST` | `/v1/files` | bearer | `FD_BATCH_ENABLED=true`; upload JSONL (`multipart` or raw/gzip) |
+| Batch API | `GET` | `/v1/files` | bearer | `FD_BATCH_ENABLED=true`; list uploaded/output files |
+| Batch API | `GET` | `/v1/files/{id}` | bearer | `FD_BATCH_ENABLED=true`; get file metadata |
+| Batch API | `GET` | `/v1/files/{id}/content` | bearer | `FD_BATCH_ENABLED=true`; stream file content |
+| Batch API | `DELETE` | `/v1/files/{id}` | bearer | `FD_BATCH_ENABLED=true`; delete file (`409` if referenced by active batch) |
+| Batch API | `POST` | `/v1/batches` | bearer | `FD_BATCH_ENABLED=true`; create persistent batch job |
+| Batch API | `GET` | `/v1/batches` | bearer | `FD_BATCH_ENABLED=true`; list persistent batch jobs |
+| Batch API | `GET` | `/v1/batches/{id}` | bearer | `FD_BATCH_ENABLED=true`; get batch job status |
+| Batch API | `POST` | `/v1/batches/{id}/cancel` | bearer | `FD_BATCH_ENABLED=true`; cancel non-terminal batch (`409` if terminal) |
+| Batch API | `GET` | `/v1/batches/{id}/misses` | bearer | `FD_BATCH_ENABLED=true`; stream canary + uncached unique misses (NDJSON) |
+| Batch API | `POST` | `/v1/batches/{id}/ingest` | bearer | `FD_BATCH_ENABLED=true`; ingest external GPU vectors with parity gate |
+
+### Probes, Observability, and Warmup
+
+- **Probes (public):** `GET /live` checks only process liveness; `GET /ready` returns `200` once warmup completes (`503 model_not_loaded` during startup, `503 shutting_down` during drain); `GET /health` and `GET /v1/healthcheck` return deep dependency status and runtime metadata.
+- **Observability (bearer):** `GET /version` reports build metadata; `GET /info` reports model dimensions, limits, and readiness; `GET /metrics` serves Prometheus counters/histograms; `GET /v1/traces` returns recent non-probe request traces.
+- **Warmup (bearer):** `GET /warmup` reports current warmup state and `POST /warmup` triggers an on-demand warmup check against TEI.
+
+### Inference and Synchronous Batch
+
+- **`POST /v1/embeddings`:** OpenAI-compatible embeddings endpoint accepting string or string-array `input` (up to 128 texts), optional `dimensions` (`512` or `1024`), `encoding_format`, and `user`. Subject to readiness/shutdown gating, `FD_MAX_IN_FLIGHT`, and per-user (`FD_USER_RATE_LIMIT_RPM`) plus per-IP rate limiting.
+- **`POST /v1/batch`:** Synchronous multi-group batch embeddings (up to 100 groups, 32 texts per group; no `user` field, per-IP rate limit). Returns `encoding_format=base64` (default) or `encoding_format=float` (string-encoded JSON arrays; see Section 8).
+- **`POST /embeddings/batch`:** Legacy synchronous batch embeddings (up to 128 texts; no `user` field, per-IP rate limit). See Section 8 for encoding caveats.
+
+### Cache Management
+
+- **`POST /v1/cache/delete`:** Deletes the canonical L1 entry plus both `:d1024` and legacy `:d512` Valkey keys for each supplied text regardless of the requested `dimensions`.
+- **`POST /v1/cache/flush`:** Clears L1 and removes namespace keys from Valkey with non-blocking `UNLINK` batches (never `FLUSHDB`).
+
+---
+
 ### `GET /health`
 
 Returns a JSON object with a `status` field and optional `runtime` metadata block.

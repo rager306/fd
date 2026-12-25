@@ -1,4 +1,6 @@
 # Stage 1: Build static binary
+# Dual-version policy: api/go.mod pins minimum Go 1.26.12 (tested by CI);
+# container builders track Go 1.27.5 for jsonv2 coverage and security fixes.
 FROM golang:1.27.5-alpine AS builder
 RUN apk add --no-cache git ca-certificates
 WORKDIR /app

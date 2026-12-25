@@ -1,27 +1,28 @@
 GO ?= go
 PYTHON ?= python3
 GO_TAGS ?= go_json
-GOLANGCI_LINT_VERSION ?= v2.12.2
+GOLANGCI_LINT_VERSION ?= v2.16.0
 GOLANGCI_LINT ?= $(if $(shell golangci-lint version 2>/dev/null | grep -F "$(patsubst v%,%,$(GOLANGCI_LINT_VERSION))"),golangci-lint,$(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION))
 GOVULNCHECK_VERSION ?= v1.10.0
 GOVULNCHECK ?= $(if $(shell command -v govulncheck 2>/dev/null),govulncheck,$(GO) run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION))
 
-.PHONY: help fmt fmt-fix vet vet-integration lint test test-full test-python vuln check bench docker-build
+.PHONY: help fmt fmt-fix toolchain-check vet vet-integration lint test test-full test-python vuln check bench docker-build
 
 help:
 	@echo "Targets:"
-	@echo "  make check        Run all local CI gates (fmt, vet, vet-integration, lint, test, test-python, vuln)"
-	@echo "  make fmt          Verify Go formatting without modifying files"
-	@echo "  make fmt-fix      Format Go files under api/ in place"
+	@echo "  make check            Run all local CI gates (fmt, toolchain-check, vet, vet-integration, lint, test, test-python, vuln)"
+	@echo "  make fmt              Verify Go formatting without modifying files"
+	@echo "  make fmt-fix          Format Go files under api/ in place"
+	@echo "  make toolchain-check  Verify Go dual-version policy (Dockerfiles >= go.mod) and CI tool pins"
 	@echo "  make vet              Run go vet -tags=$(GO_TAGS)"
 	@echo "  make vet-integration  Vet and compile tests/integration without running it"
-	@echo "  make lint         Run golangci-lint v2 with --build-tags=$(GO_TAGS)"
-	@echo "  make test         Run unit tests (-short -race -count=1 -tags=$(GO_TAGS))"
-	@echo "  make test-full    Run full Go test suite (-race -count=1 -tags=$(GO_TAGS))"
-	@echo "  make test-python  Run offline Python unit tests (tools/burst, tools/model_ab)"
-	@echo "  make vuln         Run govulncheck -tags=$(GO_TAGS)"
-	@echo "  make bench        Run Go benchmarks under api/ (-count=3)"
-	@echo "  make docker-build Build the production fd-api Docker image"
+	@echo "  make lint             Run golangci-lint v2 with --build-tags=$(GO_TAGS)"
+	@echo "  make test             Run unit tests (-short -race -count=1 -tags=$(GO_TAGS))"
+	@echo "  make test-full        Run full Go test suite (-race -count=1 -tags=$(GO_TAGS))"
+	@echo "  make test-python      Run offline Python unit tests (tools/burst, tools/model_ab)"
+	@echo "  make vuln             Run govulncheck -tags=$(GO_TAGS)"
+	@echo "  make bench            Run Go benchmarks under api/ (-count=3)"
+	@echo "  make docker-build     Build the production fd-api Docker image"
 
 fmt:
 	@unformatted=$$(gofmt -l api tests/integration); \
@@ -33,6 +34,24 @@ fmt:
 
 fmt-fix:
 	gofmt -w api tests/integration
+
+toolchain-check:
+	@set -eu; \
+	api_go=$$(awk '/^go [0-9]+\.[0-9]+\.[0-9]+$$/ { print $$2; exit }' api/go.mod); \
+	int_go=$$(awk '/^go [0-9]+\.[0-9]+\.[0-9]+$$/ { print $$2; exit }' tests/integration/go.mod); \
+	df_go=$$(awk '/^FROM golang:[0-9]+\.[0-9]+\.[0-9]+-alpine/ { sub(/^golang:/, "", $$2); sub(/-alpine.*/, "", $$2); print $$2; exit }' api/Dockerfile); \
+	dft_go=$$(awk '/^FROM golang:[0-9]+\.[0-9]+\.[0-9]+-alpine/ { sub(/^golang:/, "", $$2); sub(/-alpine.*/, "", $$2); print $$2; exit }' api/Dockerfile.tests); \
+	ci_lint=$$(sed -n 's/.*golangci-lint@\([^ ]*\).*/\1/p' .github/workflows/go-quality.yml | head -n 1); \
+	ci_vuln=$$(sed -n 's/.*govulncheck@\([^ ]*\).*/\1/p' .github/workflows/go-quality.yml | head -n 1); \
+	[ -n "$$api_go" ] && [ -n "$$int_go" ] && [ -n "$$df_go" ] && [ -n "$$dft_go" ] && [ -n "$$ci_lint" ] && [ -n "$$ci_vuln" ] || { echo "toolchain-check: failed to parse one or more version pins"; exit 1; }; \
+	[ "$$api_go" = "$$int_go" ] || { echo "toolchain-check: tests/integration/go.mod ($$int_go) != api/go.mod ($$api_go)"; exit 1; }; \
+	for pair in "api/Dockerfile:$$df_go" "api/Dockerfile.tests:$$dft_go"; do \
+		file=$${pair%%:*}; ver=$${pair#*:}; \
+		awk -v a="$$ver" -v b="$$api_go" 'BEGIN { split(a, pa, "."); split(b, pb, "."); for (i = 1; i <= 3; i++) { if (pa[i]+0 < pb[i]+0) exit 1; if (pa[i]+0 > pb[i]+0) exit 0 } exit 0 }' || { echo "toolchain-check: $$file Go $$ver < api/go.mod minimum $$api_go"; exit 1; }; \
+	done; \
+	[ "$$ci_lint" = "$(GOLANGCI_LINT_VERSION)" ] || { echo "toolchain-check: CI golangci-lint ($$ci_lint) != Makefile ($(GOLANGCI_LINT_VERSION))"; exit 1; }; \
+	[ "$$ci_vuln" = "$(GOVULNCHECK_VERSION)" ] || { echo "toolchain-check: CI govulncheck ($$ci_vuln) != Makefile ($(GOVULNCHECK_VERSION))"; exit 1; }; \
+	echo "toolchain-check ok: go.mod=$$api_go, docker=$$df_go/$$dft_go, golangci-lint=$$ci_lint, govulncheck=$$ci_vuln"
 
 vet:
 	cd api && $(GO) vet -tags=$(GO_TAGS) ./...
@@ -56,7 +75,7 @@ test-python:
 vuln:
 	cd api && $(GOVULNCHECK) -tags=$(GO_TAGS) ./...
 
-check: fmt vet vet-integration lint test test-python vuln
+check: fmt toolchain-check vet vet-integration lint test test-python vuln
 
 bench:
 	cd api && $(GO) test -tags=$(GO_TAGS) -run='^$$' -bench='.' -benchmem -count=3 ./...

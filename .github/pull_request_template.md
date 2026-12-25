@@ -14,7 +14,7 @@ cd api && go test ./... -short
 
 - [ ] One logical change; a fix rides with the change that introduced it.
 - [ ] `go test ./... -short` passes; `-race` run for cache, queue, or coalescer changes.
-- [ ] `go vet ./...` and `golangci-lint` (v2.12.2, `../.golangci.yml`) are clean.
+- [ ] `go vet ./...` and `golangci-lint` (v2.16.0, `../.golangci.yml`) are clean.
 - [ ] `govulncheck ./...` reports no reachable vulnerabilities.
 - [ ] Behavior change has a test; a bug fix has a regression test that fails without it.
 - [ ] User-visible change is in `CHANGELOG.md` under `[Unreleased]`.

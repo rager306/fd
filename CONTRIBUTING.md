@@ -12,7 +12,7 @@ Thanks for taking the time to contribute. This document covers the fastest paths
 
 ## Development environment
 
-Prerequisites: Go 1.26+ (the module `api/` declares `go 1.26`), Docker with Compose v2, `golangci-lint` v2 (or let `go run` fetch it), and `git`.
+Prerequisites: Go `1.26.12`+ (`api/go.mod` and `tests/integration/go.mod` pin minimum `go 1.26.12`, tested by CI via `go-version-file`; Docker builders track `golang:1.27.5-alpine` for Go 1.27 `jsonv2` coverage and security fixes), Docker with Compose v2, `golangci-lint` `v2.16.0` (or let `go run` fetch it), and `git`.
 
 ```bash
 git clone https://github.com/rager306/fd.git
@@ -32,8 +32,8 @@ cd api
 go test -tags=go_json ./... -short -race -count=1   # the CI suite
 go test -tags=go_json ./... -race -count=1          # full suite, includes race-sensitive cache/queue tests
 go vet -tags=go_json ./...
-go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2 run --build-tags=go_json --config ../.golangci.yml ./...
-go run golang.org/x/vuln/cmd/govulncheck@latest -tags=go_json ./...
+go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run --build-tags=go_json --config ../.golangci.yml ./...
+go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -tags=go_json ./...
 ```
 
 Black-box and integration checks, when your change touches the HTTP contract or lifecycle:
