@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 - Raised the Go module and CI toolchain minimum (`api/go.mod`, `tests/integration/go.mod`) to Go `1.26.12`, upgraded indirect `golang.org/x/net` to `v0.64.0`, and updated both Docker builders (`api/Dockerfile`, `api/Dockerfile.tests`) to `golang:1.27.5-alpine` to remediate `GO-2026-7049`, `GO-2026-7051`, and `GO-2026-7052`.
 - Perf validation script now sends `Authorization: Bearer $FD_API_KEY` from the environment when set (protected routes fail closed without it), and the model A/B candidate compose file now binds `127.0.0.1:30081` instead of `0.0.0.0`.
+- Bounded raw `POST /v1/files` request bodies before gzip decoding (`http.MaxBytesReader` with the same multipart overhead allowance as multipart uploads) and classified `*http.MaxBytesError` as `413 payload_too_large` on raw upload and vector ingest paths; corrupt gzip remains `400 invalid_json`.
+- Validated inbound `X-Request-Id` values (1–128 safe ASCII bytes with UUIDv4 fallback when invalid), attached the chosen ID to the request context, forwarded it to TEI `/embeddings` calls when present, and added `request_id` to recovery panic logs.
 
 ### Added
 
@@ -21,8 +23,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
   - **Observability & contract parity:** wired `fd_batch_jobs_total`, `fd_batch_active_jobs`, `fd_batch_chunks_total`, `fd_batch_cache_saved_total`, and `fd_batch_parity_checks_total` in `/metrics`, updated OpenAPI 3.1 (`api/openapi/openapi.json`) and `GET /help` with full route/auth parity tests, and added offline unit tests in `tools/burst/test_fd_burst.py`.
 - Added TEI `GET /info` capability discovery (`api/embed/tei.go`), live batch/timeout guidance in `GET /health` (`runtime.max_batch_requests`, `max_client_batch_size`, `max_batch_tokens`, `recommended_batch_size`, `upstream_timeout_seconds`) and `GET /help`, adaptive TEI sub-batching (`FD_TEI_SUB_BATCH_SIZE`, default `0` = auto from TEI `max_batch_requests`; `FD_TEI_TIMEOUT`, default `30s`) across `/v1/embeddings`, `/v1/batch`, `/embeddings/batch`, and `/v1/queue`, and canonical `504 request_timeout` (`Retry-After: 5`) responses on upstream timeouts instead of `500 internal_error` (Closes #560).
 
-### Fixed
+ ### Fixed
 
+- Corrected batch ingest accounting so `vectors_ingested` and `fd_estimate.ingested_vectors` count only WAL records actually appended, and persist that increment independently of completion success (retries no longer overcount or undercount after cancellation). Manager shutdown and caller cancellation during output materialization now preserve in-progress batch state and WAL instead of failing the batch or deleting the WAL.
+- Aligned queue shutdown wait with the configured TEI timeout budget and propagated caller cancellation through coalescer flushes: canceling all callers cancels the downstream TEI call, canceling one caller leaves siblings untouched, and single-caller batches preserve caller context values such as request IDs.
 - Silenced repeated `fd_tei` `WARN` logs on every cache miss when TEI runs from a local snapshot path (`served_model_name` / `model_id` differs from `MODEL_ID`) by omitting the `model` field in outbound TEI `/embeddings` requests once `/info` discovers a mismatched served name, without exposing local filesystem paths in `TEIInfo` or `/health`.
 - Added public `GET /help` self-describing API guide (`api/handlers/help.go`, OpenAPI 3.1 `HelpResponse`, route/auth parity test in `api/openapi_parity_test.go`) returning structured JSON by default or a terminal-friendly plain-text manual via `?format=text` / `Accept: text/plain` (`Vary: Accept`), with live readiness/feature flags, constant-sourced limits, grouped endpoint catalog, headers, error codes, and secret-free `curl` quick-start snippets.
 - Added root `Makefile` with single-command local CI gate (`make check` running `fmt`, `vet`, `vet-integration`, `lint`, `test`, `test-python`, and `vuln` with `-tags=go_json`, plus `test-full`, `bench`, and `docker-build`) and aligned `AGENTS.md` with GitNexus and `make check`.
