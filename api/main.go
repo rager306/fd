@@ -358,6 +358,12 @@ func (c *teiCapabilities) RuntimeHealth(base *handlers.RuntimeHealth) *handlers.
 		if info.MaxBatchTokens > 0 {
 			out.MaxBatchTokens = info.MaxBatchTokens
 		}
+		if info.MaxInputLength > 0 {
+			out.MaxInputLengthTokens = info.MaxInputLength
+		}
+		if device := strings.TrimSpace(info.Device); device != "" {
+			out.Device = device
+		}
 	}
 	return &out
 }
@@ -591,6 +597,7 @@ func mountQueueRoutes(r *gin.Engine, cfg queueRoutesConfig) func() {
 
 type batchRoutesConfig struct {
 	manager   *batch.Manager
+	config    batch.Config
 	ioTimeout time.Duration
 	metrics   *observability.Metrics
 	logger    *slog.Logger
@@ -651,6 +658,7 @@ func initBatchRoutesConfig(
 	mgr.SetReadyChecker(lifecycleState.IsReady)
 	return true, batchRoutesConfig{
 		manager:   mgr,
+		config:    cfg,
 		ioTimeout: ioTimeout,
 		metrics:   metrics,
 		logger:    logger,
@@ -728,19 +736,23 @@ func mountServiceRoutes(r *gin.Engine, cfg serviceRoutesConfig) func() {
 	r.GET("/live", handlers.NewLiveHandler())
 	r.GET("/ready", handlers.NewReadyHandler(cfg.lifecycleState))
 	r.GET("/version", handlers.NewVersionHandler(cfg.buildInfo))
-	r.GET("/info", handlers.NewInfoHandler(cfg.buildInfo, cfg.runtimeHealth, cfg.lifecycleState))
+	r.GET("/info", handlers.NewInfoHandler(cfg.buildInfo, cfg.runtimeHealth, cfg.lifecycleState, cfg.runtimeProvider))
 	r.GET("/help", handlers.NewHelpHandler(handlers.HelpOptions{
-		BuildInfo:           cfg.buildInfo,
-		Runtime:             cfg.runtimeHealth,
-		RuntimeProvider:     cfg.runtimeProvider,
-		State:               cfg.lifecycleState,
-		QueueEnabled:        cfg.queueEnabled,
-		BatchEnabled:        cfg.batchEnabled,
-		CoalescingEnabled:   cfg.coalescingEnabled,
-		RateLimitingEnabled: cfg.rateLimitingEnabled,
-		TracesEnabled:       cfg.traces.Enabled(),
-		MaxInFlightCapacity: cfg.maxInFlightCapacity,
-		ValkeyConfigured:    cfg.valkeyConfigured,
+		BuildInfo:              cfg.buildInfo,
+		Runtime:                cfg.runtimeHealth,
+		RuntimeProvider:        cfg.runtimeProvider,
+		State:                  cfg.lifecycleState,
+		QueueEnabled:           cfg.queueEnabled,
+		BatchEnabled:           cfg.batchEnabled,
+		CoalescingEnabled:      cfg.coalescingEnabled,
+		RateLimitingEnabled:    cfg.rateLimitingEnabled,
+		TracesEnabled:          cfg.traces.Enabled(),
+		MaxInFlightCapacity:    cfg.maxInFlightCapacity,
+		ValkeyConfigured:       cfg.valkeyConfigured,
+		BatchMaxFileBytes:      cfg.batchConfig.config.MaxFileBytes,
+		BatchMaxStorageBytes:   cfg.batchConfig.config.MaxStorageBytes,
+		BatchMaxRequests:       cfg.batchConfig.config.MaxRequestsPerBatch,
+		BatchLocalAutoMaxTexts: cfg.batchConfig.config.LocalAutoMaxTexts,
 	}))
 	r.GET("/openapi.json", handlers.NewOpenAPIHandler())
 	r.GET("/docs", handlers.NewDocsHandler())

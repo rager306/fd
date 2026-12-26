@@ -49,7 +49,7 @@ Daily-archive НЕ модифицирует fd. Документ `/root/fd-v2.md
 **R-P0-1**: Input length validation
 - Лимит BGE-M3 равен **8192 токенам**, не символам. API middleware не должен оценивать токены через `len(text)` или коэффициент chars/token: это неверно для русского и multilingual corpus.
 - TEI отправляется с `truncate: true`, поэтому превышение токенового лимита обрезается backend-ом. Transport-level guards остаются отдельными char/byte лимитами: aggregate `/v1/embeddings` input >1,200,000 chars → `413 payload_too_large`; `/embeddings/batch` и `/v1/batch` input >2048 chars, а также `user` >256 bytes → `413 input_too_long`.
-- `GET /info` обязан возвращать `max_input_length_tokens=8192`. Transport-level body/aggregate guards остаются отдельными byte/char safety limits и не выдаются за model capability.
+- `GET /info` обязан возвращать `max_input_length_tokens` из live TEI `GET /info` (`max_input_length`), с fallback `8192`, когда TEI не сообщает значение; `max_batch_size` следует live client/recommended batch bound (fallback `32`), а `device` — live runtime metadata (fallback `cpu`). Transport-level body/aggregate guards остаются отдельными byte/char safety limits и не выдаются за model capability.
 
 **R-P0-2**: Batch size validation
 - Если `len(input) > MAX_BATCH_SIZE` (`128` на `/v1/embeddings` и `/embeddings/batch`; `/v1/batch` — до 100 групп по 32), вернуть **413**:

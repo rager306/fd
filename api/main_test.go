@@ -900,6 +900,8 @@ func TestTEICapabilitiesAutoDiscovery(t *testing.T) {
 			MaxBatchRequests:   4,
 			MaxClientBatchSize: 32,
 			MaxBatchTokens:     8192,
+			MaxInputLength:     2048,
+			Device:             " cuda ",
 		}, nil
 	}, nil)
 
@@ -918,7 +920,7 @@ func TestTEICapabilitiesAutoDiscovery(t *testing.T) {
 
 	base := &handlers.RuntimeHealth{Backend: "tei", Model: testMainModelID, Dimensions: 1024, ProductionDefault: true}
 	rt := caps.RuntimeHealth(base)
-	if base.MaxBatchRequests != 0 {
+	if base.MaxBatchRequests != 0 || base.MaxInputLengthTokens != 0 || base.Device != "" {
 		t.Fatal("RuntimeHealth must not mutate base struct")
 	}
 	want := handlers.RuntimeHealth{
@@ -929,6 +931,8 @@ func TestTEICapabilitiesAutoDiscovery(t *testing.T) {
 		MaxBatchRequests:       4,
 		MaxClientBatchSize:     32,
 		MaxBatchTokens:         8192,
+		MaxInputLengthTokens:   2048,
+		Device:                 "cuda",
 		RecommendedBatchSize:   4,
 		UpstreamTimeoutSeconds: 30,
 	}
@@ -959,8 +963,12 @@ func TestTEICapabilitiesOverrideAndEnvClamping(t *testing.T) {
 	if got := caps.EffectiveSubBatchSize(); got != 8 {
 		t.Fatalf("explicit override EffectiveSubBatchSize = %d, want 8", got)
 	}
-	rt := caps.RuntimeHealth(&handlers.RuntimeHealth{Backend: "tei"})
-	if rt.RecommendedBatchSize != 8 || rt.UpstreamTimeoutSeconds != 45 || rt.MaxClientBatchSize != 16 {
+	base := &handlers.RuntimeHealth{Backend: "tei", MaxInputLengthTokens: 4096, Device: "cpu"}
+	rt := caps.RuntimeHealth(base)
+	if base.MaxInputLengthTokens != 4096 || base.Device != "cpu" {
+		t.Fatal("RuntimeHealth must not mutate base struct")
+	}
+	if rt.RecommendedBatchSize != 8 || rt.UpstreamTimeoutSeconds != 45 || rt.MaxClientBatchSize != 16 || rt.MaxInputLengthTokens != 4096 || rt.Device != "cpu" {
 		t.Fatalf("unexpected RuntimeHealth with override: %+v", rt)
 	}
 }
@@ -972,7 +980,7 @@ func TestHealthProbeLazilyDiscoversTEIInfo(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		case "/info":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"max_batch_requests":4,"max_client_batch_size":32,"max_batch_tokens":8192}`))
+			_, _ = w.Write([]byte(`{"max_batch_requests":4,"max_client_batch_size":32,"max_batch_tokens":8192,"max_input_length":2048,"device":"cuda"}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -1007,7 +1015,10 @@ func TestHealthProbeLazilyDiscoversTEIInfo(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal health: %v", err)
 	}
-	if resp.Runtime == nil || resp.Runtime.MaxBatchRequests != 4 || resp.Runtime.RecommendedBatchSize != 4 || resp.Runtime.MaxBatchTokens != 8192 {
+	if resp.Device != "cuda" {
+		t.Fatalf("top-level device = %q, want cuda", resp.Device)
+	}
+	if resp.Runtime == nil || resp.Runtime.MaxBatchRequests != 4 || resp.Runtime.RecommendedBatchSize != 4 || resp.Runtime.MaxBatchTokens != 8192 || resp.Runtime.MaxInputLengthTokens != 2048 || resp.Runtime.Device != "cuda" {
 		t.Fatalf("expected lazily discovered runtime capabilities in /health, got %+v", resp.Runtime)
 	}
 }

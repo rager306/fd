@@ -102,6 +102,72 @@ func TestNewHealthHandlerIncludesSafeTEIRuntimeMetadata(t *testing.T) {
 	}
 }
 
+func TestHealthHandlerPropagatesRuntimeDevice(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("runtime_device_to_top_level_and_metadata", func(t *testing.T) {
+		r := gin.New()
+		r.GET("/health", NewHealthHandler(&RuntimeHealth{Backend: testTEIBackend, Model: testModelID, Device: "cuda"}))
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/health", http.NoBody))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+		}
+		body := decodeDeepHealth(t, w)
+		if body.Device != "cuda" {
+			t.Fatalf("top-level device = %q, want cuda", body.Device)
+		}
+		if body.Runtime == nil || body.Runtime.Device != "cuda" {
+			t.Fatalf("runtime metadata = %+v, want device cuda", body.Runtime)
+		}
+	})
+
+	t.Run("empty_runtime_device_defaults_to_cpu", func(t *testing.T) {
+		r := gin.New()
+		r.GET("/health", NewHealthHandler(&RuntimeHealth{Backend: testTEIBackend, Model: testModelID}))
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/health", http.NoBody))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+		}
+		body := decodeDeepHealth(t, w)
+		if body.Device != defaultModelDevice {
+			t.Fatalf("top-level device = %q, want %q", body.Device, defaultModelDevice)
+		}
+		if body.Runtime == nil || body.Runtime.Device != "" {
+			t.Fatalf("runtime metadata = %+v, want empty device", body.Runtime)
+		}
+	})
+
+	t.Run("runtime_provider_override", func(t *testing.T) {
+		base := &RuntimeHealth{Backend: testTEIBackend, Model: testModelID, Device: "cpu"}
+		r := gin.New()
+		r.GET("/health", NewHealthHandlerWithOptions(base, nil, HealthOptions{
+			RuntimeProvider: func() *RuntimeHealth {
+				return &RuntimeHealth{
+					Backend:              testTEIBackend,
+					Model:                testModelID,
+					Dimensions:           1024,
+					MaxInputLengthTokens: 2048,
+					Device:               "cuda",
+				}
+			},
+		}))
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/health", http.NoBody))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+		}
+		body := decodeDeepHealth(t, w)
+		if body.Device != "cuda" {
+			t.Fatalf("top-level device = %q, want cuda", body.Device)
+		}
+		if body.Runtime == nil || body.Runtime.Device != "cuda" || body.Runtime.MaxInputLengthTokens != 2048 {
+			t.Fatalf("provider runtime metadata = %+v, want cuda device and 2048 max input", body.Runtime)
+		}
+	})
+}
+
 func TestDeepHealthReportsOKWhenReady(t *testing.T) {
 	state := lifecycle.NewState()
 	state.MarkWarmupDone()

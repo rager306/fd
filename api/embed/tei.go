@@ -24,6 +24,7 @@ const (
 	expectedTEIEmbeddingDim  = 1024
 	maxTEIResponseDrainBytes = 64 << 10
 	maxTEIInfoResponseBytes  = 64 << 10
+	maxTEIDeviceBytes        = 64
 	maxTEIResponseBytes      = 16 << 20
 	maxTEIBase64Len          = 64 << 10
 	float32ExpMask           = 0x7f800000
@@ -38,9 +39,11 @@ const (
 // TEIInfo captures safe batching and token limits reported by TEI GET /info.
 // Local model paths, commit SHAs, and internal URLs are intentionally excluded.
 type TEIInfo struct {
-	MaxBatchRequests   int `json:"max_batch_requests"`
-	MaxClientBatchSize int `json:"max_client_batch_size"`
-	MaxBatchTokens     int `json:"max_batch_tokens"`
+	MaxBatchRequests   int    `json:"max_batch_requests"`
+	MaxClientBatchSize int    `json:"max_client_batch_size"`
+	MaxBatchTokens     int    `json:"max_batch_tokens"`
+	MaxInputLength     int    `json:"max_input_length"`
+	Device             string `json:"device,omitempty"`
 }
 
 // ErrWrongEmbeddingCount is returned when TEI responds with a different number
@@ -165,8 +168,12 @@ func (c *TEIClient) FetchInfo(ctx context.Context) (TEIInfo, error) {
 		return TEIInfo{}, fmt.Errorf("decode TEI /info: %w", err)
 	}
 	info := payload.TEIInfo
-	if info.MaxBatchRequests < 0 || info.MaxClientBatchSize < 0 || info.MaxBatchTokens < 0 {
+	if info.MaxBatchRequests < 0 || info.MaxClientBatchSize < 0 || info.MaxBatchTokens < 0 || info.MaxInputLength < 0 {
 		return TEIInfo{}, fmt.Errorf("TEI /info returned negative limit")
+	}
+	info.Device = strings.TrimSpace(info.Device)
+	if len(info.Device) > maxTEIDeviceBytes {
+		info.Device = ""
 	}
 	served := strings.TrimSpace(payload.ServedModelName)
 	if served == "" {

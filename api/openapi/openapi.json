@@ -1190,7 +1190,9 @@
           "max_client_batch_size": { "type": "integer", "minimum": 1 },
           "max_batch_tokens": { "type": "integer", "minimum": 1 },
           "recommended_batch_size": { "type": "integer", "minimum": 1 },
-          "upstream_timeout_seconds": { "type": "integer", "minimum": 1 }
+          "upstream_timeout_seconds": { "type": "integer", "minimum": 1 },
+          "max_input_length_tokens": { "type": "integer", "minimum": 1 },
+          "device": { "type": "string" }
         }
       },
       "HealthError": {

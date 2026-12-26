@@ -1001,7 +1001,7 @@ func TestTEIClientFetchInfoSuccess(t *testing.T) {
 				t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
 			}
 			w.Header().Set(testContentTypeHdr, testContentTypeJSON)
-			_, _ = w.Write([]byte(`{"model_id":"/data/secret-path","model_dtype":"float32","max_concurrent_requests":512,"max_input_length":8192,"max_batch_tokens":8192,"max_batch_requests":4,"max_client_batch_size":32}`))
+			_, _ = w.Write([]byte(`{"model_id":"/data/secret-path","model_dtype":"float32","max_concurrent_requests":512,"device":"cpu","max_input_length":8192,"max_batch_tokens":8192,"max_batch_requests":4,"max_client_batch_size":32}`))
 		}))
 		defer server.Close()
 
@@ -1014,6 +1014,8 @@ func TestTEIClientFetchInfoSuccess(t *testing.T) {
 			MaxBatchRequests:   4,
 			MaxClientBatchSize: 32,
 			MaxBatchTokens:     8192,
+			MaxInputLength:     8192,
+			Device:             "cpu",
 		}
 		if info != want {
 			t.Fatalf("info = %+v, want %+v", info, want)
@@ -1023,7 +1025,7 @@ func TestTEIClientFetchInfoSuccess(t *testing.T) {
 	t.Run("null_max_batch_requests_zero", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set(testContentTypeHdr, testContentTypeJSON)
-			_, _ = w.Write([]byte(`{"max_batch_requests":null,"max_client_batch_size":32,"max_batch_tokens":16384}`))
+			_, _ = w.Write([]byte(`{"max_batch_requests":null,"max_client_batch_size":32,"max_batch_tokens":16384,"max_input_length":null,"device":null}`))
 		}))
 		defer server.Close()
 
@@ -1037,17 +1039,61 @@ func TestTEIClientFetchInfoSuccess(t *testing.T) {
 			t.Fatalf("info = %+v, want %+v", info, want)
 		}
 	})
+
+	t.Run("device_trimmed_and_max_input_length_parsed", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set(testContentTypeHdr, testContentTypeJSON)
+			_, _ = w.Write([]byte(`{"max_input_length":2048,"device":"  cuda  "}`))
+		}))
+		defer server.Close()
+
+		client := NewTEIClient(server.URL, testTEIModel, server.Client())
+		info, err := client.FetchInfo(context.Background())
+		if err != nil {
+			t.Fatalf("FetchInfo error: %v", err)
+		}
+		want := TEIInfo{MaxInputLength: 2048, Device: "cuda"}
+		if info != want {
+			t.Fatalf("info = %+v, want %+v", info, want)
+		}
+	})
+
+	t.Run("oversized_device_cleared", func(t *testing.T) {
+		body := `{"max_batch_requests":4,"max_client_batch_size":32,"max_batch_tokens":8192,"max_input_length":2048,"device":"` + strings.Repeat("x", 65) + `"}`
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set(testContentTypeHdr, testContentTypeJSON)
+			_, _ = w.Write([]byte(body))
+		}))
+		defer server.Close()
+
+		client := NewTEIClient(server.URL, testTEIModel, server.Client())
+		info, err := client.FetchInfo(context.Background())
+		if err != nil {
+			t.Fatalf("FetchInfo error: %v", err)
+		}
+		want := TEIInfo{
+			MaxBatchRequests:   4,
+			MaxClientBatchSize: 32,
+			MaxBatchTokens:     8192,
+			MaxInputLength:     2048,
+		}
+		if info != want {
+			t.Fatalf("info = %+v, want %+v", info, want)
+		}
+	})
 }
 
 func TestTEIClientFetchInfoRejectsInvalidResponses(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		status int
-		body   string
+		name    string
+		status  int
+		body    string
+		wantErr string
 	}{
-		{"status_503", http.StatusServiceUnavailable, "starting"},
-		{"bad_json", http.StatusOK, "{not json"},
-		{"negative_limit", http.StatusOK, `{"max_batch_requests":-1}`},
+		{"status_503", http.StatusServiceUnavailable, "starting", ""},
+		{"bad_json", http.StatusOK, "{not json", ""},
+		{"negative_limit", http.StatusOK, `{"max_batch_requests":-1}`, "negative limit"},
+		{"negative_max_input_length", http.StatusOK, `{"max_input_length":-1}`, "negative limit"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -1057,8 +1103,12 @@ func TestTEIClientFetchInfoRejectsInvalidResponses(t *testing.T) {
 			defer server.Close()
 
 			client := NewTEIClient(server.URL, testTEIModel, server.Client())
-			if _, err := client.FetchInfo(context.Background()); err == nil {
+			_, err := client.FetchInfo(context.Background())
+			if err == nil {
 				t.Fatalf("expected error for %s", tc.name)
+			}
+			if tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %v, want substring %q", err, tc.wantErr)
 			}
 		})
 	}

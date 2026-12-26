@@ -49,7 +49,7 @@ All live HTTP routes (27 paths / 31 operations) match `GET /openapi.json` and `G
 ### Probes, Observability, and Warmup
 
 - **Probes (public):** `GET /live` checks only process liveness; `GET /ready` returns `200` once warmup completes (`503 model_not_loaded` during startup, `503 shutting_down` during drain); `GET /health` and `GET /v1/healthcheck` return deep dependency status and runtime metadata.
-- **Observability (bearer):** `GET /version` reports build metadata; `GET /info` reports model dimensions, limits, and readiness; `GET /metrics` serves Prometheus counters/histograms; `GET /v1/traces` returns recent non-probe request traces.
+- **Observability (bearer):** `GET /version` reports build metadata; `GET /info` reports model dimensions, readiness, and live runtime/TEI input, batch, and device capabilities with documented fallbacks; `GET /metrics` serves Prometheus counters/histograms; `GET /v1/traces` returns recent non-probe request traces.
 - **Warmup (bearer):** `GET /warmup` reports current warmup state and `POST /warmup` triggers an on-demand warmup check against TEI.
 
 ### Inference and Synchronous Batch
