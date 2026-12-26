@@ -950,6 +950,8 @@ func run() error {
 	})
 	metrics.SetValkeyCacheSizeObserver(l2SizeRefresher.CachedSize)
 	tiered.SetLookupDurationObserver(metrics.ObserveCacheLookupDuration)
+	tiered.SetL2CooldownObserver(metrics.ObserveCacheL2Cooldown)
+	metrics.SetL2CooldownStateObserver(tiered.L2CooldownState)
 	// L1 capacity evictions (FD_CACHE_MAX_SIZE or FD_CACHE_MAX_BYTES overflow)
 	// feed fd_cache_evictions_total; expired-entry cleanup is a separate event.
 	localCache.SetEvictionObserver(metrics.ObserveCacheEvictions)

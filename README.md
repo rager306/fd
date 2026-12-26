@@ -378,7 +378,7 @@ The `api` container is a minimal shell-less non-root `FROM scratch` image (`USER
 
 - HTTP: `fd_requests_total{status="success|error|timeout"}`, `fd_request_duration_seconds`, `fd_batch_size` (buckets through 128), `fd_errors_total{code}`.
 - Lifecycle: `fd_model_loaded` (derived from lifecycle readiness at scrape time), `fd_in_flight_requests`, `fd_in_flight_capacity`.
-- Cache: `fd_cache_hits_total{result="hit|miss",tier="l1|l2|miss|all"}`, `fd_cache_entries{tier}`, `fd_cache_memory_bytes{tier}`, `fd_cache_lookup_duration_seconds`, `fd_cache_evictions_total` (capacity evictions only, not TTL expiry).
+- Cache: `fd_cache_hits_total{result="hit|miss",tier="l1|l2|miss|all"}`, `fd_cache_entries{tier}`, `fd_cache_memory_bytes{tier}`, `fd_cache_lookup_duration_seconds`, `fd_cache_evictions_total` (capacity evictions only, not TTL expiry), `fd_cache_l2_cooldown_total{scope="read|write"}`, `fd_cache_l2_cooldown_active{scope="read|write"}`.
 - TEI: `fd_tei_request_duration_seconds`, `fd_tei_requests_in_flight`, `fd_tei_errors_total{reason="timeout|http_error|circuit_open|model_mismatch|transport"}`, `fd_tei_batch_fill_ratio`.
 - Coalescer: `fd_coalesce_batches_total`, `fd_coalesce_batch_size`, `fd_coalesce_dedup_saved_total`. Active when `FD_COALESCE_ENABLED=true`.
 - Queue: `fd_queue_depth` (sampled at scrape time from the channel buffer), `fd_queue_drain_total`, `fd_queue_submit_total{result="accepted|rejected"}`, `fd_queue_batch_size` (items per worker batch cycle), `fd_queue_process_duration_seconds`. Active when `FD_QUEUE_ENABLED=true`.

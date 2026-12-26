@@ -28,18 +28,20 @@ const (
 
 // Metrics owns fd's Prometheus collectors and registry.
 type Metrics struct {
-	registry            *prometheus.Registry
-	requestsTotal       *prometheus.CounterVec
-	requestDuration     prometheus.Histogram
-	batchSize           prometheus.Histogram
-	errorsTotal         *prometheus.CounterVec
-	modelLoaded         prometheus.Gauge
-	cacheHitsTotal      *prometheus.CounterVec
-	cacheEvictionsTotal prometheus.Counter
-	inFlightRequests    prometheus.Gauge
-	inFlightCapacity    prometheus.Gauge
-	cacheEntries        *prometheus.GaugeVec
-	cacheMemoryBytes    *prometheus.GaugeVec
+	registry              *prometheus.Registry
+	requestsTotal         *prometheus.CounterVec
+	requestDuration       prometheus.Histogram
+	batchSize             prometheus.Histogram
+	errorsTotal           *prometheus.CounterVec
+	modelLoaded           prometheus.Gauge
+	cacheHitsTotal        *prometheus.CounterVec
+	cacheEvictionsTotal   prometheus.Counter
+	inFlightRequests      prometheus.Gauge
+	inFlightCapacity      prometheus.Gauge
+	cacheEntries          *prometheus.GaugeVec
+	cacheMemoryBytes      *prometheus.GaugeVec
+	cacheL2CooldownTotal  *prometheus.CounterVec
+	cacheL2CooldownActive *prometheus.GaugeVec
 
 	teiRequestDuration      prometheus.Histogram
 	teiRequestsInFlight     prometheus.Gauge
@@ -66,6 +68,7 @@ type Metrics struct {
 	runtimeCapacity   int64
 	localCacheSizeFn  func() int
 	valkeyCacheSizeFn func() int
+	l2CooldownStateFn func() (readActive, writeActive bool)
 	queueDepthFn      func() int
 	batchActiveJobsFn func() int
 }
@@ -120,6 +123,14 @@ func NewMetrics() *Metrics {
 			Name: "fd_cache_memory_bytes",
 			Help: "Approximate memory used by the fd cache by tier. Assumes 1024-dim float32 embeddings (4096 bytes per entry). Not exact — for operational sizing, not billing.",
 		}, []string{metricLabelTier}),
+		cacheL2CooldownTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "fd_cache_l2_cooldown_total",
+			Help: "Total transitions of L2 Valkey cooldowns from inactive to active by scope.",
+		}, []string{"scope"}),
+		cacheL2CooldownActive: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "fd_cache_l2_cooldown_active",
+			Help: "Whether the L2 Valkey cooldown is currently active for a scope (1) or inactive (0).",
+		}, []string{"scope"}),
 
 		teiRequestDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "fd_tei_request_duration_seconds",
@@ -212,6 +223,8 @@ func NewMetrics() *Metrics {
 		metrics.inFlightCapacity,
 		metrics.cacheEntries,
 		metrics.cacheMemoryBytes,
+		metrics.cacheL2CooldownTotal,
+		metrics.cacheL2CooldownActive,
 		metrics.teiRequestDuration,
 		metrics.teiRequestsInFlight,
 		metrics.teiErrorsTotal,
@@ -275,6 +288,10 @@ func (m *Metrics) initLabelSeries() {
 	for _, result := range []string{"passed", "failed"} {
 		m.batchParityChecksTotal.WithLabelValues(result)
 	}
+	for _, scope := range []string{"read", "write"} {
+		m.cacheL2CooldownTotal.WithLabelValues(scope)
+		m.cacheL2CooldownActive.WithLabelValues(scope).Set(0)
+	}
 }
 
 // ObserveTEIRequestDuration records the duration of a single TEI call.
@@ -300,6 +317,12 @@ func (m *Metrics) IncTEIError(reason string) {
 // (L1 + L2 + backfill). Called by TieredCache.GetManyIfPresent.
 func (m *Metrics) ObserveCacheLookupDuration(d time.Duration) {
 	m.cacheLookupDuration.Observe(d.Seconds())
+}
+
+// ObserveCacheL2Cooldown records one transition of an L2 cooldown deadline
+// from inactive to active for scope ("read" or "write").
+func (m *Metrics) ObserveCacheL2Cooldown(scope string) {
+	m.cacheL2CooldownTotal.WithLabelValues(scope).Inc()
 }
 
 // ObserveBatchFillRatio records the ratio of inputs in a TEI call relative
@@ -354,6 +377,14 @@ func (m *Metrics) SetValkeyCacheSizeObserver(fn func() int) {
 	m.valkeyCacheSizeFn = fn
 }
 
+// SetL2CooldownStateObserver registers a scrape-time callback returning whether
+// the L2 read and write cooldowns are currently active. Safe to leave nil.
+func (m *Metrics) SetL2CooldownStateObserver(fn func() (readActive, writeActive bool)) {
+	m.runtimeMu.Lock()
+	defer m.runtimeMu.Unlock()
+	m.l2CooldownStateFn = fn
+}
+
 // SetQueueDepthObserver registers a callback returning the current buffered
 // item count in the async /v1/queue channel. Called from observeRuntimeGauges
 // at scrape cadence. Safe to leave nil.
@@ -381,6 +412,7 @@ func (m *Metrics) observeRuntimeGauges() {
 	capacity := m.runtimeCapacity
 	localCacheSizeFn := m.localCacheSizeFn
 	valkeyCacheSizeFn := m.valkeyCacheSizeFn
+	l2CooldownStateFn := m.l2CooldownStateFn
 	queueDepthFn := m.queueDepthFn
 	batchActiveJobsFn := m.batchActiveJobsFn
 	m.runtimeMu.RUnlock()
@@ -404,6 +436,14 @@ func (m *Metrics) observeRuntimeGauges() {
 		m.cacheEntries.WithLabelValues("l2").Set(float64(n))
 		m.cacheMemoryBytes.WithLabelValues("l2").Set(float64(n) * approxEmbeddingBytes)
 	}
+	if l2CooldownStateFn != nil {
+		readActive, writeActive := l2CooldownStateFn()
+		m.cacheL2CooldownActive.WithLabelValues("read").Set(boolToFloat(readActive))
+		m.cacheL2CooldownActive.WithLabelValues("write").Set(boolToFloat(writeActive))
+	} else {
+		m.cacheL2CooldownActive.WithLabelValues("read").Set(0)
+		m.cacheL2CooldownActive.WithLabelValues("write").Set(0)
+	}
 	if queueDepthFn != nil {
 		m.SetQueueDepth(queueDepthFn())
 	}
@@ -412,6 +452,13 @@ func (m *Metrics) observeRuntimeGauges() {
 	} else {
 		m.batchActiveJobs.Set(0)
 	}
+}
+
+func boolToFloat(v bool) float64 {
+	if v {
+		return 1
+	}
+	return 0
 }
 
 // SetModelLoaded updates fd_model_loaded explicitly for non-request lifecycle changes.
