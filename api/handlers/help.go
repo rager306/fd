@@ -399,7 +399,7 @@ func helpEndpoints(queueEnabled, batchEnabled bool) []HelpEndpoint {
 			Path:     "/v1/batches",
 			Auth:     helpAuthBearer,
 			Enabled:  batchEnabled,
-			Summary:  "List persistent batch jobs ordered newest-first (optional ?limit=N)",
+			Summary:  "List persistent batch jobs ordered newest-first (optional ?limit=1..100, default 20; returns effective limit)",
 			Notes:    batchNote,
 		},
 		{

@@ -286,14 +286,25 @@ func writeDecodeBatchRequestError(c *gin.Context, err error) {
 	WriteError(c, CodeInvalidJSON, "", "invalid JSON request body")
 }
 
+func parseListLimit(c *gin.Context) (int, error) {
+	raw, ok := c.GetQuery("limit")
+	if !ok {
+		return defaultListLimit, nil
+	}
+	parsed, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || parsed < 1 || parsed > maxListLimit {
+		return 0, fmt.Errorf("limit must be an integer between 1 and %d", maxListLimit)
+	}
+	return parsed, nil
+}
+
 // ListBatches handles GET /v1/batches.
 func (h *BatchFilesHandler) ListBatches(c *gin.Context) {
 	c.Header("Cache-Control", cacheControlPrivateNoStore)
-	limit := defaultListLimit
-	if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
-		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
-			limit = min(parsed, maxListLimit)
-		}
+	limit, err := parseListLimit(c)
+	if err != nil {
+		WriteError(c, CodeInvalidJSON, "limit", err.Error())
+		return
 	}
 	all := h.manager.Store().ListBatches()
 	hasMore := len(all) > limit
@@ -303,6 +314,7 @@ func (h *BatchFilesHandler) ListBatches(c *gin.Context) {
 	resp := gin.H{
 		jsonFieldObject: batch.ObjectList,
 		jsonFieldData:   all,
+		"limit":         limit,
 		"has_more":      hasMore,
 	}
 	if len(all) > 0 {

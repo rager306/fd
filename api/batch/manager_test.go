@@ -2432,3 +2432,302 @@ func TestFinalizeIngestProgressCancellationPreservesIngestedCount(t *testing.T) 
 		t.Fatalf("final IngestedVectors = %+v (err=%v), want 2", done, err)
 	}
 }
+
+func TestManagerCreateBatchTTLValidation(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Unix(1_700_000_000, 0))
+	mgr := NewManager(Config{
+		StorageDir:         dir,
+		ModelID:            "m",
+		Retention:          2 * time.Hour,
+		LocalWorkerEnabled: false,
+	}, store, newDeterministicEmbedder(), nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+	mgr.now = func() time.Time { return time.Unix(1_700_000_000, 0) }
+
+	input := `{"custom_id":"r1","method":"POST","url":"/v1/embeddings","body":{"input":"ttl-test"}}` + "\n"
+	f, err := mgr.UploadFile("ttl.jsonl", FilePurposeBatch, strings.NewReader(input))
+	if err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		opts    *FDCreateOptions
+		wantTTL int64
+	}{
+		{"omitted", nil, int64((2 * time.Hour).Seconds())},
+		{"zero", &FDCreateOptions{ExecutionMode: ExecutionExternal, OutputTTLSec: 0}, int64((2 * time.Hour).Seconds())},
+		{"explicit", &FDCreateOptions{ExecutionMode: ExecutionExternal, OutputTTLSec: 3600}, 3600},
+		{"boundary_30d", &FDCreateOptions{ExecutionMode: ExecutionExternal, OutputTTLSec: maxOutputTTLSeconds}, maxOutputTTLSeconds},
+	} {
+		job, err := mgr.CreateBatch(context.Background(), CreateBatchRequest{
+			InputFileID: f.ID,
+			Endpoint:    EndpointEmbeddings,
+			FDOptions:   tc.opts,
+		})
+		if err != nil {
+			t.Fatalf("%s: CreateBatch err=%v", tc.name, err)
+		}
+		if got := job.ExpiresAt - job.CreatedAt; got != tc.wantTTL {
+			t.Fatalf("%s: TTL=%d, want %d", tc.name, got, tc.wantTTL)
+		}
+	}
+
+	beforeCount := len(store.ListBatches())
+	for _, bad := range []int64{-1, maxOutputTTLSeconds + 1, math.MaxInt64} {
+		_, err := mgr.CreateBatch(context.Background(), CreateBatchRequest{
+			InputFileID: f.ID,
+			Endpoint:    EndpointEmbeddings,
+			FDOptions:   &FDCreateOptions{ExecutionMode: ExecutionExternal, OutputTTLSec: bad},
+		})
+		if !errors.Is(err, ErrInvalidBatchFile) {
+			t.Fatalf("output_ttl_seconds=%d: err=%v, want ErrInvalidBatchFile", bad, err)
+		}
+	}
+	if afterCount := len(store.ListBatches()); afterCount != beforeCount {
+		t.Fatalf("invalid TTL left batch records in store: got %d, want %d", afterCount, beforeCount)
+	}
+}
+
+type canaryTestEmbedder struct {
+	mu      sync.Mutex
+	calls   atomic.Int32
+	failErr error
+	bias    float32
+	entered chan struct{}
+	once    sync.Once
+	release chan struct{}
+}
+
+func (e *canaryTestEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	e.calls.Add(1)
+	if e.entered != nil {
+		e.once.Do(func() { close(e.entered) })
+	}
+	if e.release != nil {
+		select {
+		case <-e.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	e.mu.Lock()
+	failErr := e.failErr
+	bias := e.bias
+	e.mu.Unlock()
+	if failErr != nil {
+		return nil, failErr
+	}
+	out := make([][]float32, len(texts))
+	for i := range texts {
+		vec := make([]float32, CanonicalDim)
+		vec[0] = bias + float32(i)*0.001
+		out[i] = vec
+	}
+	return out, nil
+}
+
+type canaryResult struct {
+	ref map[string][]float32
+	err error
+}
+
+type doneProbeContext struct {
+	context.Context
+	done     chan struct{}
+	doneOnce sync.Once
+	called   chan struct{}
+	callOnce sync.Once
+	canceled atomic.Bool
+}
+
+func newDoneProbeContext() *doneProbeContext {
+	return &doneProbeContext{
+		Context: context.Background(),
+		done:    make(chan struct{}),
+		called:  make(chan struct{}),
+	}
+}
+
+func (c *doneProbeContext) Done() <-chan struct{} {
+	c.callOnce.Do(func() { close(c.called) })
+	return c.done
+}
+
+func (c *doneProbeContext) Err() error {
+	if c.canceled.Load() {
+		return context.Canceled
+	}
+	return nil
+}
+
+func (c *doneProbeContext) cancel() {
+	c.canceled.Store(true)
+	c.doneOnce.Do(func() { close(c.done) })
+}
+
+func waitSignal(t *testing.T, ch <-chan struct{}, label string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("%s timed out", label)
+	}
+}
+
+func waitResult(t *testing.T, ch <-chan canaryResult, label string) canaryResult {
+	t.Helper()
+	select {
+	case res := <-ch:
+		return res
+	case <-time.After(3 * time.Second):
+		t.Fatalf("%s timed out", label)
+		return canaryResult{}
+	}
+}
+
+func TestManagerCanaryReferenceCoalescesAndWaiterCancels(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := &canaryTestEmbedder{
+		bias:    1.0,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	mgr := NewManager(Config{
+		StorageDir: dir,
+		ModelID:    "model-a",
+	}, store, emb, nil, nil, func() int { return defaultLocalBurstCap }, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	leaderCh := make(chan canaryResult, 1)
+	go func() {
+		ref, err := mgr.getCanaryReference(context.Background())
+		leaderCh <- canaryResult{ref, err}
+	}()
+
+	waitSignal(t, emb.entered, "leader entering Embed")
+
+	waiterCtx := newDoneProbeContext()
+	waiterCh := make(chan canaryResult, 1)
+	go func() {
+		ref, err := mgr.getCanaryReference(waiterCtx)
+		waiterCh <- canaryResult{ref, err}
+	}()
+	waitSignal(t, waiterCtx.called, "coalescing waiter reaching select")
+
+	probeCtx := newDoneProbeContext()
+	cancelCh := make(chan canaryResult, 1)
+	go func() {
+		ref, err := mgr.getCanaryReference(probeCtx)
+		cancelCh <- canaryResult{ref, err}
+	}()
+	waitSignal(t, probeCtx.called, "canceled waiter reaching select")
+	probeCtx.cancel()
+	if res := waitResult(t, cancelCh, "canceled waiter"); !errors.Is(res.err, context.Canceled) {
+		t.Fatalf("canceled waiter err=%v, want context.Canceled", res.err)
+	}
+
+	close(emb.release)
+
+	leaderRes := waitResult(t, leaderCh, "leader")
+	waiterRes := waitResult(t, waiterCh, "waiter")
+	if leaderRes.err != nil || waiterRes.err != nil {
+		t.Fatalf("leaderErr=%v waiterErr=%v", leaderRes.err, waiterRes.err)
+	}
+	if emb.calls.Load() != 1 {
+		t.Fatalf("Embed calls=%d, want 1", emb.calls.Load())
+	}
+	sampleDigest := CanaryTexts()[0].Digest
+	if leaderRes.ref[sampleDigest][0] != waiterRes.ref[sampleDigest][0] {
+		t.Fatalf("mismatched coalesced refs: leader=%v waiter=%v", leaderRes.ref[sampleDigest][0], waiterRes.ref[sampleDigest][0])
+	}
+}
+
+func TestManagerCanaryReferenceCanceledByClose(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := &canaryTestEmbedder{
+		bias:    1.0,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	mgr := NewManager(Config{
+		StorageDir: dir,
+		ModelID:    "model-a",
+	}, store, emb, nil, nil, func() int { return defaultLocalBurstCap }, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	resCh := make(chan canaryResult, 1)
+	go func() {
+		ref, err := mgr.getCanaryReference(context.Background())
+		resCh <- canaryResult{ref, err}
+	}()
+
+	waitSignal(t, emb.entered, "Embed entry")
+
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("Close err=%v", err)
+	}
+	if res := waitResult(t, resCh, "canary call canceled by Close"); !errors.Is(res.err, context.Canceled) {
+		t.Fatalf("err=%v, want context.Canceled", res.err)
+	}
+	if mgr.cachedCanaryReference("model-a") != nil {
+		t.Fatal("canceled canary computation must not be cached")
+	}
+}
+
+func TestManagerCanaryReferenceRetriesFailureAndKeysByModel(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := &canaryTestEmbedder{
+		failErr: errors.New("transient tei error"),
+		bias:    1.0,
+	}
+	mgr := NewManager(Config{
+		StorageDir: dir,
+		ModelID:    "model-a",
+	}, store, emb, nil, nil, func() int { return defaultLocalBurstCap }, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	if _, err := mgr.getCanaryReference(context.Background()); err == nil {
+		t.Fatal("expected first call to fail")
+	}
+	if mgr.cachedCanaryReference("model-a") != nil {
+		t.Fatal("failed computation must not be cached")
+	}
+
+	emb.mu.Lock()
+	emb.failErr = nil
+	emb.mu.Unlock()
+
+	refA1, err := mgr.getCanaryReference(context.Background())
+	if err != nil {
+		t.Fatalf("retry call failed: %v", err)
+	}
+	refA2, err := mgr.getCanaryReference(context.Background())
+	if err != nil {
+		t.Fatalf("cached call failed: %v", err)
+	}
+	if emb.calls.Load() != 2 {
+		t.Fatalf("Embed calls after retry+cache hit=%d, want 2", emb.calls.Load())
+	}
+
+	emb.mu.Lock()
+	emb.bias = 2.0
+	emb.mu.Unlock()
+	mgr.cfg.ModelID = "model-b"
+
+	refB, err := mgr.getCanaryReference(context.Background())
+	if err != nil {
+		t.Fatalf("model-b call failed: %v", err)
+	}
+	if emb.calls.Load() != 3 {
+		t.Fatalf("Embed calls after model change=%d, want 3", emb.calls.Load())
+	}
+	sampleDigest := CanaryTexts()[0].Digest
+	if refA1[sampleDigest][0] != refA2[sampleDigest][0] || refA1[sampleDigest][0] == refB[sampleDigest][0] {
+		t.Fatalf("unexpected canary refs: A1=%v A2=%v B=%v", refA1[sampleDigest][0], refA2[sampleDigest][0], refB[sampleDigest][0])
+	}
+}

@@ -17,6 +17,8 @@ import (
 	"fd-api/cache"
 	"fd-api/embed"
 	"fd-api/internal/embedkit"
+
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -28,6 +30,7 @@ const (
 	ewmaSmoothingAlpha     = 0.25
 	metricResultSuccess    = "success"
 	metricResultError      = "error"
+	maxOutputTTLSeconds    = 30 * 24 * 60 * 60
 )
 
 var errLocalDrainStopped = errors.New("local drain stopped")
@@ -68,8 +71,14 @@ type Manager struct {
 	perfMu         sync.Mutex
 	cpuSecsPerText float64
 
-	canaryMu  sync.Mutex
-	canaryRef map[string][]float32
+	canaryMu    sync.Mutex
+	canaryCache *canaryReferenceCache
+	canaryGroup singleflight.Group
+}
+
+type canaryReferenceCache struct {
+	model string
+	ref   map[string][]float32
 }
 
 // NewManager constructs a batch Manager. Call Start to launch background
@@ -260,12 +269,15 @@ func parseExecutionMode(opts *FDCreateOptions) (ExecutionMode, error) {
 }
 
 func (m *Manager) newBatchJob(req CreateBatchRequest) (*Job, time.Duration, error) {
+	ttl, err := m.resolveTTL(req.FDOptions)
+	if err != nil {
+		return nil, 0, err
+	}
 	batchID, err := GenerateID(batchIDPrefix)
 	if err != nil {
 		return nil, 0, err
 	}
 	now := m.now()
-	ttl := m.resolveTTL(req.FDOptions)
 	window := strings.TrimSpace(req.CompletionWindow)
 	if window == "" {
 		window = DefaultCompletionWindow
@@ -1100,11 +1112,60 @@ func (m *Manager) loadKnownDigests(ctx context.Context, batchID string, parsed *
 }
 
 func (m *Manager) getCanaryReference(ctx context.Context) (map[string][]float32, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	model := m.cfg.ModelID
+	if ref := m.cachedCanaryReference(model); ref != nil {
+		return ref, nil
+	}
+
+	ch := m.canaryGroup.DoChan(model, func() (any, error) {
+		return m.computeAndCacheCanaryReference(model)
+	})
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		ref, ok := res.Val.(map[string][]float32)
+		if !ok {
+			return nil, errors.New("unexpected canary reference cache type")
+		}
+		return ref, nil
+	}
+}
+
+func (m *Manager) cachedCanaryReference(model string) map[string][]float32 {
 	m.canaryMu.Lock()
 	defer m.canaryMu.Unlock()
-	if m.canaryRef != nil {
-		return m.canaryRef, nil
+	if m.canaryCache != nil && m.canaryCache.model == model {
+		return m.canaryCache.ref
 	}
+	return nil
+}
+
+func (m *Manager) computeAndCacheCanaryReference(model string) (map[string][]float32, error) {
+	if ref := m.cachedCanaryReference(model); ref != nil {
+		return ref, nil
+	}
+	ref, err := m.computeCanaryReference(m.ctx)
+	if err != nil {
+		return nil, err
+	}
+	m.canaryMu.Lock()
+	m.canaryCache = &canaryReferenceCache{
+		model: model,
+		ref:   ref,
+	}
+	m.canaryMu.Unlock()
+	return ref, nil
+}
+
+func (m *Manager) computeCanaryReference(ctx context.Context) (map[string][]float32, error) {
 	canaries := CanaryTexts()
 	ref := make(map[string][]float32, len(canaries))
 	chunkSize := m.effectiveChunkSize()
@@ -1125,7 +1186,6 @@ func (m *Manager) getCanaryReference(ctx context.Context) (map[string][]float32,
 			ref[canaries[i].Digest] = vecs[i-start]
 		}
 	}
-	m.canaryRef = ref
 	return ref, nil
 }
 
@@ -1145,15 +1205,17 @@ func (m *Manager) chooseRunner(mode ExecutionMode, misses int) string {
 	return RunnerLocal
 }
 
-func (m *Manager) resolveTTL(opts *FDCreateOptions) time.Duration {
-	if opts != nil && opts.OutputTTLSec > 0 {
-		d := time.Duration(opts.OutputTTLSec) * time.Second
-		if d > 30*24*time.Hour {
-			return 30 * 24 * time.Hour
-		}
-		return d
+func (m *Manager) resolveTTL(opts *FDCreateOptions) (time.Duration, error) {
+	if opts == nil || opts.OutputTTLSec == 0 {
+		return m.cfg.Retention, nil
 	}
-	return m.cfg.Retention
+	if opts.OutputTTLSec < 0 {
+		return 0, fmt.Errorf("%w: fd_options.output_ttl_seconds must be non-negative", ErrInvalidBatchFile)
+	}
+	if opts.OutputTTLSec > maxOutputTTLSeconds {
+		return 0, fmt.Errorf("%w: fd_options.output_ttl_seconds must be at most %d seconds (30 days)", ErrInvalidBatchFile, maxOutputTTLSeconds)
+	}
+	return time.Duration(opts.OutputTTLSec) * time.Second, nil
 }
 
 func (m *Manager) effectiveChunkSize() int {

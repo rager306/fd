@@ -623,3 +623,122 @@ func TestWriteGunzipErrorClassification(t *testing.T) {
 		t.Fatalf("ErrHeader = %d %s, want 400 invalid_json", w400.Code, w400.Body.String())
 	}
 }
+
+func assertListBatchesValid(t *testing.T, r *gin.Engine, target string, wantLimit, wantCount int, wantHasMore bool) {
+	t.Helper()
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, target, http.NoBody))
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d %s, want 200", target, w.Code, w.Body.String())
+	}
+	var resp struct {
+		Object  string      `json:"object"`
+		Data    []batch.Job `json:"data"`
+		Limit   int         `json:"limit"`
+		HasMore bool        `json:"has_more"`
+		FirstID string      `json:"first_id"`
+		LastID  string      `json:"last_id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("GET %s invalid JSON: %v", target, err)
+	}
+	if resp.Limit != wantLimit || len(resp.Data) != wantCount || resp.HasMore != wantHasMore {
+		t.Fatalf("GET %s got limit=%d len=%d has_more=%v, want limit=%d len=%d has_more=%v",
+			target, resp.Limit, len(resp.Data), resp.HasMore, wantLimit, wantCount, wantHasMore)
+	}
+	if wantCount > 0 && (resp.FirstID != resp.Data[0].ID || resp.LastID != resp.Data[len(resp.Data)-1].ID) {
+		t.Fatalf("GET %s bad cursors first=%q last=%q", target, resp.FirstID, resp.LastID)
+	}
+}
+
+func TestBatchHTTPListBatchesLimitValidation(t *testing.T) {
+	r := newTestBatchRouter(t, false, 1<<20)
+	for _, name := range []string{"b1.jsonl", "b2.jsonl"} {
+		upW := uploadMultipartJSONL(t, r, name, "batch", `{"custom_id":"c1","method":"POST","url":"/v1/embeddings","body":{"input":"`+name+`"}}`+"\n")
+		var f batch.FileObject
+		if err := json.Unmarshal(upW.Body.Bytes(), &f); err != nil {
+			t.Fatalf("unmarshal file: %v", err)
+		}
+		crW := httptest.NewRecorder()
+		r.ServeHTTP(crW, httptest.NewRequest(http.MethodPost, "/v1/batches", strings.NewReader(`{"input_file_id":"`+f.ID+`","endpoint":"/v1/embeddings","fd_options":{"execution_mode":"external"}}`)))
+		if crW.Code != http.StatusOK {
+			t.Fatalf("create batch %s = %d %s", name, crW.Code, crW.Body.String())
+		}
+	}
+
+	assertListBatchesValid(t, r, "/v1/batches", defaultListLimit, 2, false)
+	assertListBatchesValid(t, r, "/v1/batches?limit=1", 1, 1, true)
+	assertListBatchesValid(t, r, "/v1/batches?limit=100", maxListLimit, 2, false)
+
+	for _, bad := range []string{"", "0", "-1", "abc", "101", "1.5"} {
+		target := "/v1/batches?limit=" + bad
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, target, http.NoBody))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s = %d %s, want 400", target, w.Code, w.Body.String())
+		}
+		var env struct {
+			Error struct {
+				Code  string `json:"code"`
+				Param string `json:"param"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+			t.Fatalf("GET %s invalid error JSON: %v", target, err)
+		}
+		if env.Error.Code != CodeInvalidJSON || env.Error.Param != "limit" {
+			t.Fatalf("GET %s error=%+v, want code=%s param=limit", target, env.Error, CodeInvalidJSON)
+		}
+	}
+}
+
+func TestBatchHTTPInvalidOutputTTLReturns400(t *testing.T) {
+	r := newTestBatchRouter(t, false, 1<<20)
+	upW := uploadMultipartJSONL(t, r, "ttl.jsonl", "batch", `{"custom_id":"c1","method":"POST","url":"/v1/embeddings","body":{"input":"hello"}}`+"\n")
+	if upW.Code != http.StatusOK {
+		t.Fatalf("upload status = %d %s", upW.Code, upW.Body.String())
+	}
+	var f batch.FileObject
+	if err := json.Unmarshal(upW.Body.Bytes(), &f); err != nil {
+		t.Fatalf("unmarshal file: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		ttl  int64
+	}{
+		{"negative", -1},
+		{"above_30d", 2592001},
+		{"max_int64", math.MaxInt64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, err := json.Marshal(batch.CreateBatchRequest{
+				InputFileID: f.ID,
+				Endpoint:    batch.EndpointEmbeddings,
+				FDOptions: &batch.FDCreateOptions{
+					ExecutionMode: batch.ExecutionExternal,
+					OutputTTLSec:  tc.ttl,
+				},
+			})
+			if err != nil {
+				t.Fatalf("marshal request: %v", err)
+			}
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/batches", bytes.NewReader(payload))
+			req.Header.Set("Content-Type", "application/json")
+			r.ServeHTTP(w, req)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("POST /v1/batches ttl=%d = %d %s, want 400", tc.ttl, w.Code, w.Body.String())
+			}
+			var env ErrorResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+				t.Fatalf("unmarshal error response: %v", err)
+			}
+			if env.Error.Code != CodeInvalidJSON {
+				t.Fatalf("POST /v1/batches ttl=%d error=%+v, want code=%s", tc.ttl, env.Error, CodeInvalidJSON)
+			}
+		})
+	}
+
+	assertListBatchesValid(t, r, "/v1/batches", defaultListLimit, 0, false)
+}
