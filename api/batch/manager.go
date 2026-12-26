@@ -234,25 +234,35 @@ func (m *Manager) CreateBatch(ctx context.Context, req CreateBatchRequest) (*Job
 
 	f, _, err := m.store.OpenFile(req.InputFileID)
 	if err != nil {
-		m.store.DeleteBatchIfValidating(b.ID)
-		return nil, err
+		return nil, m.discardValidatingBatch(b.ID, err)
 	}
 	defer func() { _ = f.Close() }()
 
 	parsed, valErrs, err := ParseInputFile(f, m.cfg.MaxRequestsPerBatch)
 	if err != nil {
-		m.store.DeleteBatchIfValidating(b.ID)
-		return nil, err
+		return nil, m.discardValidatingBatch(b.ID, err)
 	}
 	if len(valErrs) > 0 {
-		return m.saveValidationFailure(b, valErrs, parsed.ValidationErrorCount)
+		failed, err := m.saveValidationFailure(b, valErrs, parsed.ValidationErrorCount)
+		if err != nil {
+			return nil, m.discardValidatingBatch(b.ID, err)
+		}
+		return failed, nil
 	}
 	job, err := m.scheduleValidatedBatch(ctx, b, parsed, execMode, ttl)
 	if err != nil {
-		m.store.DeleteBatchIfValidating(b.ID)
-		return nil, err
+		return nil, m.discardValidatingBatch(b.ID, err)
 	}
 	return job, nil
+}
+
+// discardValidatingBatch removes an uncommitted validating batch and joins
+// any cleanup failure with the original cause.
+func (m *Manager) discardValidatingBatch(batchID string, cause error) error {
+	if cleanupErr := m.store.DeleteBatchIfValidating(batchID); cleanupErr != nil {
+		return errors.Join(cause, cleanupErr)
+	}
+	return cause
 }
 
 func parseExecutionMode(opts *FDCreateOptions) (ExecutionMode, error) {
@@ -396,7 +406,9 @@ func (m *Manager) CancelBatch(id string) (*Job, error) {
 		return nil, err
 	}
 	if updated.Status == StatusCancelled {
-		m.store.RemoveVectorWAL(id)
+		if err := m.store.RemoveVectorWAL(id); err != nil {
+			m.logger.Warn("remove vector wal failed", "batch_id", id, "error", err)
+		}
 		m.observeJobState(string(StatusCancelled))
 	} else {
 		m.wakeWorker()
@@ -617,17 +629,17 @@ func (m *Manager) workerLoop() {
 	}
 }
 
+// Returning false parks the worker on its notify/ticker wait so rejected
+// terminal-state persistence cannot spin the loop.
 func (m *Manager) processNextLocalBatch() bool {
 	next := m.findNextLocalBatch()
 	if next == nil {
 		return false
 	}
 	if next.Status == StatusCancelling {
-		m.finalizeCancelled(next.ID)
-		return true
+		return m.finalizeCancelled(next.ID)
 	}
-	m.runLocalBatch(next)
-	return true
+	return m.runLocalBatch(next)
 }
 
 func (m *Manager) findNextLocalBatch() *Job {
@@ -645,62 +657,79 @@ func (m *Manager) findNextLocalBatch() *Job {
 	return nil
 }
 
-func (m *Manager) runLocalBatch(b *Job) {
+func (m *Manager) runLocalBatch(b *Job) bool {
 	parsed, err := m.parseStoredInput(b.InputFileID)
 	if err != nil {
-		m.failBatch(b.ID, "input_read_error", err.Error())
-		return
+		return m.failBatch(b.ID, "input_read_error", err.Error())
 	}
 	const maxEvictionRecoveryPasses = 3
 	for pass := 0; pass < maxEvictionRecoveryPasses; pass++ {
 		known, err := m.loadKnownDigests(m.ctx, b.ID, parsed)
 		if err != nil {
-			m.failBatch(b.ID, "checkpoint_read_error", err.Error())
-			return
+			return m.failBatch(b.ID, "checkpoint_read_error", err.Error())
 		}
-		if !m.drainMissingChunks(b.ID, parsed, known) {
-			return
+		drained, drainBackoff := m.drainMissingChunksWithOutcome(b.ID, parsed, known)
+		if drainBackoff {
+			return false
 		}
-		done, retry := m.tryCompleteLocalBatch(b, parsed)
+		if !drained {
+			return true
+		}
+		done, retry, completeBackoff := m.tryCompleteLocalBatchWithOutcome(b, parsed)
+		if completeBackoff {
+			return false
+		}
 		if done || !retry {
-			return
+			return true
 		}
 	}
-	m.failBatch(b.ID, "materialize_error", errMissingVector.Error())
+	return m.failBatch(b.ID, "materialize_error", errMissingVector.Error())
 }
 
 func (m *Manager) tryCompleteLocalBatch(b *Job, parsed *ParsedBatch) (done, retry bool) {
+	done, retry, _ = m.tryCompleteLocalBatchWithOutcome(b, parsed)
+	return done, retry
+}
+
+func (m *Manager) tryCompleteLocalBatchWithOutcome(b *Job, parsed *ParsedBatch) (done, retry, backoff bool) {
 	unlock, err := m.lockBatch(m.ctx, b.ID)
 	if err != nil {
-		return true, false
+		return true, false, false
 	}
 	defer unlock()
 	if !m.canContinueLocalBatch(b.ID) {
-		return true, false
+		return true, false, false
 	}
 	_, err = m.completeLazy(m.ctx, b, StatusInProgress, parsed, m.remainingTTL(b), true)
 	if err == nil || errors.Is(err, ErrInvalidState) {
-		return true, false
+		return true, false, false
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || m.ctx.Err() != nil {
-		return true, false
+		return true, false, false
 	}
 	if errors.Is(err, errMissingVector) {
 		// Cache entries present at pass start expired or were evicted during CPU work;
 		// re-run drainMissingChunks to embed only the missing digests into WAL + cache.
-		return false, true
+		return false, true, false
 	}
-	m.failBatch(b.ID, "materialize_error", err.Error())
-	return true, false
+	if !m.failBatch(b.ID, "materialize_error", err.Error()) {
+		return true, false, true
+	}
+	return true, false, false
 }
 
 func (m *Manager) drainMissingChunks(batchID string, parsed *ParsedBatch, known map[string]struct{}) bool {
+	drained, _ := m.drainMissingChunksWithOutcome(batchID, parsed, known)
+	return drained
+}
+
+func (m *Manager) drainMissingChunksWithOutcome(batchID string, parsed *ParsedBatch, known map[string]struct{}) (drained, backoff bool) {
 	missing := collectMissingDigests(parsed.UniqueOrder, known)
 	if len(missing) == 0 {
-		return true
+		return true, false
 	}
 	if !m.readyForLocalDrain(batchID) {
-		return false
+		return false, false
 	}
 	chunkSize := m.effectiveChunkSize()
 	texts := make([]string, len(missing))
@@ -746,16 +775,18 @@ func (m *Manager) drainMissingChunks(batchID string, parsed *ParsedBatch, known 
 		},
 	})
 	if err == nil {
-		return true
+		return true, false
 	}
 	if errors.Is(err, errLocalDrainStopped) {
-		return false
+		return false, false
 	}
 	if m.ctx.Err() == nil {
 		m.observeChunk(RunnerLocal, metricResultError)
-		m.failBatch(batchID, "backend_error", err.Error())
+		if !m.failBatch(batchID, "backend_error", err.Error()) {
+			return false, true
+		}
 	}
-	return false
+	return false, false
 }
 
 func (m *Manager) readyForLocalDrain(batchID string) bool {
@@ -888,7 +919,9 @@ func (m *Manager) completeLazy(
 		}
 		return nil, err
 	}
-	m.store.RemoveVectorWAL(b.ID)
+	if err := m.store.RemoveVectorWAL(b.ID); err != nil {
+		m.logger.Warn("remove vector wal failed", "batch_id", b.ID, "error", err)
+	}
 	m.observeJobState(string(StatusCompleted))
 	return updated, nil
 }
@@ -997,10 +1030,10 @@ func (m *Manager) cleanupOrphanFiles(files ...*FileObject) {
 	}
 }
 
-func (m *Manager) finalizeCancelled(batchID string) {
+func (m *Manager) finalizeCancelled(batchID string) bool {
 	now := m.now().Unix()
 	changed := false
-	_, _ = m.store.UpdateBatch(batchID, func(b *Job) error {
+	_, err := m.store.UpdateBatch(batchID, func(b *Job) error {
 		if b.Status.IsTerminal() {
 			return nil
 		}
@@ -1009,17 +1042,24 @@ func (m *Manager) finalizeCancelled(batchID string) {
 		changed = true
 		return nil
 	})
-	if !changed {
-		return
+	if err != nil {
+		m.logger.Warn("finalize cancelled batch failed", "batch_id", batchID, "error", err)
+		return false
 	}
-	m.store.RemoveVectorWAL(batchID)
+	if !changed {
+		return true
+	}
+	if err := m.store.RemoveVectorWAL(batchID); err != nil {
+		m.logger.Warn("remove vector wal failed", "batch_id", batchID, "error", err)
+	}
 	m.observeJobState(string(StatusCancelled))
+	return true
 }
 
-func (m *Manager) failBatch(batchID, code, msg string) {
+func (m *Manager) failBatch(batchID, code, msg string) bool {
 	now := m.now().Unix()
 	changed := false
-	_, _ = m.store.UpdateBatch(batchID, func(b *Job) error {
+	_, err := m.store.UpdateBatch(batchID, func(b *Job) error {
 		if b.Status.IsTerminal() {
 			return nil
 		}
@@ -1032,11 +1072,18 @@ func (m *Manager) failBatch(batchID, code, msg string) {
 		changed = true
 		return nil
 	})
-	if !changed {
-		return
+	if err != nil {
+		m.logger.Warn("fail batch state update failed", "batch_id", batchID, "error", err)
+		return false
 	}
-	m.store.RemoveVectorWAL(batchID)
+	if !changed {
+		return true
+	}
+	if err := m.store.RemoveVectorWAL(batchID); err != nil {
+		m.logger.Warn("remove vector wal failed", "batch_id", batchID, "error", err)
+	}
 	m.observeJobState(string(StatusFailed))
+	return true
 }
 
 func (m *Manager) gcLoop() {

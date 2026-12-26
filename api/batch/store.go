@@ -37,11 +37,12 @@ type Store struct {
 	maxStorageBytes int64
 	now             func() time.Time
 
-	mu        sync.RWMutex
-	files     map[string]*FileObject
-	batches   map[string]*Job
-	walBytes  map[string]int64
-	usedBytes int64
+	mu             sync.RWMutex
+	files          map[string]*FileObject
+	batches        map[string]*Job
+	walBytes       map[string]int64
+	batchMetaBytes map[string]int64
+	usedBytes      int64
 }
 
 // NewStore opens or initializes a persistent batch store under rootDir with
@@ -83,6 +84,7 @@ func NewStoreWithQuota(rootDir string, retention time.Duration, maxStorageBytes 
 		files:           make(map[string]*FileObject),
 		batches:         make(map[string]*Job),
 		walBytes:        make(map[string]int64),
+		batchMetaBytes:  make(map[string]int64),
 	}
 	if err := s.loadAll(); err != nil {
 		return nil, err
@@ -90,7 +92,8 @@ func NewStoreWithQuota(rootDir string, retention time.Duration, maxStorageBytes 
 	return s, nil
 }
 
-// UsedStorageBytes returns the tracked byte footprint of stored files and WALs.
+// UsedStorageBytes returns the tracked byte footprint of stored files, vector
+// WALs, and batch metadata.
 func (s *Store) UsedStorageBytes() int64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -450,29 +453,61 @@ func (s *Store) OpenFile(id string) (*os.File, *FileObject, error) {
 	return f, meta, nil
 }
 
+// removeStoragePath removes a quota-accounted stored path. Tests replace it to
+// inject deterministic unlink failures.
+var removeStoragePath = os.Remove
+
+// removeStoredFileLocked removes the metadata and content for id while s.mu is
+// held and s.files[id] exists. The metadata path is removed first; on a
+// non-ErrNotExist failure no map or quota state may be changed by the caller.
+func (s *Store) removeStoredFileLocked(id string) error {
+	fObj := s.files[id]
+	metaPath := s.fileMetaPath(id)
+	metaRemoved := false
+	if err := removeStoragePath(metaPath); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove file metadata %s: %w", id, err)
+		}
+	} else {
+		metaRemoved = true
+	}
+	if err := removeStoragePath(s.fileContentPath(id)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		contentErr := fmt.Errorf("remove file content %s: %w", id, err)
+		if !metaRemoved {
+			return contentErr
+		}
+		if restoreErr := writeJSONAtomic(metaPath, fObj); restoreErr != nil {
+			return errors.Join(contentErr, fmt.Errorf("restore file metadata %s: %w", id, restoreErr))
+		}
+		return contentErr
+	}
+	return nil
+}
+
 // DeleteFile removes a file from disk unless it is referenced by a non-terminal batch.
 func (s *Store) DeleteFile(id string) error {
 	if !ValidateID(fileIDPrefix, id) {
 		return ErrInvalidID
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	fObj, ok := s.files[id]
 	if !ok {
-		s.mu.Unlock()
 		return ErrNotFound
 	}
 	for _, b := range s.batches {
 		if !b.Status.IsTerminal() && (b.InputFileID == id || b.OutputFileID == id || b.ErrorFileID == id) {
-			s.mu.Unlock()
 			return ErrFileInUse
 		}
 	}
+	if err := s.removeStoredFileLocked(id); err != nil {
+		return err
+	}
 	delete(s.files, id)
 	s.usedBytes = max(s.usedBytes-fObj.Bytes, 0)
-	s.mu.Unlock()
-
-	_ = os.Remove(s.fileMetaPath(id))
-	_ = os.Remove(s.fileContentPath(id))
 	return nil
 }
 
@@ -485,7 +520,7 @@ func (s *Store) SaveBatch(b *Job) error {
 	cp := cloneJob(b)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := writeJSONAtomic(s.batchMetaPath(cp.ID), cp); err != nil {
+	if err := s.writeBatchMetadataLocked(cp); err != nil {
 		return err
 	}
 	s.batches[cp.ID] = cp
@@ -508,7 +543,7 @@ func (s *Store) CreateBatchEntry(b *Job) error {
 	if _, ok := s.files[cp.InputFileID]; !ok {
 		return ErrNotFound
 	}
-	if err := writeJSONAtomic(s.batchMetaPath(cp.ID), cp); err != nil {
+	if err := s.writeBatchMetadataLocked(cp); err != nil {
 		return err
 	}
 	s.batches[cp.ID] = cp
@@ -517,18 +552,24 @@ func (s *Store) CreateBatchEntry(b *Job) error {
 
 // DeleteBatchIfValidating removes an uncommitted validating batch record when
 // CreateBatch aborts early with a client error (e.g. ErrTooManyRequests).
-func (s *Store) DeleteBatchIfValidating(id string) {
+func (s *Store) DeleteBatchIfValidating(id string) error {
 	if !ValidateID(batchIDPrefix, id) {
-		return
+		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cur, ok := s.batches[id]
 	if !ok || cur.Status != StatusValidating {
-		return
+		return nil
+	}
+	if err := removeStoragePath(s.batchMetaPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove batch metadata %s: %w", id, err)
 	}
 	delete(s.batches, id)
-	_ = os.Remove(s.batchMetaPath(id))
+	prev := s.batchMetaBytes[id]
+	delete(s.batchMetaBytes, id)
+	s.usedBytes = max(s.usedBytes-prev, 0)
+	return nil
 }
 
 // UpdateBatch atomically mutates a batch under the store lock and persists it.
@@ -547,7 +588,7 @@ func (s *Store) UpdateBatch(id string, fn func(*Job) error) (*Job, error) {
 	if err := fn(next); err != nil {
 		return nil, err
 	}
-	if err := writeJSONAtomic(s.batchMetaPath(id), next); err != nil {
+	if err := s.writeBatchMetadataLocked(next); err != nil {
 		return nil, err
 	}
 	s.batches[id] = next
@@ -908,21 +949,23 @@ func (r *VectorWALReader) Close() error {
 }
 
 // RemoveVectorWAL deletes the checkpoint WAL once a batch reaches a terminal state.
-func (s *Store) RemoveVectorWAL(batchID string) {
+func (s *Store) RemoveVectorWAL(batchID string) error {
 	if !ValidateID(batchIDPrefix, batchID) {
-		return
+		return ErrInvalidID
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.removeVectorWALLocked(batchID)
+	return s.removeVectorWALLocked(batchID)
 }
 
-func (s *Store) removeVectorWALLocked(batchID string) {
-	_ = os.Remove(s.batchVectorsPath(batchID))
-	if prev, ok := s.walBytes[batchID]; ok {
-		delete(s.walBytes, batchID)
-		s.usedBytes = max(s.usedBytes-prev, 0)
+func (s *Store) removeVectorWALLocked(batchID string) error {
+	if err := removeStoragePath(s.batchVectorsPath(batchID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove vector wal for %s: %w", batchID, err)
 	}
+	prev := s.walBytes[batchID]
+	delete(s.walBytes, batchID)
+	s.usedBytes = max(s.usedBytes-prev, 0)
+	return nil
 }
 
 // SweepExpired deletes expired files that are not referenced by active batches,
@@ -936,16 +979,16 @@ func (s *Store) SweepExpired(now time.Time) (expiredBatches, removedFiles int) {
 	inUse := make(map[string]bool)
 	for _, b := range s.batches {
 		if b.Status.IsTerminal() {
-			s.removeVectorWALLocked(b.ID)
+			_ = s.removeVectorWALLocked(b.ID)
 			continue
 		}
 		if b.ExpiresAt > 0 && unixNow >= b.ExpiresAt {
 			next := cloneJob(b)
 			next.Status = StatusExpired
 			next.ExpiredAt = unixNow
-			if err := writeJSONAtomic(s.batchMetaPath(b.ID), next); err == nil {
+			if err := s.writeBatchMetadataLocked(next); err == nil {
 				s.batches[b.ID] = next
-				s.removeVectorWALLocked(b.ID)
+				_ = s.removeVectorWALLocked(b.ID)
 				expiredBatches++
 				continue
 			}
@@ -963,10 +1006,11 @@ func (s *Store) SweepExpired(now time.Time) (expiredBatches, removedFiles int) {
 		if inUse[id] || f.ExpiresAt == 0 || unixNow < f.ExpiresAt {
 			continue
 		}
+		if err := s.removeStoredFileLocked(id); err != nil {
+			continue
+		}
 		delete(s.files, id)
 		s.usedBytes = max(s.usedBytes-f.Bytes, 0)
-		_ = os.Remove(s.fileMetaPath(id))
-		_ = os.Remove(s.fileContentPath(id))
 		removedFiles++
 	}
 	return expiredBatches, removedFiles
@@ -1038,6 +1082,9 @@ func (s *Store) loadBatches() error {
 		}
 		if obj.ID == id {
 			s.batches[id] = &obj
+			metaBytes := int64(len(raw))
+			s.batchMetaBytes[id] = metaBytes
+			s.usedBytes += metaBytes
 			if info, statErr := os.Stat(s.batchVectorsPath(id)); statErr == nil {
 				s.walBytes[id] = info.Size()
 				s.usedBytes += info.Size()
@@ -1132,6 +1179,36 @@ func writeJSONAtomic(destPath string, value any) error {
 	if err != nil {
 		return fmt.Errorf("marshal %s: %w", filepath.Base(destPath), err)
 	}
+	return writeJSONAtomicPayload(destPath, payload)
+}
+
+// writeBatchMetadataLocked persists batch metadata while s.mu is held and
+// charges its exact JSON size against the storage quota. On any failure,
+// on-disk and in-memory accounting remain unchanged.
+func (s *Store) writeBatchMetadataLocked(b *Job) error {
+	destPath := s.batchMetaPath(b.ID)
+	payload, err := json.MarshalIndent(b, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal %s: %w", filepath.Base(destPath), err)
+	}
+	prev := s.batchMetaBytes[b.ID]
+	size := int64(len(payload))
+	delta := size - prev
+	if s.maxStorageBytes > 0 && delta > 0 {
+		available := max(s.maxStorageBytes-s.usedBytes, 0)
+		if delta > available {
+			return fmt.Errorf("%w: batch metadata update requires %d additional bytes, %d available", ErrStorageQuotaExceeded, delta, available)
+		}
+	}
+	if err := writeJSONAtomicPayload(destPath, payload); err != nil {
+		return err
+	}
+	s.batchMetaBytes[b.ID] = size
+	s.usedBytes = max(s.usedBytes-prev+size, 0)
+	return nil
+}
+
+func writeJSONAtomicPayload(destPath string, payload []byte) error {
 	dir := filepath.Dir(destPath)
 	tmpPath, err := writeTempMetadataFile(dir, payload)
 	if err != nil {
