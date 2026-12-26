@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"reflect"
 	"strconv"
+	"unicode/utf8"
 
 	"fd-api/embed"
 
@@ -22,7 +23,7 @@ const (
 	// or /v1/queue request. Handlers chunk internally into <=32-text TEI batches.
 	MaxEmbeddingsBatchSize = 128
 
-	// MaxTotalInputChars caps the sum of all input byte lengths in a single
+	// MaxTotalInputChars caps the sum of all input rune counts (chars) in a single
 	// request (~300k OpenAI token budget at 4 chars/token). Per-input token
 	// admission belongs to the embedding backend tokenizer.
 	MaxTotalInputChars = 300_000 * 4
@@ -176,7 +177,7 @@ func validateEmbeddingsUser(c *gin.Context, user *string) bool {
 func validateEmbeddingsInputLengths(c *gin.Context, input []string) bool {
 	totalChars := 0
 	for _, text := range input {
-		totalChars += len(text)
+		totalChars += utf8.RuneCountInString(text)
 	}
 	if totalChars <= MaxTotalInputChars {
 		return true

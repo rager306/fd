@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"fd-api/embed"
 
@@ -102,7 +103,7 @@ func validateV1BatchRequest(c *gin.Context, batches [][]string) bool {
 			return false
 		}
 		for j, text := range batch {
-			if len(text) > maxBatchInputChars {
+			if utf8.RuneCountInString(text) > maxBatchInputChars {
 				WriteError(c, CodeInputTooLong, "batches["+strconv.Itoa(i)+"]["+strconv.Itoa(j)+"]", "batches["+strconv.Itoa(i)+"]["+strconv.Itoa(j)+"] exceeds max length "+strconv.Itoa(maxBatchInputChars)+" chars")
 				return false
 			}
