@@ -303,6 +303,20 @@ func TestValkeyCacheOptionsFromEnvKeyFastPathInvalid(t *testing.T) {
 	}
 }
 
+func TestValkeyCacheOptionsFromEnvBooleanTokenParity(t *testing.T) {
+	clearValkeyCacheEnv(t)
+	t.Setenv("VALKEY_CACHE_NO_EXPIRE", " yes ")
+	t.Setenv("VALKEY_CACHE_KEY_FASTPATH", " on ")
+
+	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "")
+	if err != nil {
+		t.Fatalf("options: %v", err)
+	}
+	if !opts.NoExpire || !opts.KeyFastPath {
+		t.Fatalf("NoExpire=%v KeyFastPath=%v, want both true", opts.NoExpire, opts.KeyFastPath)
+	}
+}
+
 func TestValkeyCacheKeyFastPathMatchesGeneric(t *testing.T) {
 	// The fast path must produce byte-identical keys to the generic
 	// strconv.Itoa branch: toggling the flag must never invalidate

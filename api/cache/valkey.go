@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"fd-api/internal/envutil"
+
 	"github.com/redis/go-redis/v9"
 )
 
@@ -115,7 +117,7 @@ func ValkeyCacheOptionsFromEnv(prefix string, poolSize int, defaultModelID strin
 
 	noExpireKey, noExpireVal := envWithFallback("VALKEY_CACHE_NO_EXPIRE", "REDIS_CACHE_NO_EXPIRE")
 	if noExpireVal != "" {
-		parsed, err := strconv.ParseBool(noExpireVal)
+		parsed, err := envutil.ParseBool(noExpireVal)
 		if err != nil {
 			return ValkeyCacheOptions{}, fmt.Errorf("invalid %s %q: %w", noExpireKey, noExpireVal, err)
 		}
@@ -123,7 +125,7 @@ func ValkeyCacheOptionsFromEnv(prefix string, poolSize int, defaultModelID strin
 	}
 
 	if fastPathKey, fastPathVal := envWithFallback("VALKEY_CACHE_KEY_FASTPATH", "REDIS_CACHE_KEY_FASTPATH"); fastPathVal != "" {
-		parsed, err := strconv.ParseBool(fastPathVal)
+		parsed, err := envutil.ParseBool(fastPathVal)
 		if err != nil {
 			return ValkeyCacheOptions{}, fmt.Errorf("invalid %s %q: %w", fastPathKey, fastPathVal, err)
 		}

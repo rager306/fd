@@ -2,7 +2,6 @@ package observability
 
 import (
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -10,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"fd-api/handlers"
+	"fd-api/internal/envutil"
 	"fd-api/internal/reqctx"
 
 	"github.com/gin-gonic/gin"
@@ -64,7 +64,7 @@ func NewTraceStore(capacity int, enabled bool) *TraceStore {
 
 // NewTraceStoreFromEnv creates the default store. FD_TRACES_ENABLED defaults true.
 func NewTraceStoreFromEnv() *TraceStore {
-	return NewTraceStore(defaultTraceCapacity, tracesEnabledFromEnv())
+	return NewTraceStore(defaultTraceCapacity, envutil.BoolOrDefault("FD_TRACES_ENABLED", true))
 }
 
 // Enabled reports whether trace recording is active on this store.
@@ -187,11 +187,6 @@ func truncateUTF8Clone(s string, maxBytes int) string {
 		i += size
 	}
 	return b.String()
-}
-
-func tracesEnabledFromEnv() bool {
-	value := strings.TrimSpace(os.Getenv("FD_TRACES_ENABLED"))
-	return value == "" || strings.EqualFold(value, "true")
 }
 
 func parseDimensionHeader(value string) int {

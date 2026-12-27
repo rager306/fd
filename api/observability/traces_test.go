@@ -17,6 +17,29 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func TestNewTraceStoreFromEnvBooleanTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{"default", "", true},
+		{"one", "1", true},
+		{"true", "true", true},
+		{"yes", " yes ", true},
+		{"off", "off", false},
+		{"zero", "0", false},
+		{"unknown_preserves_default", "bogus", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FD_TRACES_ENABLED", tc.value)
+			if got := NewTraceStoreFromEnv().Enabled(); got != tc.want {
+				t.Fatalf("FD_TRACES_ENABLED=%q Enabled()=%v, want %v", tc.value, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestTraceStoreRecordsRecentRequests(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	store := NewTraceStore(defaultTraceCapacity, true)
