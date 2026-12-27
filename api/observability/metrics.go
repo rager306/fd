@@ -207,7 +207,7 @@ func NewMetrics() *Metrics {
 		}),
 		batchStorageQuotaBytes: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "fd_batch_storage_quota_bytes",
-			Help: "Configured global persistent batch storage quota in bytes (0 means unlimited).",
+			Help: "Configured global persistent batch storage quota in bytes (0 when persistent batches are disabled).",
 		}),
 		batchChunksTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "fd_batch_chunks_total",
