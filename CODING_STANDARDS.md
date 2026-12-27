@@ -31,6 +31,7 @@ Defect classes authors must avoid and reviewers must check in diffs. Rules enfor
 - **Treat earlier cache-presence checks as advisory during multi-step materialization.** Never commit a batch or async job as completed with missing-vector errors when a digest that passed an earlier cache lookup expires or is evicted before finalization; abort strictly without committing partial outputs and re-schedule or recompute the missing digests.
 - **Wire every registered metric to a production caller.** Do not register a Prometheus collector that is only exercised in unit tests; verify it is updated on the real serving path.
 - **Keep metric HELP text aligned with emitted and effective semantics.** A Prometheus HELP string must describe what the exporter actually reports; when a zero gauge value means the feature is disabled, say so, and account for constructor or config normalization instead of describing a value as unlimited or otherwise inaccurate.
+- **Route every boolean environment flag through the shared environment parser.** Feature flags and startup-validated options must accept one consistent truthy/falsy token set instead of ad-hoc comparisons or per-package parsers. Feature flags with a default fall back to that default on an unrecognized value, while startup-validated options return an error rather than silently flipping behavior.
 
 ## Security and Sensitive Data
 
