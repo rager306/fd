@@ -30,6 +30,7 @@ Defect classes authors must avoid and reviewers must check in diffs. Rules enfor
 - **Fence in-flight cache writes and L2-to-L1 backfills against concurrent invalidation.** Cache delete and flush operations must advance an invalidation epoch under an exclusive barrier so a concurrent set, batch set, loader result, or L2-hit backfill cannot repopulate stale entries after invalidation completes; overlapping cache writes must either be ordered before the clear or dropped.
 - **Treat earlier cache-presence checks as advisory during multi-step materialization.** Never commit a batch or async job as completed with missing-vector errors when a digest that passed an earlier cache lookup expires or is evicted before finalization; abort strictly without committing partial outputs and re-schedule or recompute the missing digests.
 - **Wire every registered metric to a production caller.** Do not register a Prometheus collector that is only exercised in unit tests; verify it is updated on the real serving path.
+- **Keep metric HELP text aligned with emitted and effective semantics.** A Prometheus HELP string must describe what the exporter actually reports; when a zero gauge value means the feature is disabled, say so, and account for constructor or config normalization instead of describing a value as unlimited or otherwise inaccurate.
 
 ## Security and Sensitive Data
 
