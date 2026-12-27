@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"fd-api/internal/reqctx"
 )
 
 // coalesceBatchMaxTexts is the hard cap per TEI batch sent to the downstream
@@ -276,10 +278,14 @@ func (c *CoalescingEmbedder) flushBatch(batch []coalescedJob) {
 		c.observers.OnBatchFlush(len(live), rawInputs, len(uniqueTexts))
 	}
 
-	batchCtx, cleanup := deriveBatchContext(c.ctx, live)
+	batchCtx, batchStats, cleanup := deriveBatchContext(c.ctx, live)
 	defer cleanup()
 
 	embs, err := c.inner.Embed(batchCtx, uniqueTexts)
+	if batchStats != nil {
+		_, attempts, duration := batchStats.Snapshot()
+		distributeTEIStats(live, attempts, duration)
+	}
 	if err != nil {
 		failBatch(live, err)
 		return
@@ -313,7 +319,7 @@ func filterLiveJobs(batch []coalescedJob) []coalescedJob {
 	return live
 }
 
-func deriveBatchContext(parent context.Context, jobs []coalescedJob) (batchCtx context.Context, cleanup func()) {
+func deriveBatchContext(parent context.Context, jobs []coalescedJob) (batchCtx context.Context, batchStats *reqctx.RequestStats, cleanup func()) {
 	if len(jobs) == 1 && jobs[0].ctx != nil {
 		// Preserve the sole caller's values and deadline (e.g. request ID) while
 		// still canceling the downstream call when the coalescer shuts down.
@@ -321,17 +327,25 @@ func deriveBatchContext(parent context.Context, jobs []coalescedJob) (batchCtx c
 		stop := context.AfterFunc(parent, func() {
 			cancel(context.Cause(parent))
 		})
-		return derivedCtx, func() {
+		return derivedCtx, nil, func() {
 			stop()
 			cancel(nil)
 		}
 	}
+	if len(jobs) <= 1 {
+		return parent, nil, func() {}
+	}
+	// Multiple callers share one downstream call. Never copy any caller's
+	// request ID; collect TEI telemetry in a separate shared collector and
+	// distribute it to each unique participant after the call completes.
+	batchStats = reqctx.NewRequestStats()
 	for _, j := range jobs {
 		if j.ctx == nil || j.ctx.Done() == nil {
-			return parent, func() {}
+			return reqctx.WithRequestStats(parent, batchStats), batchStats, func() {}
 		}
 	}
 	derivedCtx, cancel := context.WithCancelCause(parent)
+	derivedCtx = reqctx.WithRequestStats(derivedCtx, batchStats)
 	var active atomic.Int64
 	active.Store(int64(len(jobs)))
 	stops := make([]func() bool, len(jobs))
@@ -343,11 +357,32 @@ func deriveBatchContext(parent context.Context, jobs []coalescedJob) (batchCtx c
 			}
 		})
 	}
-	return derivedCtx, func() {
+	return derivedCtx, batchStats, func() {
 		for _, stop := range stops {
 			stop()
 		}
 		cancel(nil)
+	}
+}
+
+func distributeTEIStats(jobs []coalescedJob, attempts int, duration time.Duration) {
+	if attempts == 0 && duration == 0 {
+		return
+	}
+	seen := make(map[*reqctx.RequestStats]struct{}, len(jobs))
+	for _, j := range jobs {
+		if j.ctx == nil {
+			continue
+		}
+		stats := reqctx.RequestStatsFromContext(j.ctx)
+		if stats == nil {
+			continue
+		}
+		if _, ok := seen[stats]; ok {
+			continue
+		}
+		seen[stats] = struct{}{}
+		stats.AddTEIStats(attempts, duration)
 	}
 }
 

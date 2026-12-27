@@ -13,6 +13,7 @@ func TestRequestStatsRoundTripAndNilGuards(t *testing.T) {
 	var nilStats *RequestStats
 	nilStats.RecordInputCount(1)
 	nilStats.RecordTEIAttempt(time.Second)
+	nilStats.AddTEIStats(2, time.Second)
 	if input, attempts, duration := nilStats.Snapshot(); input != 0 || attempts != 0 || duration != 0 {
 		t.Fatalf("nil Snapshot = (%d, %d, %s), want zeros", input, attempts, duration)
 	}
@@ -27,9 +28,10 @@ func TestRequestStatsRoundTripAndNilGuards(t *testing.T) {
 	RecordTEIAttempt(ctx, 10*time.Millisecond)
 	RecordTEIAttempt(ctx, 15*time.Millisecond)
 	RecordTEIAttempt(ctx, -time.Second)
+	stats.AddTEIStats(2, 10*time.Millisecond)
 	input, attempts, duration := stats.Snapshot()
-	if input != 4 || attempts != 3 || duration != 25*time.Millisecond {
-		t.Fatalf("Snapshot = (%d, %d, %s), want (4, 3, 25ms)", input, attempts, duration)
+	if input != 4 || attempts != 5 || duration != 35*time.Millisecond {
+		t.Fatalf("Snapshot = (%d, %d, %s), want (4, 5, 35ms)", input, attempts, duration)
 	}
 }
 

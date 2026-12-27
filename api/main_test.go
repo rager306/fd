@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fd-api/batch"
 	"fd-api/buildinfo"
 	"fd-api/cache"
 	"fd-api/embed"
@@ -28,6 +29,55 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+func TestMountBatchRoutesWiresBatchStorageObserver(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dir := t.TempDir()
+	const quota int64 = 4096
+	store, err := batch.NewStoreWithQuota(dir, time.Hour, quota)
+	if err != nil {
+		t.Fatalf("NewStoreWithQuota: %v", err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr := batch.NewManager(batch.Config{
+		StorageDir:      dir,
+		Retention:       time.Hour,
+		MaxStorageBytes: quota,
+	}, store, nil, nil, nil, nil, logger, batch.MetricsHooks{})
+	metrics := observability.NewMetrics()
+	r := gin.New()
+	r.GET("/metrics", metrics.Handler())
+	stop := mountBatchRoutes(r, batchRoutesConfig{
+		manager: mgr,
+		config:  mgr.Config(),
+		metrics: metrics,
+		logger:  logger,
+	})
+	defer stop()
+
+	if _, err := mgr.UploadFile("input.jsonl", batch.FilePurposeBatch, strings.NewReader("{\"custom_id\":\"r1\",\"input\":\"hi\"}\n")); err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+	used := store.UsedStorageBytes()
+	if used == 0 {
+		t.Fatal("store UsedStorageBytes = 0 after upload, test setup did not charge storage")
+	}
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", http.NoBody))
+	if w.Code != http.StatusOK {
+		t.Fatalf("metrics status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		fmt.Sprintf("fd_batch_storage_used_bytes %d", used),
+		fmt.Sprintf("fd_batch_storage_quota_bytes %d", quota),
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics output missing %q:\n%s", want, body)
+		}
+	}
+}
 
 func TestRouterDoesNotTrustForwardedForByDefault(t *testing.T) {
 	gin.SetMode(gin.TestMode)

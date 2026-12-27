@@ -93,6 +93,27 @@ func (s *RequestStats) RecordTEIAttempt(duration time.Duration) {
 	s.mu.Unlock()
 }
 
+// AddTEIStats merges TEI attempt totals collected for a shared downstream
+// call into this request's stats. Nil receivers are no-ops.
+func (s *RequestStats) AddTEIStats(attempts int, duration time.Duration) {
+	if s == nil {
+		return
+	}
+	if attempts < 0 {
+		attempts = 0
+	}
+	if duration < 0 {
+		duration = 0
+	}
+	if attempts == 0 && duration == 0 {
+		return
+	}
+	s.mu.Lock()
+	s.teiAttempts += attempts
+	s.teiDuration += duration
+	s.mu.Unlock()
+}
+
 // Snapshot returns the collected input count, TEI attempts, and TEI duration.
 func (s *RequestStats) Snapshot() (inputCount, teiAttempts int, teiDuration time.Duration) {
 	if s == nil {

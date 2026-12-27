@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"fd-api/internal/reqctx"
 )
 
 type fakeInner struct {
@@ -590,6 +592,84 @@ func TestCoalescingEmbedderPreCanceledJobSkippedInFlush(t *testing.T) {
 	}
 	if len(inner.calls) != 1 {
 		t.Fatalf("inner calls = %d, want 1 (all-canceled flush must skip inner)", len(inner.calls))
+	}
+}
+
+type sharedStatsInner struct {
+	mu         sync.Mutex
+	calls      int
+	requestIDs []string
+}
+
+func (s *sharedStatsInner) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	reqctx.RecordTEIAttempt(ctx, 12*time.Millisecond)
+	reqctx.RecordTEIAttempt(ctx, 8*time.Millisecond)
+	s.mu.Lock()
+	s.calls++
+	s.requestIDs = append(s.requestIDs, reqctx.RequestIDFromContext(ctx))
+	s.mu.Unlock()
+	out := make([][]float32, len(texts))
+	for i := range out {
+		out[i] = []float32{float32(i)}
+	}
+	return out, nil
+}
+
+func TestCoalescingEmbedderDistributesTEIStatsAcrossSharedBatch(t *testing.T) {
+	inner := &sharedStatsInner{}
+	co := NewCoalescingEmbedder(inner, 50*time.Millisecond)
+	defer co.Close()
+
+	statsA, statsB := reqctx.NewRequestStats(), reqctx.NewRequestStats()
+	ctxA, cancelA := context.WithCancel(context.Background())
+	defer cancelA()
+	ctxB, cancelB := context.WithCancel(context.Background())
+	defer cancelB()
+	ctxA = reqctx.WithRequestStats(reqctx.WithRequestID(ctxA, "req-a"), statsA)
+	ctxB = reqctx.WithRequestStats(reqctx.WithRequestID(ctxB, "req-b"), statsB)
+
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		_, err := co.Embed(ctxA, []string{"alpha"})
+		errs <- err
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		_, err := co.Embed(ctxB, []string{"beta"})
+		errs <- err
+	}()
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("Embed err = %v", err)
+		}
+	}
+
+	inner.mu.Lock()
+	calls := inner.calls
+	requestIDs := append([]string(nil), inner.requestIDs...)
+	inner.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("downstream calls = %d, want 1 coalesced batch", calls)
+	}
+	for _, requestID := range requestIDs {
+		if requestID != "" {
+			t.Fatalf("batch context request_id = %q, want empty (never copy a foreign caller ID)", requestID)
+		}
+	}
+	for name, stats := range map[string]*reqctx.RequestStats{"A": statsA, "B": statsB} {
+		_, attempts, duration := stats.Snapshot()
+		if attempts != 2 || duration != 20*time.Millisecond {
+			t.Fatalf("caller %s TEI stats = (%d attempts, %s), want (2, 20ms)", name, attempts, duration)
+		}
 	}
 }
 
