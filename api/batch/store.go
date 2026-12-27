@@ -913,22 +913,31 @@ func readBoundedLine(br *bufio.Reader, maxLen int) (raw []byte, totalBytes int64
 	}
 }
 
-// Get lazily reads and decodes the canonical 1024-d vector for digest from disk.
-func (r *VectorWALReader) Get(digest string) ([]float32, bool) {
+// readRecord lazily reads the stored checkpoint record for digest from disk.
+func (r *VectorWALReader) readRecord(digest string) (VectorCheckpoint, bool) {
 	if r == nil || r.f == nil {
-		return nil, false
+		return VectorCheckpoint{}, false
 	}
 	span, ok := r.offsets[digest]
 	if !ok || span.length <= 0 {
-		return nil, false
+		return VectorCheckpoint{}, false
 	}
 	buf := make([]byte, span.length)
 	n, err := r.f.ReadAt(buf, span.offset)
 	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, false
+		return VectorCheckpoint{}, false
 	}
 	var rec VectorCheckpoint
 	if err := json.Unmarshal(buf[:n], &rec); err != nil {
+		return VectorCheckpoint{}, false
+	}
+	return rec, true
+}
+
+// Get lazily reads and decodes the canonical 1024-d vector for digest from disk.
+func (r *VectorWALReader) Get(digest string) ([]float32, bool) {
+	rec, ok := r.readRecord(digest)
+	if !ok {
 		return nil, false
 	}
 	vec, err := DecodeBase64Vector(rec.Embedding)
@@ -936,6 +945,16 @@ func (r *VectorWALReader) Get(digest string) ([]float32, bool) {
 		return nil, false
 	}
 	return vec, true
+}
+
+// GetEmbedding returns the stored base64 embedding string for digest without
+// decoding the vector, so callers can compare canonical payloads cheaply.
+func (r *VectorWALReader) GetEmbedding(digest string) (string, bool) {
+	rec, ok := r.readRecord(digest)
+	if !ok {
+		return "", false
+	}
+	return rec.Embedding, true
 }
 
 // Close releases the underlying WAL file handle.

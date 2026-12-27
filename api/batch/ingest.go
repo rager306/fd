@@ -2,6 +2,7 @@ package batch
 
 import (
 	"bufio"
+	"bytes"
 	"compress/flate"
 	"compress/gzip"
 	"context"
@@ -12,7 +13,6 @@ import (
 	"io"
 	"os"
 	"slices"
-	"strings"
 )
 
 // ingestWindowSize bounds how many spooled vectors are decoded, cached, and
@@ -26,7 +26,6 @@ const ingestWindowSize = 128
 type ingestSpool struct {
 	f        *os.File
 	bw       *bufio.Writer
-	enc      *json.Encoder
 	store    *Store
 	n        int
 	est      int64 // bytes Store.AppendVectors will charge for the spooled records
@@ -39,7 +38,6 @@ func newIngestSpool(store *Store) (*ingestSpool, error) {
 		return nil, fmt.Errorf("create ingest spool: %w", err)
 	}
 	spool := &ingestSpool{f: f, bw: bufio.NewWriterSize(f, 64<<10), store: store}
-	spool.enc = json.NewEncoder(spool.bw)
 	return spool, nil
 }
 
@@ -49,11 +47,17 @@ func vectorWALRecordSize(rec VectorCheckpoint) int64 {
 }
 
 func (s *ingestSpool) append(rec VectorCheckpoint) error {
-	recEst := vectorWALRecordSize(rec)
+	return s.appendCanonical(rec.Digest, []byte(rec.Embedding))
+}
+
+// appendCanonical spools one already-validated digest and canonical base64
+// embedding without materializing an intermediate string or struct.
+func (s *ingestSpool) appendCanonical(digest string, embedding []byte) error {
+	recEst := int64(len(digest)+len(embedding)) + vectorWALRecordOverhead
 	if err := s.store.ReserveStorageBytes(recEst); err != nil {
 		return fmt.Errorf("ingest spool: %w", err)
 	}
-	if err := s.enc.Encode(rec); err != nil {
+	if err := s.writeRecord(digest, embedding); err != nil {
 		s.store.ReleaseStorageBytes(recEst)
 		return fmt.Errorf("spool ingest record: %w", err)
 	}
@@ -63,15 +67,90 @@ func (s *ingestSpool) append(rec VectorCheckpoint) error {
 	return nil
 }
 
+func (s *ingestSpool) writeRecord(digest string, embedding []byte) error {
+	if _, err := s.bw.WriteString(`{"digest":"`); err != nil {
+		return err
+	}
+	if _, err := s.bw.WriteString(digest); err != nil {
+		return err
+	}
+	if _, err := s.bw.WriteString(`","embedding":"`); err != nil {
+		return err
+	}
+	if _, err := s.bw.Write(embedding); err != nil {
+		return err
+	}
+	_, err := s.bw.WriteString("\"}\n")
+	return err
+}
+
+const (
+	spoolDigestPrefix = `{"digest":"`
+	spoolEmbeddingMid = `","embedding":"`
+	spoolRecordSuffix = `"}`
+)
+
 // rewind flushes the spool and returns a decoder positioned at its first record.
 func (s *ingestSpool) rewind() (*json.Decoder, error) {
-	if err := s.bw.Flush(); err != nil {
-		return nil, fmt.Errorf("flush ingest spool: %w", err)
-	}
-	if _, err := s.f.Seek(0, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("rewind ingest spool: %w", err)
+	if err := s.reset(); err != nil {
+		return nil, err
 	}
 	return json.NewDecoder(bufio.NewReaderSize(s.f, 64<<10)), nil
+}
+
+func (s *ingestSpool) reset() error {
+	if err := s.bw.Flush(); err != nil {
+		return fmt.Errorf("flush ingest spool: %w", err)
+	}
+	if _, err := s.f.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("rewind ingest spool: %w", err)
+	}
+	return nil
+}
+
+// scan streams the spool records through fn without decoding JSON strings
+// into temporary structs. digest and embedding are only valid during fn.
+func (s *ingestSpool) scan(fn func(digest, embedding []byte) error) error {
+	if err := s.reset(); err != nil {
+		return err
+	}
+	scanner := bufio.NewScanner(s.f)
+	scanner.Buffer(make([]byte, 0, 64<<10), maxIngestLineBytes)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		digest, embedding, err := parseSpoolLine(line)
+		if err != nil {
+			return err
+		}
+		if err := fn(digest, embedding); err != nil {
+			return err
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("%w: read ingest spool: %w", ErrInvalidBatchFile, err)
+	}
+	return nil
+}
+
+func parseSpoolLine(line []byte) (digest, embedding []byte, err error) {
+	if !bytes.HasPrefix(line, []byte(spoolDigestPrefix)) {
+		return nil, nil, fmt.Errorf("%w: malformed ingest spool record", ErrInvalidBatchFile)
+	}
+	rest := line[len(spoolDigestPrefix):]
+	mid := bytes.Index(rest, []byte(spoolEmbeddingMid))
+	if mid < 0 {
+		return nil, nil, fmt.Errorf("%w: malformed ingest spool record", ErrInvalidBatchFile)
+	}
+	digest = rest[:mid]
+	rest = rest[mid+len(spoolEmbeddingMid):]
+	if !bytes.HasSuffix(rest, []byte(spoolRecordSuffix)) {
+		return nil, nil, fmt.Errorf("%w: malformed ingest spool record", ErrInvalidBatchFile)
+	}
+	embedding = rest[:len(rest)-len(spoolRecordSuffix)]
+	return digest, embedding, nil
 }
 
 // cleanup removes the spool file. It is idempotent so callers can release the
@@ -104,18 +183,19 @@ func decodeIngestToSpool(r io.Reader, allowedTexts map[string]string, spool *ing
 
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64<<10), maxIngestLineBytes)
+	scratch := &base64VectorScratch{}
 	lineNo := 0
 	for scanner.Scan() {
 		lineNo++
-		raw := strings.TrimSpace(scanner.Text())
-		if raw == "" {
+		raw := bytes.TrimSpace(scanner.Bytes())
+		if len(raw) == 0 {
 			continue
 		}
 		var rec IngestLine
-		if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+		if err := json.Unmarshal(raw, &rec); err != nil {
 			return nil, fmt.Errorf("%w: malformed JSONL at line %d", ErrInvalidBatchFile, lineNo)
 		}
-		vec, canonicalB64, fingerprint, err := decodeBase64VectorCanonical(rec.Embedding)
+		vec, canonicalB64, fingerprint, err := scratch.decodeCanonical(rec.Embedding, rec.Type == MissRecordCanary)
 		if err != nil {
 			return nil, fmt.Errorf("%w: line %d: %w", ErrInvalidBatchFile, lineNo, err)
 		}
@@ -143,7 +223,7 @@ func decodeIngestToSpool(r io.Reader, allowedTexts map[string]string, spool *ing
 				continue
 			}
 			seen[rec.Digest] = fingerprint
-			if err := spool.append(VectorCheckpoint{Digest: rec.Digest, Embedding: canonicalB64}); err != nil {
+			if err := spool.appendCanonical(rec.Digest, canonicalB64); err != nil {
 				return nil, err
 			}
 		default:
@@ -189,88 +269,104 @@ func (m *Manager) replayIngestSpool(
 		}
 		defer func() { _ = existing.Close() }()
 	}
-	if m.store.MaxStorageBytes() > 0 {
-		needed := spool.est
-		if existing != nil {
-			dec, err := spool.rewind()
-			if err != nil {
-				return 0, err
-			}
-			needed, err = ingestWALBytesNeeded(ctx, dec, existing)
-			if err != nil {
-				return 0, err
-			}
-			if needed == 0 {
-				return 0, nil
-			}
+	needed := spool.est
+	var present map[string]struct{}
+	if existing != nil {
+		needed, present, err = ingestWALBytesNeeded(ctx, spool, existing)
+		if err != nil {
+			return 0, err
 		}
+		if needed == 0 {
+			return 0, nil
+		}
+	}
+	if m.store.MaxStorageBytes() > 0 {
 		if available := m.store.RemainingVectorWALBytes(); needed > available {
 			return 0, fmt.Errorf("%w: ingest needs %d bytes, %d available", ErrStorageQuotaExceeded, needed, available)
 		}
 	}
-	dec, err := spool.rewind()
-	if err != nil {
-		return 0, err
-	}
-	return m.replayIngestWindows(ctx, dec, batchID, uniqueTexts, baseline, existing, appendVectors)
+	return m.replayIngestWindows(ctx, spool, batchID, uniqueTexts, baseline, present, appendVectors)
 }
 
-// checkExistingWALRecord reports whether rec.Digest is already checkpointed in
-// existing and rejects a spooled vector whose decoded floats disagree.
-func checkExistingWALRecord(existing *VectorWALReader, rec VectorCheckpoint) (bool, error) {
+// checkExistingSpoolRecord reports whether digest is already checkpointed in
+// existing and rejects a spooled vector whose payload disagrees. Canonical
+// payload equality avoids decoding both vectors on the common retry path.
+func checkExistingSpoolRecord(existing *VectorWALReader, digest string, embedding []byte) (bool, error) {
 	if existing == nil {
 		return false, nil
 	}
-	existingVec, ok := existing.Get(rec.Digest)
+	existingB64, ok := existing.GetEmbedding(digest)
 	if !ok {
 		return false, nil
 	}
-	spooledVec, err := DecodeBase64Vector(rec.Embedding)
+	if equalStringBytes(existingB64, embedding) {
+		return true, nil
+	}
+	existingVec, err := DecodeBase64Vector(existingB64)
+	if err != nil {
+		return false, nil
+	}
+	spooledVec, err := DecodeBase64Vector(string(embedding))
 	if err != nil {
 		return false, fmt.Errorf("%w: spooled ingest record: %w", ErrInvalidBatchFile, err)
 	}
 	if !slices.Equal(existingVec, spooledVec) {
-		return false, fmt.Errorf("%w: conflicting duplicate embedding for digest %s", ErrInvalidBatchFile, rec.Digest)
+		return false, fmt.Errorf("%w: conflicting duplicate embedding for digest %s", ErrInvalidBatchFile, digest)
 	}
 	return true, nil
 }
 
-// ingestWALBytesNeeded sums the spooled records not yet checkpointed and
-// rejects a spooled record that conflicts with an existing WAL embedding.
-func ingestWALBytesNeeded(ctx context.Context, dec *json.Decoder, existing *VectorWALReader) (int64, error) {
-	var needed int64
-	for {
+func equalStringBytes(s string, b []byte) bool {
+	if len(s) != len(b) {
+		return false
+	}
+	for i := range b {
+		if s[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// ingestWALBytesNeeded sums the spooled records not yet checkpointed, rejects
+// a spooled record that conflicts with an existing WAL embedding, and returns
+// the digests already present so replay skips re-reading the WAL.
+func ingestWALBytesNeeded(ctx context.Context, spool *ingestSpool, existing *VectorWALReader) (needed int64, presentSet map[string]struct{}, err error) {
+	presentSet = make(map[string]struct{})
+	err = spool.scan(func(digest, embedding []byte) error {
 		if err := ctx.Err(); err != nil {
-			return 0, err
+			return err
 		}
-		var rec VectorCheckpoint
-		err := dec.Decode(&rec)
-		if errors.Is(err, io.EOF) {
-			return needed, nil
-		}
+		present, err := checkExistingSpoolRecord(existing, string(digest), embedding)
 		if err != nil {
-			return 0, fmt.Errorf("%w: read ingest spool: %w", ErrInvalidBatchFile, err)
-		}
-		present, err := checkExistingWALRecord(existing, rec)
-		if err != nil {
-			return 0, err
+			return err
 		}
 		if present {
-			continue
+			presentSet[string(digest)] = struct{}{}
+			return nil
 		}
-		needed += vectorWALRecordSize(rec)
+		needed += int64(len(digest)+len(embedding)) + vectorWALRecordOverhead
+		return nil
+	})
+	if err != nil {
+		return 0, nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
+	return needed, presentSet, nil
 }
 
 // replayIngestWindows decodes the spooled records and flushes them in bounded
 // windows, rolling the WAL back to baseline if any window or decode fails.
+// Preflight already validated conflicts and computed present WAL digests.
 func (m *Manager) replayIngestWindows(
 	ctx context.Context,
-	dec *json.Decoder,
+	spool *ingestSpool,
 	batchID string,
 	uniqueTexts map[string]string,
 	baseline int64,
-	existing *VectorWALReader,
+	present map[string]struct{},
 	appendVectors ingestAppender,
 ) (int, error) {
 	recs := make([]VectorCheckpoint, 0, ingestWindowSize)
@@ -288,41 +384,40 @@ func (m *Manager) replayIngestWindows(
 		vecs = vecs[:0]
 		return nil
 	}
-	for {
+	if err := ctx.Err(); err != nil {
+		return 0, m.rollbackIngestWAL(batchID, baseline, err)
+	}
+	var flushErr error
+	scanErr := spool.scan(func(digest, embedding []byte) error {
 		if err := ctx.Err(); err != nil {
-			return 0, m.rollbackIngestWAL(batchID, baseline, err)
+			return err
 		}
-		var rec VectorCheckpoint
-		err := dec.Decode(&rec)
-		if errors.Is(err, io.EOF) {
-			break
+		if _, ok := present[string(digest)]; ok {
+			return nil
 		}
-		if err != nil {
-			return 0, m.rollbackIngestWAL(batchID, baseline, fmt.Errorf("%w: read ingest spool: %w", ErrInvalidBatchFile, err))
-		}
-		present, err := checkExistingWALRecord(existing, rec)
-		if err != nil {
-			return 0, m.rollbackIngestWAL(batchID, baseline, err)
-		}
-		if present {
-			continue
-		}
+		rec := VectorCheckpoint{Digest: string(digest), Embedding: string(embedding)}
 		recs = append(recs, rec)
-		// Pass 1 already validated every embedding; only the cache needs the
-		// decoded vector again, so a nil cache skips the second decode.
 		if m.cache != nil {
 			vec, err := DecodeBase64Vector(rec.Embedding)
 			if err != nil {
-				return 0, m.rollbackIngestWAL(batchID, baseline, fmt.Errorf("%w: spooled ingest record: %w", ErrInvalidBatchFile, err))
+				return fmt.Errorf("%w: spooled ingest record: %w", ErrInvalidBatchFile, err)
 			}
 			texts = append(texts, uniqueTexts[rec.Digest])
 			vecs = append(vecs, vec)
 		}
 		if len(recs) == ingestWindowSize {
 			if err := flush(); err != nil {
-				return 0, err
+				flushErr = err
+				return err
 			}
 		}
+		return nil
+	})
+	if flushErr != nil {
+		return 0, flushErr
+	}
+	if scanErr != nil {
+		return 0, m.rollbackIngestWAL(batchID, baseline, scanErr)
 	}
 	if err := flush(); err != nil {
 		return 0, err
