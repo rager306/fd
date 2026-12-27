@@ -1263,7 +1263,13 @@
           "model_id": { "type": "string" },
           "request_id": { "type": "string" },
           "path": { "type": "string" },
-          "dimensions": { "type": "integer" }
+          "dimensions": { "type": "integer" },
+          "route": { "type": "string" },
+          "cache": { "type": "string" },
+          "error_code": { "type": "string" },
+          "input_count": { "type": "integer" },
+          "tei_attempts": { "type": "integer" },
+          "tei_duration_ms": { "type": "integer" }
         }
       },
       "ErrorResponse": {

@@ -569,7 +569,7 @@ func sendResponse(item Item, res Result, logger *slog.Logger) {
 	select {
 	case item.Response <- res:
 	default:
-		logger.Warn("queue drain response channel closed", "id", item.ID)
+		logger.Warn("queue response not delivered", "id", item.ID, "reason", "receiver not ready")
 	}
 }
 

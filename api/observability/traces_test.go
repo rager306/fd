@@ -7,7 +7,12 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
+
+	"fd-api/handlers"
+	"fd-api/internal/reqctx"
+	"fd-api/middleware"
 
 	"github.com/gin-gonic/gin"
 )
@@ -70,6 +75,68 @@ func TestTraceStoreRecordsRecentRequests(t *testing.T) {
 		if entry.LatencyMS < 0 {
 			t.Fatalf("entry %d latency_ms = %d, want >= 0", i, entry.LatencyMS)
 		}
+	}
+}
+
+func TestTraceStoreRecordsDecisionContext(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store := NewTraceStore(10, true)
+	r := gin.New()
+	r.Use(store.Middleware("test-model"))
+	r.POST("/v1/embeddings", func(c *gin.Context) {
+		c.Header("X-Request-Id", "req-decision")
+		c.Header("X-Cache", "MISS")
+		c.Header("X-Dimensions", "512")
+		reqctx.RecordInputCount(c.Request.Context(), 3)
+		reqctx.RecordTEIAttempt(c.Request.Context(), 10*time.Millisecond)
+		reqctx.RecordTEIAttempt(c.Request.Context(), 15*time.Millisecond)
+		handlers.WriteError(c, handlers.CodeRequestTimeout, "", "timed out")
+	})
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{}`)))
+	if w.Code != http.StatusGatewayTimeout {
+		t.Fatalf("status = %d, want 504", w.Code)
+	}
+	entries := store.Snapshot()
+	if len(entries) != 1 {
+		t.Fatalf("entries = %d, want 1", len(entries))
+	}
+	entry := entries[0]
+	if entry.Route != "/v1/embeddings" || entry.Path != "/v1/embeddings" {
+		t.Fatalf("route/path = (%q, %q), want /v1/embeddings", entry.Route, entry.Path)
+	}
+	if entry.Cache != "MISS" {
+		t.Fatalf("cache = %q, want MISS", entry.Cache)
+	}
+	if entry.ErrorCode != handlers.CodeRequestTimeout {
+		t.Fatalf("error_code = %q, want %q", entry.ErrorCode, handlers.CodeRequestTimeout)
+	}
+	if entry.InputCount != 3 {
+		t.Fatalf("input_count = %d, want 3", entry.InputCount)
+	}
+	if entry.TEIAttempts != 2 || entry.TEIDurationMS != 25 {
+		t.Fatalf("tei attempts/duration = (%d, %d), want (2, 25)", entry.TEIAttempts, entry.TEIDurationMS)
+	}
+}
+
+func TestTraceStoreCapturesValidatedInputCount(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store := NewTraceStore(10, true)
+	r := gin.New()
+	r.Use(store.Middleware("test-model"))
+	r.POST("/v1/embeddings", middleware.ValidateEmbeddingsRequest(), func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"input":["a","b","c"]}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+	entries := store.Snapshot()
+	if len(entries) != 1 || entries[0].InputCount != 3 {
+		t.Fatalf("trace entries = %+v, want one entry with input_count=3", entries)
 	}
 }
 

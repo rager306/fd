@@ -259,7 +259,10 @@ func (c *TEIClient) doEmbedRequest(ctx context.Context, jsonBody []byte, expecte
 		c.metrics.incInFlight()
 		defer c.metrics.decInFlight()
 	}
-	defer func() { c.recordDuration(started, err) }()
+	defer func() {
+		reqctx.RecordTEIAttempt(ctx, time.Since(started))
+		c.recordDuration(started, err)
+	}()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/embeddings", bytes.NewReader(jsonBody))
 	if err != nil {

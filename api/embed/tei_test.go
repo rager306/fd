@@ -174,12 +174,18 @@ func TestTEIClientEmbedRetriesRetriableStatus(t *testing.T) {
 	defer server.Close()
 
 	client := NewTEIClient(server.URL, testTEIModel, server.Client())
-	got, err := client.Embed(context.Background(), []string{"x"})
+	stats := reqctx.NewRequestStats()
+	ctx := reqctx.WithRequestStats(context.Background(), stats)
+	got, err := client.Embed(ctx, []string{"x"})
 	if err != nil {
 		t.Fatalf("Embed returned error after retry: %v", err)
 	}
 	if attempts.Load() != 2 {
 		t.Fatalf("attempts = %d, want 2", attempts.Load())
+	}
+	_, teiAttempts, teiDuration := stats.Snapshot()
+	if teiAttempts != 2 || teiDuration <= 0 {
+		t.Fatalf("TEI stats = (%d attempts, %s), want 2 attempts and positive duration", teiAttempts, teiDuration)
 	}
 	if len(got) != 1 || len(got[0]) != testExpectedDim {
 		t.Fatalf("embeddings len = (%d, %d), want (1, %d)", len(got), len(got[0]), testExpectedDim)

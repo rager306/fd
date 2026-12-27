@@ -59,6 +59,8 @@ type Metrics struct {
 
 	batchJobsTotal         *prometheus.CounterVec
 	batchActiveJobs        prometheus.Gauge
+	batchStorageUsedBytes  prometheus.Gauge
+	batchStorageQuotaBytes prometheus.Gauge
 	batchChunksTotal       *prometheus.CounterVec
 	batchCacheSavedTotal   prometheus.Counter
 	batchParityChecksTotal *prometheus.CounterVec
@@ -71,6 +73,7 @@ type Metrics struct {
 	l2CooldownStateFn func() (readActive, writeActive bool)
 	queueDepthFn      func() int
 	batchActiveJobsFn func() int
+	batchStorageFn    func() (used, quota int64)
 }
 
 // NewMetrics creates an isolated Prometheus registry with fd collectors.
@@ -198,6 +201,14 @@ func NewMetrics() *Metrics {
 			Name: "fd_batch_active_jobs",
 			Help: "Current number of non-terminal persistent /v1/batches jobs.",
 		}),
+		batchStorageUsedBytes: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "fd_batch_storage_used_bytes",
+			Help: "Current persistent batch storage bytes charged against the global batch storage quota.",
+		}),
+		batchStorageQuotaBytes: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "fd_batch_storage_quota_bytes",
+			Help: "Configured global persistent batch storage quota in bytes (0 means unlimited).",
+		}),
 		batchChunksTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "fd_batch_chunks_total",
 			Help: "Total persistent batch embedding chunks processed by runner and result.",
@@ -240,6 +251,8 @@ func NewMetrics() *Metrics {
 		metrics.coalesceDedupSavedTotal,
 		metrics.batchJobsTotal,
 		metrics.batchActiveJobs,
+		metrics.batchStorageUsedBytes,
+		metrics.batchStorageQuotaBytes,
 		metrics.batchChunksTotal,
 		metrics.batchCacheSavedTotal,
 		metrics.batchParityChecksTotal,
@@ -402,6 +415,14 @@ func (m *Metrics) SetBatchActiveJobsObserver(fn func() int) {
 	m.batchActiveJobsFn = fn
 }
 
+// SetBatchStorageObserver registers a scrape-time callback returning current
+// batch storage usage and the configured quota in bytes. Safe to leave nil.
+func (m *Metrics) SetBatchStorageObserver(fn func() (used, quota int64)) {
+	m.runtimeMu.Lock()
+	defer m.runtimeMu.Unlock()
+	m.batchStorageFn = fn
+}
+
 // Approximate memory used per embedding cache entry: 4096 bytes for
 // 1024-dim float32 (1024 * 4) + a small overhead for hash key + LRU bookkeeping.
 const approxEmbeddingBytes = 4096
@@ -415,6 +436,7 @@ func (m *Metrics) observeRuntimeGauges() {
 	l2CooldownStateFn := m.l2CooldownStateFn
 	queueDepthFn := m.queueDepthFn
 	batchActiveJobsFn := m.batchActiveJobsFn
+	batchStorageFn := m.batchStorageFn
 	m.runtimeMu.RUnlock()
 	if state != nil {
 		m.inFlightRequests.Set(float64(state.InFlightCount()))
@@ -451,6 +473,14 @@ func (m *Metrics) observeRuntimeGauges() {
 		m.batchActiveJobs.Set(float64(batchActiveJobsFn()))
 	} else {
 		m.batchActiveJobs.Set(0)
+	}
+	if batchStorageFn != nil {
+		used, quota := batchStorageFn()
+		m.batchStorageUsedBytes.Set(float64(used))
+		m.batchStorageQuotaBytes.Set(float64(quota))
+	} else {
+		m.batchStorageUsedBytes.Set(0)
+		m.batchStorageQuotaBytes.Set(0)
 	}
 }
 

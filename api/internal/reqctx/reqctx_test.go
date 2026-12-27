@@ -3,7 +3,35 @@ package reqctx
 import (
 	"context"
 	"testing"
+	"time"
 )
+
+func TestRequestStatsRoundTripAndNilGuards(t *testing.T) {
+	//nolint:staticcheck // intentionally testing nil context guards
+	RecordInputCount(nil, 3)
+	RecordTEIAttempt(context.Background(), time.Millisecond)
+	var nilStats *RequestStats
+	nilStats.RecordInputCount(1)
+	nilStats.RecordTEIAttempt(time.Second)
+	if input, attempts, duration := nilStats.Snapshot(); input != 0 || attempts != 0 || duration != 0 {
+		t.Fatalf("nil Snapshot = (%d, %d, %s), want zeros", input, attempts, duration)
+	}
+	//nolint:staticcheck // intentionally testing nil context guard
+	if stats := RequestStatsFromContext(nil); stats != nil {
+		t.Fatalf("RequestStatsFromContext(nil) = %#v, want nil", stats)
+	}
+
+	stats := NewRequestStats()
+	ctx := WithRequestStats(context.Background(), stats)
+	RecordInputCount(ctx, 4)
+	RecordTEIAttempt(ctx, 10*time.Millisecond)
+	RecordTEIAttempt(ctx, 15*time.Millisecond)
+	RecordTEIAttempt(ctx, -time.Second)
+	input, attempts, duration := stats.Snapshot()
+	if input != 4 || attempts != 3 || duration != 25*time.Millisecond {
+		t.Fatalf("Snapshot = (%d, %d, %s), want (4, 3, 25ms)", input, attempts, duration)
+	}
+}
 
 func TestRequestIDRoundTrip(t *testing.T) {
 	if got := RequestIDFromContext(context.Background()); got != "" {

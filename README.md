@@ -145,7 +145,7 @@ Public routes: `GET /live`, `/ready`, `/health`, `/v1/healthcheck`, `/help`, `/d
 | `GET` | `/live`, `/ready`, `/health`, `/v1/healthcheck` | Liveness, readiness, deep health, and its alias. |
 | `GET` | `/info`, `/version` | Model metadata; build hash, date, and uptime. |
 | `GET` | `/metrics` | Prometheus text. Protected. |
-| `GET` | `/v1/traces` | Ring buffer of the last 100 non-probe requests (excludes `/live`, `/ready`, `/health`, `/v1/healthcheck`, `/metrics`, `/v1/traces`). |
+| `GET` | `/v1/traces` | Ring buffer of the last 100 non-probe requests (excludes `/live`, `/ready`, `/health`, `/v1/healthcheck`, `/metrics`, `/v1/traces`), including route template, cache outcome, canonical error code, input count, and per-request TEI attempt/duration context. |
 | `GET` / `POST` | `/warmup` | Warmup status, or start warmup in the background. |
 | `POST` | `/v1/embeddings` | OpenAI-compatible embeddings. |
 | `POST` | `/v1/batch` | Up to 100 groups of up to 32 inputs each. |

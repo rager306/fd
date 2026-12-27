@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"fd-api/embed"
+	"fd-api/internal/reqctx"
 
 	"github.com/gin-gonic/gin"
 	"log/slog"
@@ -69,6 +70,7 @@ func (h *BatchHandler) CreateBatchEmbeddings(c *gin.Context) {
 	if !ok {
 		return
 	}
+	reqctx.RecordInputCount(c.Request.Context(), len(req.Inputs))
 
 	timeout := h.requestTimeout
 	if timeout <= 0 {

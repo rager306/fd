@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"fd-api/embed"
+	"fd-api/internal/reqctx"
 
 	"github.com/gin-gonic/gin"
 )
@@ -158,11 +159,15 @@ func validateEmbeddingsPayload(c *gin.Context, req *embed.EmbeddingsRequest) boo
 			fmt.Sprintf("batch size %d exceeds max %d; split into smaller batches", len(req.Input), MaxEmbeddingsBatchSize))
 		return false
 	}
-	return validateEmbeddingsInputLengths(c, req.Input) &&
-		validateEmbeddingsDimensions(c, req.Dimensions) &&
-		validateEmbeddingsEncodingFormat(c, req.EncodingFormat) &&
-		validateEmbeddingsPriority(c, req.Priority) &&
-		validateEmbeddingsUser(c, req.User)
+	if !validateEmbeddingsInputLengths(c, req.Input) ||
+		!validateEmbeddingsDimensions(c, req.Dimensions) ||
+		!validateEmbeddingsEncodingFormat(c, req.EncodingFormat) ||
+		!validateEmbeddingsPriority(c, req.Priority) ||
+		!validateEmbeddingsUser(c, req.User) {
+		return false
+	}
+	reqctx.RecordInputCount(c.Request.Context(), len(req.Input))
+	return true
 }
 
 func validateEmbeddingsUser(c *gin.Context, user *string) bool {

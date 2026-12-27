@@ -671,6 +671,10 @@ func mountBatchRoutes(r *gin.Engine, cfg batchRoutesConfig) func() {
 	}
 	if cfg.metrics != nil {
 		cfg.metrics.SetBatchActiveJobsObserver(cfg.manager.ActiveBatchCount)
+		store := cfg.manager.Store()
+		cfg.metrics.SetBatchStorageObserver(func() (int64, int64) {
+			return store.UsedStorageBytes(), store.MaxStorageBytes()
+		})
 	}
 	h := handlers.NewBatchFilesHandler(cfg.manager, cfg.ioTimeout, cfg.logger)
 	r.POST("/v1/files", h.UploadFile)
