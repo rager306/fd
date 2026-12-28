@@ -200,7 +200,7 @@ Clients should **NOT** retry on:
 ```
 for attempt in [1, 2, 3]:
     try:
-        response = POST /v1/embeddings with 120s timeout
+        response = POST /v1/embeddings with 135s timeout  # >120s server budget, so 504 is observed
         return response
     catch (transport error or HTTP 503) and attempt < 3:
         sleep(100ms * attempt)  # simple back-off
@@ -363,7 +363,7 @@ The following are explicitly **out of scope** for the `fd` same-host embedding s
 | Self-discovery | `GET /help?format=text` (human guide) or `GET /openapi.json` (machine schema) |
 | Backend detection | `GET /health` → `runtime.backend` (`"tei"` for current product builds) and `runtime.recommended_batch_size` |
 | Full readiness | Smoke `POST /v1/embeddings` → verify `data[0].dimensions` in response |
-| Request timeout | 30 s for `/v1/embeddings`; 120 s for `/embeddings/batch` and `/v1/batch`; 10 m (`FD_BATCH_IO_TIMEOUT`) for `/v1/files*` & `/v1/batches*`; 750 ms dependency probe budget for `/health` and `/v1/healthcheck` |
+| Request timeout | Server budget: 120 s for `/v1/embeddings`; 120 s for `/embeddings/batch` and `/v1/batch`; 10 m (`FD_BATCH_IO_TIMEOUT`) for `/v1/files*` & `/v1/batches*`; 750 ms dependency probe budget for `/health` and `/v1/healthcheck`. Set the client transport timeout above the server budget (for example 135 s for `/v1/embeddings`) so the server's `504` is observed instead of a client-side cancellation reaching TEI via the request context. |
 | Retry on | Transport errors, HTTP 503, HTTP 504 (honoring `Retry-After`), HTTP 429 (honoring `Retry-After`) |
 | Do not retry on | HTTP 400, HTTP 409, HTTP 422, HTTP 500 |
 | Cache compatibility | Verify `runtime.cache_namespace` matches your expected namespace |
