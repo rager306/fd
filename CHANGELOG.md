@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Security
 
+- Hidden raw TEI (`30080`) and Valkey (`6379`) host ports by default in Compose so only cached `fd_api` is published on `127.0.0.1:8000`; raw host access now requires the opt-in `docker-compose.debug.yaml` local-only overlay.
 - Aligned the Go module, CI toolchain (`api/go.mod`, `tests/integration/go.mod`), and both Docker builders (`api/Dockerfile`, `api/Dockerfile.tests`) to Go `1.27.5` (`golang:1.27.5-alpine`), and upgraded indirect `golang.org/x/net` to `v0.64.0`, to remediate `GO-2026-7049`, `GO-2026-7051`, and `GO-2026-7052`.
 - Perf validation script now sends `Authorization: Bearer $FD_API_KEY` from the environment when set (protected routes fail closed without it), and the model A/B candidate compose file now binds `127.0.0.1:30081` instead of `0.0.0.0`.
 - Bounded raw `POST /v1/files` request bodies before gzip decoding (`http.MaxBytesReader` with the same multipart overhead allowance as multipart uploads) and classified `*http.MaxBytesError` as `413 payload_too_large` on raw upload and vector ingest paths; corrupt gzip remains `400 invalid_json`.
@@ -39,6 +40,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Changed
 
+- Compose now explicitly passes through `FD_COALESCE_ENABLED` (default `true`), `FD_COALESCE_WINDOW_MS` (`5ms`), `FD_TEI_TIMEOUT` (`30s`), and `FD_TEI_SUB_BATCH_SIZE` (`0`), while the binary default for `FD_COALESCE_ENABLED` remains `false`.
 - Enriched `GET /v1/traces` decision context with route templates, cache outcome, canonical error codes, input counts, and per-request TEI attempt/duration totals (including shared coalesced batches distributed to unique callers without copying foreign request IDs); added persistent batch storage usage/quota gauges (`fd_batch_storage_used_bytes`, `fd_batch_storage_quota_bytes`); and corrected the queue response warning event to report an undelivered response instead of a closed channel.
 - Reduced external batch ingest decode/replay churn (`api/batch/ingest.go`, `parity.go`, `store.go`): miss vectors are validated in reusable scratch buffers without allocating discarded float slices or scanner/JSON line copies, the spool is scanned without JSON struct allocation, and replay preflight caches WAL-present digests so retries avoid repeated WAL/base64 decoding. Added `BenchmarkDecodeIngestToSpool` and `BenchmarkReplayIngestSpool`; decode dropped from ~1.82k to ~0.57k allocs/op and ~6.58 MB to ~1.31 MB/op, replay from ~1.98k to ~1.16k allocs/op and ~6.65 MB to ~3.89 MB/op.
 - Aligned `golangci-lint` pin to `v2.16.0` across `Makefile`, `.github/workflows/go-quality.yml`, `CONTRIBUTING.md`, `README.md`, and `.github/pull_request_template.md` (and `govulncheck` to `v1.10.0` in `CONTRIBUTING.md`), aligned the Go toolchain across `api/go.mod`, `tests/integration/go.mod`, CI (`go-version-file`), and both Docker builders (`golang:1.27.5-alpine`) to Go `1.27.5`, and added `make toolchain-check` (included in `make check`) to enforce `Dockerfile == go.mod` and CI tool pin parity.

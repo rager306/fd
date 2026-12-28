@@ -56,6 +56,12 @@ python3 tools/burst/fd_burst.py \
 
 ### Recipe B: Local / Internal TEI Verification
 
+Raw `localhost:30080` is not exposed by the default stack. Start the opt-in local debugging overlay first:
+
+```bash
+docker compose -f docker-compose.yaml -f docker-compose.override.yaml -f docker-compose.debug.yaml up -d tei
+```
+
 ```bash
 python3 tools/burst/fd_burst.py \
   --fd-url http://127.0.0.1:8000 \

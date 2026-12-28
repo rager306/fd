@@ -357,7 +357,7 @@ The following are explicitly **out of scope** for the `fd` same-host embedding s
 
 | Concern | Guidance |
 |---------|---------|
-| Endpoint base | `http://127.0.0.1:8000` (loopback-only Compose binding by default) |
+| Endpoint base | `http://127.0.0.1:8000` (only default host Compose entrypoint; raw TEI/Valkey host access requires the opt-in `docker-compose.debug.yaml` overlay for local same-host debugging) |
 | Self-discovery | `GET /help?format=text` (human guide) or `GET /openapi.json` (machine schema) |
 | Backend detection | `GET /health` → `runtime.backend` (`"tei"` for current product builds) and `runtime.recommended_batch_size` |
 | Full readiness | Smoke `POST /v1/embeddings` → verify `data[0].dimensions` in response |

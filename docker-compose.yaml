@@ -3,8 +3,6 @@ services:
     image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.9.4
     container_name: fd_tei
     restart: unless-stopped
-    ports:
-      - "127.0.0.1:30080:80"
     volumes:
       - tei_data:/data
     environment:

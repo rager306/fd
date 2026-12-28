@@ -16,8 +16,8 @@ The runtime is **TEI-only** with `deepvk/USER-bge-m3`. Vectors are 1024-dimensio
 | Model | `deepvk/USER-bge-m3` |
 | Dimensions | `1024` default, `512` on request |
 | Cache | 32-shard in-process L1 LRU + Valkey L2 binary cache (`valkey/valkey:8.1-alpine`) |
-| Runtime image | Non-root shell-less `scratch` container (`USER 65532:65532`), loopback-only Compose ports (`127.0.0.1`) |
-| Cross-request coalescing | Opt-in, `FD_COALESCE_ENABLED` (default `false`) |
+| Runtime image | Non-root shell-less `scratch` container (`USER 65532:65532`), single loopback Compose entrypoint `127.0.0.1:8000` (fd_api); TEI/Valkey internal-only |
+| Cross-request coalescing | Enabled in Compose, binary default `false` (`FD_COALESCE_ENABLED`) |
 | Async bulk queue | Opt-in, `FD_QUEUE_ENABLED` (default `false`) |
 | Persistent Batch API | Opt-in, `FD_BATCH_ENABLED` (default `false`), disk Claim-Check + idle-aware local worker + external GPU burst (`tools/burst/fd_burst.py`) |
 | Auth | Bearer `FD_API_KEY`, fail-closed |
@@ -64,7 +64,7 @@ cp .env.example .env
 docker compose up -d
 ```
 
-`docker-compose.override.yaml` loads `.env` when it exists, and `FD_API_KEY` fails closed: with an empty or missing key, every protected endpoint returns `401`. Compose pins `GIN_MODE=release`.
+`docker-compose.override.yaml` loads `.env` when it exists, and `FD_API_KEY` fails closed: with an empty or missing key, every protected endpoint returns `401`. Compose pins `GIN_MODE=release`. TEI and Valkey are internal to the Docker network; raw host access (`127.0.0.1:30080`, `127.0.0.1:6379`) requires the opt-in local debugging overlay, e.g. `docker compose -f docker-compose.yaml -f docker-compose.override.yaml -f docker-compose.debug.yaml up -d tei`.
 
 Wait until the API is ready. TEI loads the BERT model on CPU at first start and can take several minutes; fd retries warmup in the background, reporting `503` on `/ready` and `503` (`status: degraded`) on `/health` until TEI answers.
 
@@ -312,7 +312,7 @@ CORS allows `GET,POST,DELETE,OPTIONS` and the `Content-Type,Authorization,X-Requ
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `FD_COALESCE_ENABLED` | `false` | Merge concurrent calls into fewer TEI requests. |
+| `FD_COALESCE_ENABLED` | `false` (Compose `true`) | Merge concurrent calls into fewer TEI requests; enabled by default in Compose, binary default `false`. |
 | `FD_COALESCE_WINDOW_MS` | `5ms` | Collection window before a batch is flushed (Go duration like `5ms` or bare integer milliseconds like `5`). |
 | `FD_QUEUE_ENABLED` | `false` | Registers `/v1/queue` and starts the worker. |
 | `FD_QUEUE_MAX_SIZE` | `1024` | Bounded in-memory channel capacity. |
@@ -370,7 +370,7 @@ docker compose build --no-cache api
 docker compose up -d api
 ```
 
-The `api` container is a minimal shell-less non-root `FROM scratch` image (`USER 65532:65532`) with CA certificates and a built-in `/api -healthcheck` probe (which reads `PORT`/`BIND_HOST`, or accepts `-healthcheck-url`, and exits `0` on HTTP 200). Logs are structured JSON on stdout; request bodies and secrets are never logged. `docker compose up -d --force-recreate api` re-reads `.env`: if the file is missing or `FD_API_KEY` is empty, protected routes start returning `401`, so verify the key after a recreate. Never commit the key. Compose publishes the API only on `127.0.0.1:8000`, TEI only on `127.0.0.1:30080`, and the override publishes Valkey only on `127.0.0.1:6379`; L2 survives API restarts in the `valkey_data` volume.
+The `api` container is a minimal shell-less non-root `FROM scratch` image (`USER 65532:65532`) with CA certificates and a built-in `/api -healthcheck` probe (which reads `PORT`/`BIND_HOST`, or accepts `-healthcheck-url`, and exits `0` on HTTP 200). Logs are structured JSON on stdout; request bodies and secrets are never logged. `docker compose up -d --force-recreate api` re-reads `.env`: if the file is missing or `FD_API_KEY` is empty, protected routes start returning `401`, so verify the key after a recreate. Never commit the key. Compose publishes only the API on `127.0.0.1:8000`; TEI and Valkey are internal to the Docker network (raw host ports require the opt-in `docker-compose.debug.yaml` overlay, which binds them to `127.0.0.1`); L2 survives API restarts in the `valkey_data` volume.
 
 ### Metrics
 
@@ -462,8 +462,9 @@ benchmark-results/       committed local benchmark snapshots
 .github/                 workflows, issue forms, PR template, CODEOWNERS, dependabot
 Makefile                 single-command local CI gates (make check, bench, docker-build)
 benchmark.py             host-side latency and cache benchmark
-docker-compose.yaml      tei + api + valkey (loopback-only ports)
-docker-compose.override.yaml  local env, Valkey port binding, TEI health grace
+docker-compose.yaml      tei + api + valkey (only fd_api loopback port published)
+docker-compose.override.yaml  local env, Compose coalescing/TEI defaults, TEI health grace
+docker-compose.debug.yaml    opt-in local debugging overlay for raw TEI/Valkey loopback ports
 .env.example             local environment template
 .golangci.yml            lint configuration
 .coderabbit.yaml         CodeRabbit review configuration

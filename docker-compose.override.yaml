@@ -37,6 +37,10 @@ services:
       FD_BATCH_LOCAL_WORKER_ENABLED: "${FD_BATCH_LOCAL_WORKER_ENABLED:-true}"
       FD_BATCH_LOCAL_AUTO_MAX_TEXTS: "${FD_BATCH_LOCAL_AUTO_MAX_TEXTS:-5000}"
       FD_BATCH_IO_TIMEOUT: "${FD_BATCH_IO_TIMEOUT:-10m}"
+      FD_TEI_TIMEOUT: "${FD_TEI_TIMEOUT:-30s}"
+      FD_TEI_SUB_BATCH_SIZE: "${FD_TEI_SUB_BATCH_SIZE:-0}"
+      FD_COALESCE_ENABLED: "${FD_COALESCE_ENABLED:-true}"
+      FD_COALESCE_WINDOW_MS: "${FD_COALESCE_WINDOW_MS:-5ms}"
       GIN_MODE: "release"
     depends_on:
       tei:
@@ -48,7 +52,3 @@ services:
         limits:
           cpus: "2"
           memory: 1G
-
-  valkey:
-    ports:
-      - "127.0.0.1:6379:6379"
