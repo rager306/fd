@@ -131,6 +131,8 @@ func loadEmbeddingRuntimeConfig() (*embeddingRuntimeConfig, error) {
 	return &embeddingRuntimeConfig{Backend: embeddingBackendTEI}, nil
 }
 
+// defaultWarmupTimeout is the minimum warmup budget; FD_TEI_TIMEOUT is used
+// when it is larger via warmupTimeoutForTEI.
 const defaultWarmupTimeout = 5 * time.Second
 
 func closeResource(name string, resource interface{ Close() error }, logger *slog.Logger) {
@@ -376,6 +378,13 @@ func positiveDurationFromEnv(key string, fallback time.Duration) time.Duration {
 		return d
 	}
 	return fallback
+}
+
+func warmupTimeoutForTEI(teiTimeout time.Duration) time.Duration {
+	if teiTimeout > defaultWarmupTimeout {
+		return teiTimeout
+	}
+	return defaultWarmupTimeout
 }
 
 // newHTTPServer builds the public HTTP server with bounded read, write, and
@@ -989,7 +998,7 @@ func run() error {
 	}
 	warmupCtx, warmupCancel := context.WithCancel(context.Background())
 	defer warmupCancel()
-	warmupCtrl := lifecycle.NewWarmupController(warmupCtx, lifecycleState, embeddingClient, defaultWarmupTimeout, logger)
+	warmupCtrl := lifecycle.NewWarmupController(warmupCtx, lifecycleState, embeddingClient, warmupTimeoutForTEI(teiTimeout), logger)
 	warmupCtrl.SetOnWarmupDone(func(ctx context.Context) {
 		teiCaps.Refresh(ctx)
 	})

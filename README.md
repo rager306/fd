@@ -266,7 +266,7 @@ Variables are read at startup. `.env.example` lists the local compose values; th
 | `EMBEDDING_BACKEND` | `tei` | Only `tei` is supported; any other value fails startup. |
 | `MODEL_ID` | `deepvk/USER-bge-m3` | Model identity in responses and `/health`. |
 | `TEI_URL` | `http://tei:80` | TEI base URL. |
-| `FD_TEI_TIMEOUT` | `30s` | TEI HTTP client timeout and `/v1/embeddings` handler deadline (Go duration). |
+| `FD_TEI_TIMEOUT` | `30s` | TEI HTTP client timeout and `/v1/embeddings` handler deadline, and the startup/recovery/manual `POST /warmup` warmup attempt budget (Go duration, minimum `5s`). |
 | `FD_TEI_SUB_BATCH_SIZE` | `0` (auto) | Texts per TEI sub-batch call (`1..32`); `0` auto-discovers TEI `GET /info` `max_batch_requests`. |
 | `PORT` | `8000` | API listen port. |
 | `BIND_HOST` | `0.0.0.0` | API bind address. |

@@ -343,6 +343,26 @@ func TestEmbeddingRuntimeConfigHealthReturnsSafeTEIMetadata(t *testing.T) {
 	}
 }
 
+func TestWarmupTimeoutForTEI(t *testing.T) {
+	cases := []struct {
+		name       string
+		teiTimeout time.Duration
+		want       time.Duration
+	}{
+		{name: "zero uses floor", teiTimeout: 0, want: defaultWarmupTimeout},
+		{name: "equal to floor stays floor", teiTimeout: 5 * time.Second, want: 5 * time.Second},
+		{name: "default TEI timeout honored", teiTimeout: 30 * time.Second, want: 30 * time.Second},
+		{name: "custom TEI timeout honored", teiTimeout: 45 * time.Second, want: 45 * time.Second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := warmupTimeoutForTEI(tc.teiTimeout); got != tc.want {
+				t.Fatalf("warmupTimeoutForTEI(%s) = %s, want %s", tc.teiTimeout, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestWarmupRetryPolicyFromEnvDefaultsTo5(t *testing.T) {
 	policy := warmupRetryPolicyFromEnv()
 	if policy.MaxAttempts != 5 {
