@@ -176,15 +176,15 @@ func awaitShutdownTrigger(sigCh <-chan os.Signal, serverErrCh <-chan error) (sig
 	}
 }
 
-// HTTP server deadlines. Single-request /v1/embeddings calls use a 30s handler
-// budget (behind http.Client.Timeout = 30s), while /embeddings/batch and
-// /v1/batch use a 120s handler budget. Go starts the read deadline when the
-// connection is accepted and the write deadline after the request headers are
-// read, so the write deadline must cover a slow body read plus the longest
-// documented handler budget:
+// HTTP server deadlines. Single-request /v1/embeddings calls use the
+// configured TEI timeout (default 120s) as their handler budget (behind
+// http.Client.Timeout), and /embeddings/batch and /v1/batch use at least the
+// same 120s budget. Go starts the read deadline when the connection is
+// accepted and the write deadline after the request headers are read, so the
+// write deadline must cover a slow body read plus the longest handler budget:
 //
-//	read  = 30s + 5s body margin = 35s
-//	write = read 35s (headers+body) + batch handler 120s + 10s response margin = 165s
+//	read  = 35s request-body deadline
+//	write = read 35s (headers+body) + handler 120s + 10s response margin = 165s
 //	idle  = 75s keep-alive reuse
 //
 // ReadHeaderTimeout stays at 10s: request bodies are small (S01 caps at 10MB),
@@ -196,7 +196,9 @@ const (
 	defaultHTTPReadHeaderTimeout  = 10 * time.Second
 	defaultHTTPWriteMargin        = 10 * time.Second
 	defaultBatchHandlerTimeout    = 120 * time.Second
-	defaultTEITimeout             = 30 * time.Second
+	defaultTEITimeout             = 120 * time.Second
+	defaultTEIMaxConcurrency      = 1
+	maxTEIConcurrency             = 32
 	defaultTEISubBatchSize        = 32
 	teiInfoFailureCooldown        = 5 * time.Second
 	defaultHealthcheckTimeout     = 2 * time.Second
@@ -215,6 +217,17 @@ func teiSubBatchSizeFromEnv() int {
 		return defaultTEISubBatchSize
 	}
 	return v
+}
+
+// teiMaxConcurrencyFromEnv bounds simultaneous fd_api -> fd_tei embedding
+// calls. CPU Candle inference degrades sharply under concurrent requests, so
+// the default is intentionally one call; excess callers wait in the embedder.
+func teiMaxConcurrencyFromEnv() int {
+	n := envutil.PositiveInt("FD_TEI_MAX_CONCURRENCY", defaultTEIMaxConcurrency)
+	if n > maxTEIConcurrency {
+		return maxTEIConcurrency
+	}
+	return n
 }
 
 type teiCapabilities struct {
@@ -865,6 +878,7 @@ func run() error {
 	logger.Info("cache configured", "l1_max_entries", l1MaxEntries, "l1_ttl", l1TTL.String(), "l2_namespace", valkeyOptions.Namespace.String())
 
 	teiTimeout := positiveDurationFromEnv("FD_TEI_TIMEOUT", defaultTEITimeout)
+	teiMaxConcurrency := teiMaxConcurrencyFromEnv()
 	configuredSubBatch := teiSubBatchSizeFromEnv()
 	httpClient := &http.Client{
 		Timeout: teiTimeout,
@@ -895,7 +909,11 @@ func run() error {
 	// When FD_COALESCE_ENABLED=true, wrap the TEI client in CoalescingEmbedder
 	// so concurrent /v1/embeddings requests under burst share a single TEI
 	// call within FD_COALESCE_WINDOW_MS. Default 0 = disabled (pass-through).
-	embeddingClient := embed.Embedder(teiClient)
+	// The concurrency limiter sits below the coalescer so coalesced batches,
+	// direct pass-through calls, warmup, queue, and batch workers share one
+	// in-flight cap. CPU Candle inference is serialized by default; callers
+	// beyond the cap wait at the limiter instead of contending inside TEI.
+	embeddingClient := embed.Embedder(embed.NewConcurrencyLimitedEmbedder(teiClient, teiMaxConcurrency))
 	coalescingEnabled := envutil.BoolOrDefault("FD_COALESCE_ENABLED", false)
 	if coalescingEnabled {
 		coWindow := envutil.MillisDurationOrDefault("FD_COALESCE_WINDOW_MS", 5*time.Millisecond)
@@ -913,7 +931,7 @@ func run() error {
 	}
 	l2SizeRefresher := cache.NewValkeySizeRefresher(valkeyCache.Size, logger.With("component", "valkey_size_refresher"))
 	defer l2SizeRefresher.Stop()
-	logger.Info("tei client configured", "url", teiURL, "model", modelID)
+	logger.Info("tei client configured", "url", teiURL, "model", modelID, "upstream_timeout", teiTimeout.String(), "max_concurrency", teiMaxConcurrency)
 
 	if os.Getenv("GIN_MODE") == "release" {
 		gin.SetMode(gin.ReleaseMode)

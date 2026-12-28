@@ -266,14 +266,15 @@ Variables are read at startup. `.env.example` lists the local compose values; th
 | `EMBEDDING_BACKEND` | `tei` | Only `tei` is supported; any other value fails startup. |
 | `MODEL_ID` | `deepvk/USER-bge-m3` | Model identity in responses and `/health`. |
 | `TEI_URL` | `http://tei:80` | TEI base URL. |
-| `FD_TEI_TIMEOUT` | `30s` | TEI HTTP client timeout and `/v1/embeddings` handler deadline, and the startup/recovery/manual `POST /warmup` warmup attempt budget (Go duration, minimum `5s`). |
+| `FD_TEI_TIMEOUT` | `120s` | TEI HTTP client timeout and `/v1/embeddings` handler deadline, and the startup/recovery/manual `POST /warmup` warmup attempt budget (Go duration, minimum `5s`). |
+| `FD_TEI_MAX_CONCURRENCY` | `1` | Maximum simultaneous `fd_api` -> `fd_tei` embedding calls. Excess calls wait in the embedder instead of contending for CPU; values above `32` are clamped. |
 | `FD_TEI_SUB_BATCH_SIZE` | `0` (auto) | Texts per TEI sub-batch call (`1..32`); `0` auto-discovers TEI `GET /info` `max_batch_requests`. |
 | `PORT` | `8000` | API listen port. |
 | `BIND_HOST` | `0.0.0.0` | API bind address. |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error`; JSON logs to stdout. |
 | `GIN_MODE` | unset | Compose pins `release`; `debug` enables Gin debug output. |
-| `FD_HTTP_READ_TIMEOUT` | `35s` | Read deadline: 30s handler budget + 5s body margin. |
-| `FD_HTTP_WRITE_TIMEOUT` | `165s` | Write deadline: 35s read + 120s batch handler + 10s response margin. |
+| `FD_HTTP_READ_TIMEOUT` | `35s` | Request-body read deadline; clients must send headers and body within this window. |
+| `FD_HTTP_WRITE_TIMEOUT` | `165s` | Write deadline: 35s read + 120s handler + 10s response margin. |
 | `FD_HTTP_IDLE_TIMEOUT` | `75s` | Keep-alive idle timeout. |
 
 Zero, negative, or unparseable values for any of the HTTP deadlines or `FD_TEI_TIMEOUT` fall back to the default. `ReadHeaderTimeout` is fixed at 10s. fd does not set `GOMAXPROCS`: the runtime sizes itself from the container CPU limit, and the resolved value is logged as `gomaxprocs`.
@@ -335,7 +336,7 @@ CORS allows `GET,POST,DELETE,OPTIONS` and the `Content-Type,Authorization,X-Requ
 | `FD_WARMUP_RECOVERY_ENABLED` | `true` | Set `false` for manual-restart-only behavior. |
 | `FD_TRACES_ENABLED` | `true` | Trace ring for `/v1/traces`; set `false` to disable. |
 
-The coalescer flushes when it has collected the effective TEI sub-batch size (auto-discovered from TEI `/info` and capped at `32`; `32` when `/info` is unavailable) or the window expires; callers block until their batch returns. Shutdown cancels the in-flight batch and fails pending jobs instead of dropping them.
+The coalescer flushes when it has collected the effective TEI sub-batch size (auto-discovered from TEI `/info` and capped at `32`; `32` when `/info` is unavailable) or the window expires; callers block until their batch returns. `fd_api` -> `fd_tei` embedding calls are additionally capped by `FD_TEI_MAX_CONCURRENCY` (default `1`): callers beyond the cap wait at the limiter until a slot is free or their request context ends, so cold CPU misses queue instead of thrashing TEI. Shutdown cancels the in-flight batch and fails pending jobs instead of dropping them.
 
 ## Operations
 

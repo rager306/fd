@@ -165,19 +165,16 @@ func TestNewHTTPServerTimeoutsExceedHandlerBudget(t *testing.T) {
 	t.Setenv("FD_HTTP_READ_TIMEOUT", "")
 	t.Setenv("FD_HTTP_WRITE_TIMEOUT", "")
 
-	const (
-		embeddingsHandlerBudget = 30 * time.Second
-		batchHandlerBudget      = 120 * time.Second
-	)
+	const handlerBudget = 120 * time.Second
 	srv := newHTTPServer("127.0.0.1:8000", http.NewServeMux())
-	if srv.ReadTimeout <= embeddingsHandlerBudget {
-		t.Fatalf("ReadTimeout = %s, want > embeddings handler budget %s", srv.ReadTimeout, embeddingsHandlerBudget)
+	if srv.ReadTimeout != defaultHTTPReadTimeout {
+		t.Fatalf("ReadTimeout = %s, want default %s", srv.ReadTimeout, defaultHTTPReadTimeout)
 	}
-	// Go starts the write deadline after the headers are read, so it must cover a
-	// full body read on top of the 120s batch handler budget; otherwise a slow
-	// batch or body read eats the handler's time.
-	if srv.WriteTimeout < srv.ReadTimeout+batchHandlerBudget {
-		t.Fatalf("WriteTimeout = %s, want >= ReadTimeout %s + batch handler budget %s", srv.WriteTimeout, srv.ReadTimeout, batchHandlerBudget)
+	// Go starts the write deadline after the headers are read, so it must cover
+	// a full body read on top of the handler budget; otherwise a slow body read
+	// eats into the handler's time.
+	if srv.WriteTimeout < srv.ReadTimeout+handlerBudget {
+		t.Fatalf("WriteTimeout = %s, want >= ReadTimeout %s + handler budget %s", srv.WriteTimeout, srv.ReadTimeout, handlerBudget)
 	}
 }
 
@@ -351,13 +348,42 @@ func TestWarmupTimeoutForTEI(t *testing.T) {
 	}{
 		{name: "zero uses floor", teiTimeout: 0, want: defaultWarmupTimeout},
 		{name: "equal to floor stays floor", teiTimeout: 5 * time.Second, want: 5 * time.Second},
-		{name: "default TEI timeout honored", teiTimeout: 30 * time.Second, want: 30 * time.Second},
+		{name: "default TEI timeout honored", teiTimeout: defaultTEITimeout, want: 120 * time.Second},
 		{name: "custom TEI timeout honored", teiTimeout: 45 * time.Second, want: 45 * time.Second},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := warmupTimeoutForTEI(tc.teiTimeout); got != tc.want {
 				t.Fatalf("warmupTimeoutForTEI(%s) = %s, want %s", tc.teiTimeout, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDefaultTEITimeoutIs120s(t *testing.T) {
+	if defaultTEITimeout != 120*time.Second {
+		t.Fatalf("defaultTEITimeout = %s, want 120s", defaultTEITimeout)
+	}
+}
+
+func TestTEIMaxConcurrencyFromEnv(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want int
+	}{
+		{name: "unset falls back to one", raw: "", want: 1},
+		{name: "configured two", raw: "2", want: 2},
+		{name: "zero falls back", raw: "0", want: 1},
+		{name: "negative falls back", raw: "-4", want: 1},
+		{name: "malformed falls back", raw: "many", want: 1},
+		{name: "above ceiling clamps", raw: "999", want: 32},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FD_TEI_MAX_CONCURRENCY", tc.raw)
+			if got := teiMaxConcurrencyFromEnv(); got != tc.want {
+				t.Fatalf("teiMaxConcurrencyFromEnv(%q) = %d, want %d", tc.raw, got, tc.want)
 			}
 		})
 	}
@@ -624,7 +650,7 @@ func TestNewHealthHandlerDrainsTEIBodyAndReusesKeepAliveConn(t *testing.T) {
 	}
 }
 
-func TestEmbeddingsHandlerKeeps30sDeadlineIndependentOfWriteTimeout(t *testing.T) {
+func TestEmbeddingsHandlerKeeps120sDeadlineIndependentOfWriteTimeout(t *testing.T) {
 	t.Setenv("FD_HTTP_READ_TIMEOUT", "")
 	t.Setenv("FD_HTTP_WRITE_TIMEOUT", "")
 
@@ -678,8 +704,8 @@ func TestEmbeddingsHandlerKeeps30sDeadlineIndependentOfWriteTimeout(t *testing.T
 	if !obs.hasDeadline {
 		t.Fatal("/v1/embeddings embedder context missing deadline")
 	}
-	if obs.remaining > 30*time.Second+500*time.Millisecond || obs.remaining < 25*time.Second {
-		t.Fatalf("/v1/embeddings remaining deadline = %s, want ~30s independent of 165s WriteTimeout", obs.remaining)
+	if obs.remaining > 120*time.Second+500*time.Millisecond || obs.remaining < 115*time.Second {
+		t.Fatalf("/v1/embeddings remaining deadline = %s, want ~120s independent of 165s WriteTimeout", obs.remaining)
 	}
 }
 

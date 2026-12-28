@@ -85,7 +85,7 @@ Returns a JSON object with a `status` field and optional `runtime` metadata bloc
     "max_client_batch_size": 32,
     "max_batch_tokens": 8192,
     "recommended_batch_size": 4,
-    "upstream_timeout_seconds": 30
+    "upstream_timeout_seconds": 120
   }
 }
 ```
@@ -138,6 +138,8 @@ The production and default runtime is **TEI** (Text Embeddings Inference, Huggin
 - Set `TEI_URL` and `MODEL_ID` for the active runtime.
 - `EMBEDDING_BACKEND` may be omitted or set to `tei`; any other value is rejected. `EMBEDDING_BACKEND=onnx` is intentionally disabled in the current product scope.
 
+`fd_api` bounds simultaneous upstream TEI embedding calls with `FD_TEI_MAX_CONCURRENCY` (default `1`, clamped to `32`); requests beyond the cap wait server-side. `FD_TEI_TIMEOUT` defaults to `120s`, and warmup uses the same budget.
+
 ### Historical: ONNX research
 
 Earlier milestones evaluated ONNX as a local performance candidate, but ONNX did not pass the packaging and operational-readiness gates required for the current product path. ONNX artifacts and benchmark files are retained only as historical research evidence. Reintroducing ONNX requires a separate milestone with artifact distribution, tokenizer/runtime-library packaging, Docker/CI, cache-isolation, quality, and performance gates.
@@ -172,7 +174,7 @@ Earlier milestones evaluated ONNX as a local performance candidate, but ONNX did
 
 | Endpoint | Timeout | Reason |
 |----------|---------|--------|
-| `/v1/embeddings` | 30 s | Per-request context deadline; catches hung TEI calls |
+| `/v1/embeddings` | 120 s | Per-request context deadline; covers cold CPU inference and catches hung TEI calls |
 | `/embeddings/batch`, `/v1/batch` | 120 s | Larger payloads and multiple TEI calls accumulate; covered by default `FD_HTTP_WRITE_TIMEOUT=165s` (35 s read + 120 s handler + 10 s margin) |
 | `/v1/files*`, `/v1/batches*` | 10 m (`FD_BATCH_IO_TIMEOUT`) | Streaming upload/download/misses/ingest routes extend per-connection read/write deadlines via `http.ResponseController` |
 | `/health`, `/v1/healthcheck` | 750 ms dependency probe budget | Runs concurrent TEI `/health` and Valkey `PING` probes; does not run inference |
@@ -198,7 +200,7 @@ Clients should **NOT** retry on:
 ```
 for attempt in [1, 2, 3]:
     try:
-        response = POST /v1/embeddings with 30s timeout
+        response = POST /v1/embeddings with 120s timeout
         return response
     catch (transport error or HTTP 503) and attempt < 3:
         sleep(100ms * attempt)  # simple back-off
