@@ -1,4 +1,52 @@
-# `fd` External GPU Burst CLI (`fd_burst.py`)
+# `fd` External GPU Burst CLI
+
+The recommended worker is the native Go CLI at `api/cmd/fd-burst` (pure Go stdlib, zero new dependencies). It drains large `fd` persistent batches (`/v1/batches`) either against any temporary HTTP GPU endpoint running Hugging Face **Text Embeddings Inference (TEI)** (`deepvk/USER-bge-m3`) or on an ephemeral Google Colab GPU, then streams verified vectors back into `fd` (which backfills Valkey L2 and materializes `output_file_id`).
+
+The original zero-dependency Python 3 worker, `fd_burst.py`, remains in this directory as a legacy/alternative implementation with the same HTTP provider behavior.
+
+## Native Go CLI (recommended)
+
+Build from the repository root (output stays in gitignored `api/dist/`):
+
+```bash
+make fd-burst          # -> api/dist/fd-burst
+make guard-cli         # verify cmd/fd-burst imports only Go stdlib and fd-api packages
+```
+
+For live runs, enable persistent batches in the gitignored local `.env` (`FD_BATCH_ENABLED=true`) and restart `fd_api`; never commit `.env`. `FD_API_KEY` is read only from the environment (never argv or logs); the HTTP provider also accepts optional `TEI_API_KEY`.
+
+```bash
+export FD_API_KEY="<your-key>"
+
+# Inspect batch/canary/miss counts without launching any provider:
+api/dist/fd-burst --batch-id "$BATCH_ID" --dry-run
+
+# HTTP provider (TEI /embed or OpenAI-compatible /v1/embeddings):
+api/dist/fd-burst \
+  --provider http \
+  --batch-id "$BATCH_ID" \
+  --tei-url "https://<your-endpoint>" \
+  --tei-api tei \
+  --chunk-size 32 \
+  --concurrency 4 \
+  --ingest-every 2000
+
+# Colab provider: mandatory exact classification, GPU check, lock, CU budget, and deferred stop:
+api/dist/fd-burst \
+  --provider colab \
+  --batch-id "$BATCH_ID" \
+  --classification public_normative_only \
+  --gpu L4 \
+  --max-cu 2.0 \
+  --min-misses 1
+```
+
+Safety gates (see the repository `README.md` for the full flag table):
+
+- **HTTP provider:** retries transient `429`/`502`/`503`/`504` and transport errors, embeds the 32 canaries first, stores only the canary records in memory, sends gzipped NDJSON ingests every `--ingest-every` misses, validates OpenAI `index` permutations, treats `409` + `completed` status as success, and requires final `status == "completed"` with `remaining_misses == 0`.
+- **Colab provider:** fails closed unless `--classification` is exactly `public_normative_only`; rejects GPU values other than `L4`/`T4`/`A100`; injects ADC only into `colab` subprocesses; holds an exclusive host `flock`; parses `colab --auth=adc usage` before and after the VM; refuses when `Active assignments > 0` or balance < `--max-cu`; skips cleanly below `--min-misses` unless `--force`; always runs deferred `colab stop -s <session>` on success, error, or cancellation; requires `Active assignments: 0` and CU spent <= `--max-cu` after stop; and uses gzipped upload/exec/download rather than `colab ssh` or ngrok.
+
+## Legacy Python worker (`fd_burst.py`)
 
 `fd_burst.py` is a zero-dependency Python 3 stdlib worker that offloads large `fd` persistent batches (`/v1/batches`) to any temporary GPU endpoint running Hugging Face **Text Embeddings Inference (TEI)** (`deepvk/USER-bge-m3`), then streams verified vectors back into `fd` (which backfills Valkey L2 and materializes `output_file_id`).
 

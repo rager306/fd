@@ -5,12 +5,13 @@ GOLANGCI_LINT_VERSION ?= v2.16.0
 GOLANGCI_LINT ?= $(if $(shell golangci-lint version 2>/dev/null | grep -F "$(patsubst v%,%,$(GOLANGCI_LINT_VERSION))"),golangci-lint,$(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION))
 GOVULNCHECK_VERSION ?= v1.10.0
 GOVULNCHECK ?= $(if $(shell command -v govulncheck 2>/dev/null),govulncheck,$(GO) run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION))
+FD_BURST_BIN ?= api/dist/fd-burst
 
-.PHONY: help fmt fmt-fix toolchain-check vet vet-integration lint test test-full test-python vuln check bench docker-build
+.PHONY: help fmt fmt-fix toolchain-check vet vet-integration lint guard-cli test test-full test-python vuln check fd-burst bench docker-build
 
 help:
 	@echo "Targets:"
-	@echo "  make check            Run all local CI gates (fmt, toolchain-check, vet, vet-integration, lint, test, test-python, vuln)"
+	@echo "  make check            Run all local CI gates (fmt, toolchain-check, vet, vet-integration, lint, guard-cli, test, test-python, vuln)"
 	@echo "  make fmt              Verify Go formatting without modifying files"
 	@echo "  make fmt-fix          Format Go files under api/ in place"
 	@echo "  make toolchain-check  Verify aligned Go toolchain policy (Dockerfiles == go.mod) and CI tool pins"
@@ -20,6 +21,8 @@ help:
 	@echo "  make test             Run unit tests (-short -race -count=1 -tags=$(GO_TAGS))"
 	@echo "  make test-full        Run full Go test suite (-race -count=1 -tags=$(GO_TAGS))"
 	@echo "  make test-python      Run offline Python unit tests (tools/burst, tools/model_ab)"
+	@echo "  make fd-burst         Build the native Go burst CLI to $(FD_BURST_BIN)"
+	@echo "  make guard-cli        Build cmd/fd-burst and verify it imports only Go stdlib and fd-api packages"
 	@echo "  make vuln             Run govulncheck -tags=$(GO_TAGS)"
 	@echo "  make bench            Run Go benchmarks under api/ (-count=3)"
 	@echo "  make docker-build     Build the production fd-api Docker image"
@@ -75,7 +78,22 @@ test-python:
 vuln:
 	cd api && $(GOVULNCHECK) -tags=$(GO_TAGS) ./...
 
-check: fmt toolchain-check vet vet-integration lint test test-python vuln
+check: fmt toolchain-check vet vet-integration lint guard-cli test test-python vuln
+
+fd-burst:
+	@mkdir -p $(dir $(FD_BURST_BIN))
+	cd api && $(GO) build -tags=$(GO_TAGS) -o $(abspath $(FD_BURST_BIN)) ./cmd/fd-burst
+
+guard-cli: fd-burst
+	@set -eu; \
+	cd api; \
+	nonstd=$$($(GO) list -tags=$(GO_TAGS) -deps -f '{{if not .Standard}}{{.ImportPath}}{{end}}' ./cmd/fd-burst | grep -Ev '^$$|^fd-api(/|$$)' || true); \
+	if [ -n "$$nonstd" ]; then \
+		echo "guard-cli: cmd/fd-burst imports non-stdlib packages outside fd-api/:"; \
+		echo "$$nonstd"; \
+		exit 1; \
+	fi; \
+	echo "guard-cli ok: cmd/fd-burst imports only the Go standard library and fd-api packages"
 
 bench:
 	cd api && $(GO) test -tags=$(GO_TAGS) -run='^$$' -bench='.' -benchmem -count=3 ./...

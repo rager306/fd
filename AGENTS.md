@@ -40,6 +40,7 @@ Use **GitNexus** (`gitnexus` CLI/MCP, store in `.gitnexus/`, kept out of git by 
 ## Workflow and Knowledge Notes
 
 - **Conversation language:** user-facing dialogue in this repository is **Russian**; reply and write user summaries in Russian.
+- **Checked-out code wins over stale notes:** checked-out code, tests, and live configuration are authoritative over notes, plans, or comments; when they disagree, follow the code and update the stale note in the same change instead of following it.
 - `docs/solutions/` — created on demand when `ce-compound` records a verified solution note (YAML frontmatter `module`, `tags`, `problem_type`); check it if present when implementing or debugging in a documented area.
 - `.compound-engineering/artifacts/explainers/` — tracked longitudinal repository audit reports (`review-DD-MM-YYYY.md`/`.jsonl` and `manifest.json`).
 - `CODING_STANDARDS.md` — rules for code defect classes in this repository; read before writing or reviewing code, and update when a change establishes or retires a rule.
