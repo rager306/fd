@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"os/exec"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -16,8 +17,8 @@ import (
 )
 
 const (
-	defaultColabBinary   = "/root/.local/bin/colab"
-	defaultColabADCPath  = "/etc/lawnexus-hub/colab-adc.json"
+	defaultColabBinary   = "colab"
+	defaultColabADCPath  = ""
 	defaultColabLock     = "/var/lock/colab-gpu.lock"
 	publicClassification = "public_normative_only"
 )
@@ -49,6 +50,12 @@ type config struct {
 	teiAPIKey      string
 }
 
+type cliDeps struct {
+	getenv func(string) string
+	out    io.Writer
+	runner colabRunner
+}
+
 func main() {
 	os.Exit(runMain())
 }
@@ -56,11 +63,22 @@ func main() {
 func runMain() int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	if err := execute(ctx, os.Args[1:], os.Getenv, os.Stdout, nil); err != nil {
+	deps := cliDeps{getenv: os.Getenv, out: os.Stdout}
+	if err := execute(ctx, os.Args[1:], deps); err != nil {
 		fmt.Fprintln(os.Stderr, "error: "+sanitizeErrorLine(err))
 		return 1
 	}
 	return 0
+}
+
+func clampInt(v, hi int) int {
+	if v < 1 {
+		return 1
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }
 
 func sanitizeErrorLine(err error) string {
@@ -74,8 +92,8 @@ func sanitizeErrorLine(err error) string {
 	return msg
 }
 
-func execute(ctx context.Context, args []string, getenv func(string) string, out io.Writer, runner colabRunner) error {
-	cfg, err := parseConfig(args, getenv)
+func execute(ctx context.Context, args []string, deps cliDeps) error {
+	cfg, err := parseConfig(args, deps.getenv)
 	if err != nil {
 		return err
 	}
@@ -87,7 +105,7 @@ func execute(ctx context.Context, args []string, getenv func(string) string, out
 	}
 	defer spool.close()
 
-	if _, err := fmt.Fprintf(out, "[fd-burst] batch=%s canaries=%d misses=%d\n", cfg.batchID, len(spool.Canaries), spool.Misses); err != nil {
+	if _, err := fmt.Fprintf(deps.out, "[fd-burst] batch=%s canaries=%d misses=%d\n", cfg.batchID, len(spool.Canaries), spool.Misses); err != nil {
 		return err
 	}
 	if cfg.dryRun {
@@ -95,58 +113,134 @@ func execute(ctx context.Context, args []string, getenv func(string) string, out
 	}
 	switch cfg.provider {
 	case providerHTTP:
-		provider := newHTTPVectorProvider(cfg)
-		return runProviderFlow(ctx, ctx, cfg, client, spool, provider, out, started)
+		run := &providerRun{
+			ctx:         ctx,
+			providerCtx: ctx,
+			cfg:         cfg,
+			client:      client,
+			spool:       spool,
+			provider:    newHTTPVectorProvider(cfg),
+			out:         deps.out,
+			started:     started,
+		}
+		return run.run()
 	case providerColab:
-		return runColab(ctx, cfg, spool, client, out, started, runner)
+		run := &colabRun{
+			ctx:     ctx,
+			cfg:     cfg,
+			spool:   spool,
+			client:  client,
+			out:     deps.out,
+			started: started,
+			runner:  deps.runner,
+		}
+		return runColab(run)
 	default:
 		return fmt.Errorf("unsupported --provider %q", cfg.provider)
 	}
 }
 
-//nolint:gocyclo // CLI flag validation is intentionally explicit and covered by tests.
 func parseConfig(args []string, getenv func(string) string) (config, error) {
-	var cfg config
+	raw, err := parseFlagConfig(args, getenv)
+	if err != nil {
+		return raw.cfg, err
+	}
+	return normalizeConfig(raw, getenv)
+}
+
+type flagConfig struct {
+	cfg                 config
+	timeoutSeconds      float64
+	colabTimeoutSeconds float64
+	maxCU               float64
+}
+
+func parseFlagConfig(args []string, getenv func(string) string) (flagConfig, error) {
+	var raw flagConfig
 	fs := flag.NewFlagSet("fd-burst", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	registerFlags(fs, &raw, getenv)
+	if err := fs.Parse(args); err != nil {
+		return raw, err
+	}
+	if fs.NArg() != 0 {
+		return raw, fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	return raw, nil
+}
 
+func registerFlags(fs *flag.FlagSet, raw *flagConfig, getenv func(string) string) {
+	defBinary := strings.TrimSpace(getenv("FD_COLAB_BINARY"))
+	if defBinary == "" {
+		defBinary = defaultColabBinary
+	}
 	defADC := strings.TrimSpace(getenv("FD_COLAB_ADC_PATH"))
 	if defADC == "" {
 		defADC = defaultColabADCPath
 	}
-	var timeoutSec float64
-	var colabTimeoutSec float64
-	var maxCU float64
-	fs.StringVar(&cfg.provider, "provider", providerHTTP, "http or colab")
-	fs.StringVar(&cfg.fdURL, "fd-url", "http://127.0.0.1:8000", "fd API base URL")
-	fs.StringVar(&cfg.batchID, "batch-id", "", "batch ID")
-	fs.StringVar(&cfg.teiURL, "tei-url", "", "embedding backend base URL for --provider http")
-	fs.StringVar(&cfg.teiAPI, "tei-api", teiAPINative, "tei or openai")
-	fs.StringVar(&cfg.model, "model", "deepvk/USER-bge-m3", "model ID for OpenAI-compatible endpoints")
-	fs.IntVar(&cfg.chunkSize, "chunk-size", 32, "texts per embedding request")
-	fs.IntVar(&cfg.concurrency, "concurrency", 4, "concurrent HTTP embedding windows")
-	fs.IntVar(&cfg.ingestEvery, "ingest-every", 2000, "misses per ingest chunk")
-	fs.Float64Var(&timeoutSec, "timeout", 60, "HTTP timeout in seconds")
-	fs.BoolVar(&cfg.noGzip, "no-gzip", false, "send uncompressed NDJSON")
-	fs.BoolVar(&cfg.dryRun, "dry-run", false, "fetch misses only")
-	fs.StringVar(&cfg.gpu, "gpu", "L4", "Colab GPU: L4, T4, or A100")
-	fs.Float64Var(&maxCU, "max-cu", 2.0, "maximum Colab CU budget")
-	fs.IntVar(&cfg.minMisses, "min-misses", 1, "skip Colab below this many misses")
-	fs.BoolVar(&cfg.force, "force", false, "run Colab even below min-misses")
-	fs.StringVar(&cfg.classification, "classification", "", "must be public_normative_only for colab")
-	fs.StringVar(&cfg.colabBinary, "colab-binary", defaultColabBinary, "colab CLI binary")
-	fs.StringVar(&cfg.colabADCPath, "colab-adc-path", defADC, "ADC JSON path passed only to colab subprocess")
-	fs.StringVar(&cfg.colabLockPath, "colab-lock", defaultColabLock, "shared host flock path")
-	fs.StringVar(&cfg.colabSession, "colab-session", "", "Colab session name (generated when empty)")
-	fs.Float64Var(&colabTimeoutSec, "colab-timeout", 900, "Colab command budget in seconds")
+	fs.StringVar(&raw.cfg.provider, "provider", providerHTTP, "http or colab")
+	fs.StringVar(&raw.cfg.fdURL, "fd-url", "http://127.0.0.1:8000", "fd API base URL")
+	fs.StringVar(&raw.cfg.batchID, "batch-id", "", "batch ID")
+	fs.StringVar(&raw.cfg.teiURL, "tei-url", "", "embedding backend base URL for --provider http")
+	fs.StringVar(&raw.cfg.teiAPI, "tei-api", teiAPINative, "tei or openai")
+	fs.StringVar(&raw.cfg.model, "model", "deepvk/USER-bge-m3", "model ID for OpenAI-compatible endpoints")
+	fs.IntVar(&raw.cfg.chunkSize, "chunk-size", 32, "texts per embedding request")
+	fs.IntVar(&raw.cfg.concurrency, "concurrency", 4, "concurrent HTTP embedding windows")
+	fs.IntVar(&raw.cfg.ingestEvery, "ingest-every", 2000, "misses per ingest chunk")
+	fs.Float64Var(&raw.timeoutSeconds, "timeout", 60, "HTTP timeout in seconds")
+	fs.BoolVar(&raw.cfg.noGzip, "no-gzip", false, "send uncompressed NDJSON")
+	fs.BoolVar(&raw.cfg.dryRun, "dry-run", false, "fetch misses only")
+	fs.StringVar(&raw.cfg.gpu, "gpu", "L4", "Colab GPU: L4, T4, A100, or auto")
+	fs.Float64Var(&raw.maxCU, "max-cu", 2.0, "maximum Colab CU budget")
+	fs.IntVar(&raw.cfg.minMisses, "min-misses", 1, "skip Colab below this many misses")
+	fs.BoolVar(&raw.cfg.force, "force", false, "run Colab even below min-misses")
+	fs.StringVar(&raw.cfg.classification, "classification", "", "must be public_normative_only for colab")
+	fs.StringVar(&raw.cfg.colabBinary, "colab-binary", defBinary, "colab CLI binary")
+	fs.StringVar(&raw.cfg.colabADCPath, "colab-adc-path", defADC, "ADC JSON path passed only to colab subprocess")
+	fs.StringVar(&raw.cfg.colabLockPath, "colab-lock", defaultColabLock, "shared host flock path")
+	fs.StringVar(&raw.cfg.colabSession, "colab-session", "", "Colab session name (generated when empty)")
+	fs.Float64Var(&raw.colabTimeoutSeconds, "colab-timeout", 900, "Colab command budget in seconds")
+}
 
-	if err := fs.Parse(args); err != nil {
+func normalizeConfig(raw flagConfig, getenv func(string) string) (config, error) {
+	cfg := normalizeConfigFields(raw.cfg)
+	if err := validateBaseConfig(cfg); err != nil {
 		return cfg, err
 	}
-	if fs.NArg() != 0 {
-		return cfg, fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+	if err := validateTimeout(raw.timeoutSeconds); err != nil {
+		return cfg, err
 	}
+	cfg.timeout = timeoutFromSeconds(raw.timeoutSeconds)
+	cfg = applyNumericDefaults(cfg)
+	cfg, err := normalizeProviderConfig(cfg, raw)
+	if err != nil {
+		return cfg, err
+	}
+	return applyAPIKeys(cfg, getenv)
+}
 
+func applyNumericDefaults(cfg config) config {
+	cfg.chunkSize = clampInt(cfg.chunkSize, 64)
+	if cfg.concurrency < 1 {
+		cfg.concurrency = 1
+	}
+	if cfg.ingestEvery < 1 {
+		cfg.ingestEvery = 1
+	}
+	return cfg
+}
+
+func normalizeProviderConfig(cfg config, raw flagConfig) (config, error) {
+	if cfg.provider == providerColab {
+		return normalizeColabConfig(cfg, raw)
+	}
+	if err := validateHTTPProvider(cfg); err != nil {
+		return cfg, err
+	}
+	return cfg, nil
+}
+
+func normalizeConfigFields(cfg config) config {
 	cfg.provider = strings.ToLower(strings.TrimSpace(cfg.provider))
 	cfg.fdURL = strings.TrimSpace(cfg.fdURL)
 	cfg.batchID = strings.TrimSpace(cfg.batchID)
@@ -158,65 +252,100 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	cfg.colabADCPath = strings.TrimSpace(cfg.colabADCPath)
 	cfg.colabLockPath = strings.TrimSpace(cfg.colabLockPath)
 	cfg.colabSession = strings.TrimSpace(cfg.colabSession)
+	return cfg
+}
 
+func validateBaseConfig(cfg config) error {
 	if cfg.batchID == "" {
-		return cfg, fmt.Errorf("--batch-id is required")
+		return fmt.Errorf("--batch-id is required")
 	}
-	if cfg.provider != providerHTTP && cfg.provider != providerColab {
-		return cfg, fmt.Errorf("--provider must be http or colab, got %q", cfg.provider)
+	switch cfg.provider {
+	case providerHTTP, providerColab:
+	default:
+		return fmt.Errorf("--provider must be http or colab, got %q", cfg.provider)
 	}
 	if cfg.fdURL == "" {
-		return cfg, fmt.Errorf("--fd-url must not be empty")
+		return fmt.Errorf("--fd-url must not be empty")
 	}
-	if math.IsNaN(timeoutSec) || math.IsInf(timeoutSec, 0) {
-		return cfg, fmt.Errorf("--timeout must be finite")
+	switch cfg.teiAPI {
+	case teiAPINative, teiAPIOpenAI:
+	default:
+		return fmt.Errorf("--tei-api must be tei or openai, got %q", cfg.teiAPI)
 	}
-	if timeoutSec <= 0 {
-		timeoutSec = 60
-	}
-	cfg.timeout = time.Duration(timeoutSec * float64(time.Second))
+	return nil
+}
 
-	cfg.chunkSize = clampInt(cfg.chunkSize, 64)
-	if cfg.concurrency < 1 {
-		cfg.concurrency = 1
+func validateTimeout(seconds float64) error {
+	if math.IsNaN(seconds) {
+		return fmt.Errorf("--timeout must be finite")
 	}
-	if cfg.ingestEvery < 1 {
-		cfg.ingestEvery = 1
+	if math.IsInf(seconds, 0) {
+		return fmt.Errorf("--timeout must be finite")
 	}
-	if cfg.teiAPI != teiAPINative && cfg.teiAPI != teiAPIOpenAI {
-		return cfg, fmt.Errorf("--tei-api must be tei or openai, got %q", cfg.teiAPI)
-	}
+	return nil
+}
 
-	if cfg.provider == providerColab {
-		if cfg.classification != publicClassification {
-			return cfg, fmt.Errorf("--provider colab requires explicit --classification %s", publicClassification)
-		}
-		switch cfg.gpu {
-		case "L4", "T4", "A100":
-		default:
-			return cfg, fmt.Errorf("--gpu must be L4, T4, or A100, got %q", cfg.gpu)
-		}
-		cfg.maxCU = maxCU
-		if math.IsNaN(cfg.maxCU) || math.IsInf(cfg.maxCU, 0) || cfg.maxCU <= 0 {
-			return cfg, fmt.Errorf("--max-cu must be a positive finite number")
-		}
-		if cfg.minMisses < 0 {
-			return cfg, fmt.Errorf("--min-misses must be >= 0")
-		}
-		if math.IsNaN(colabTimeoutSec) || math.IsInf(colabTimeoutSec, 0) || colabTimeoutSec <= 0 {
-			return cfg, fmt.Errorf("--colab-timeout must be a positive finite number")
-		}
-		cfg.colabTimeout = time.Duration(colabTimeoutSec * float64(time.Second))
-		if cfg.colabBinary == "" || cfg.colabADCPath == "" || cfg.colabLockPath == "" {
-			return cfg, fmt.Errorf("--colab-binary, --colab-adc-path, and --colab-lock must not be empty")
-		}
-		if err := validateColabPaths(cfg); err != nil {
-			return cfg, err
-		}
-	} else if !cfg.dryRun && cfg.teiURL == "" {
-		return cfg, fmt.Errorf("--tei-url is required for --provider http unless --dry-run is set")
+func timeoutFromSeconds(seconds float64) time.Duration {
+	if seconds <= 0 {
+		return 60 * time.Second
 	}
+	return time.Duration(seconds * float64(time.Second))
+}
 
+func normalizeColabConfig(cfg config, raw flagConfig) (config, error) {
+	if cfg.classification != publicClassification {
+		return cfg, fmt.Errorf("--provider colab requires explicit --classification %s", publicClassification)
+	}
+	if !validColabGPU(cfg.gpu) {
+		return cfg, fmt.Errorf("--gpu must be L4, T4, A100, or auto, got %q", cfg.gpu)
+	}
+	if !positiveFinite(raw.maxCU) {
+		return cfg, fmt.Errorf("--max-cu must be a positive finite number")
+	}
+	cfg.maxCU = raw.maxCU
+	if cfg.minMisses < 0 {
+		return cfg, fmt.Errorf("--min-misses must be >= 0")
+	}
+	if !positiveFinite(raw.colabTimeoutSeconds) {
+		return cfg, fmt.Errorf("--colab-timeout must be a positive finite number")
+	}
+	cfg.colabTimeout = timeoutFromSeconds(raw.colabTimeoutSeconds)
+	if err := validateColabPaths(cfg); err != nil {
+		return cfg, err
+	}
+	return cfg, nil
+}
+
+func validColabGPU(gpu string) bool {
+	switch gpu {
+	case "L4", "T4", "A100", gpuAuto:
+		return true
+	default:
+		return false
+	}
+}
+
+func positiveFinite(value float64) bool {
+	if math.IsNaN(value) {
+		return false
+	}
+	if math.IsInf(value, 0) {
+		return false
+	}
+	return value > 0
+}
+
+func validateHTTPProvider(cfg config) error {
+	if cfg.dryRun {
+		return nil
+	}
+	if cfg.teiURL == "" {
+		return fmt.Errorf("--tei-url is required for --provider http unless --dry-run is set")
+	}
+	return nil
+}
+
+func applyAPIKeys(cfg config, getenv func(string) string) (config, error) {
 	cfg.fdAPIKey = strings.TrimSpace(getenv("FD_API_KEY"))
 	if cfg.fdAPIKey == "" {
 		return cfg, fmt.Errorf("FD_API_KEY environment variable is required")
@@ -226,22 +355,28 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 }
 
 func validateColabPaths(cfg config) error {
-	binInfo, err := os.Stat(cfg.colabBinary)
-	if err != nil {
+	if cfg.colabBinary == "" {
+		return fmt.Errorf("--colab-binary or FD_COLAB_BINARY is required for --provider colab")
+	}
+	if cfg.colabADCPath == "" {
+		return fmt.Errorf("--colab-adc-path or FD_COLAB_ADC_PATH is required for --provider colab")
+	}
+	if cfg.colabLockPath == "" {
+		return fmt.Errorf("--colab-lock must not be empty")
+	}
+	if _, err := exec.LookPath(cfg.colabBinary); err != nil {
 		return fmt.Errorf("colab binary %s: %w", cfg.colabBinary, err)
 	}
-	if binInfo.IsDir() {
-		return fmt.Errorf("colab binary %s is a directory", cfg.colabBinary)
-	}
-	if binInfo.Mode()&0o111 == 0 {
-		return fmt.Errorf("colab binary %s is not executable", cfg.colabBinary)
-	}
-	adcInfo, err := os.Stat(cfg.colabADCPath)
+	return validateADCFile(cfg.colabADCPath)
+}
+
+func validateADCFile(path string) error {
+	adcInfo, err := os.Stat(path)
 	if err != nil {
-		return fmt.Errorf("colab ADC path %s: %w", cfg.colabADCPath, err)
+		return fmt.Errorf("colab ADC path %s: %w", path, err)
 	}
 	if adcInfo.IsDir() {
-		return fmt.Errorf("colab ADC path %s is a directory", cfg.colabADCPath)
+		return fmt.Errorf("colab ADC path %s is a directory", path)
 	}
 	return nil
 }

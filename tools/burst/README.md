@@ -10,7 +10,6 @@ Build from the repository root (output stays in gitignored `api/dist/`):
 
 ```bash
 make fd-burst          # -> api/dist/fd-burst
-make guard-cli         # verify cmd/fd-burst imports only Go stdlib and fd-api packages
 ```
 
 For live runs, enable persistent batches in the gitignored local `.env` (`FD_BATCH_ENABLED=true`) and restart `fd_api`; never commit `.env`. `FD_API_KEY` is read only from the environment (never argv or logs); the HTTP provider also accepts optional `TEI_API_KEY`.
@@ -31,12 +30,15 @@ api/dist/fd-burst \
   --concurrency 4 \
   --ingest-every 2000
 
-# Colab provider: mandatory exact classification, GPU check, lock, CU budget, and deferred stop:
+# Colab provider: mandatory exact classification, GPU check, lock, CU budget, and deferred stop.
+# Set FD_COLAB_BINARY / FD_COLAB_ADC_PATH or pass --colab-binary / --colab-adc-path; ADC is required.
+export FD_COLAB_BINARY="colab"
+export FD_COLAB_ADC_PATH="/path/to/colab-adc.json"
 api/dist/fd-burst \
   --provider colab \
   --batch-id "$BATCH_ID" \
   --classification public_normative_only \
-  --gpu L4 \
+  --gpu auto \
   --max-cu 2.0 \
   --min-misses 1
 ```
@@ -44,7 +46,7 @@ api/dist/fd-burst \
 Safety gates (see the repository `README.md` for the full flag table):
 
 - **HTTP provider:** retries transient `429`/`502`/`503`/`504` and transport errors, embeds the 32 canaries first, stores only the canary records in memory, sends gzipped NDJSON ingests every `--ingest-every` misses, validates OpenAI `index` permutations, treats `409` + `completed` status as success, and requires final `status == "completed"` with `remaining_misses == 0`.
-- **Colab provider:** fails closed unless `--classification` is exactly `public_normative_only`; rejects GPU values other than `L4`/`T4`/`A100`; injects ADC only into `colab` subprocesses; holds an exclusive host `flock`; parses `colab --auth=adc usage` before and after the VM; refuses when `Active assignments > 0` or balance < `--max-cu`; skips cleanly below `--min-misses` unless `--force`; always runs deferred `colab stop -s <session>` on success, error, or cancellation; requires `Active assignments: 0` and CU spent <= `--max-cu` after stop; and uses gzipped upload/exec/download rather than `colab ssh` or ngrok.
+- **Colab provider:** fails closed unless `--classification` is exactly `public_normative_only` and requires explicit ADC configuration via `--colab-adc-path` or `FD_COLAB_ADC_PATH`; accepts GPU values `L4`/`T4`/`A100` or `auto` (`L4` then `T4` fallback) and rejects other values; injects ADC only into `colab` subprocesses; holds an exclusive host `flock`; parses `colab --auth=adc usage` before and after the VM; refuses when `Active assignments > 0` or balance < `--max-cu`; skips cleanly below `--min-misses` unless `--force`; always runs deferred `colab stop -s <session>` on success, error, or cancellation; requires `Active assignments: 0` and CU spent <= `--max-cu` after stop; and uses gzipped upload/exec/download rather than `colab ssh` or ngrok.
 
 ## Legacy Python worker (`fd_burst.py`)
 

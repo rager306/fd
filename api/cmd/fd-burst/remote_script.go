@@ -16,6 +16,10 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 import torch
 
+torch.backends.cuda.matmul.allow_tf32 = False
+torch.backends.cudnn.allow_tf32 = False
+torch.set_float32_matmul_precision("highest")
+
 try:
     from transformers import AutoConfig, AutoModel, AutoTokenizer
     from transformers.activations import ACT2FN
@@ -47,7 +51,7 @@ if state is None:
     hidden_act = "gelu_pytorch_tanh" if "gelu_pytorch_tanh" in ACT2FN else "gelu_new"
     config = AutoConfig.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
     config.hidden_act = hidden_act
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION, use_fast=True)
     model = AutoModel.from_pretrained(
         MODEL_ID,
         revision=MODEL_REVISION,
@@ -65,8 +69,7 @@ else:
 records = []
 with gzip.open(input_path, "rt", encoding="utf-8") as src:
     for line in src:
-        line = line.strip()
-        if line:
+        if line and not line.isspace():
             records.append(json.loads(line))
 if not records:
     raise SystemExit("empty FD_BURST_INPUT")

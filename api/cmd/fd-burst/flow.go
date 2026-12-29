@@ -12,107 +12,146 @@ type vectorProvider interface {
 	EmbedRecords(ctx context.Context, records []missRecord, chunkSize, concurrency int) ([]ingestRecord, error)
 }
 
+type providerRun struct {
+	ctx           context.Context
+	providerCtx   context.Context
+	cfg           config
+	client        *fdClient
+	spool         *spooledMisses
+	provider      vectorProvider
+	out           io.Writer
+	started       time.Time
+	canaries      []ingestRecord
+	lastSummary   *ingestSummary
+	totalIngested int
+}
+
+func (r *providerRun) run() error {
+	if len(r.spool.Canaries) == 0 {
+		return errors.New("misses stream returned zero golden canaries")
+	}
+	canaries, err := r.embedCanaries()
+	if err != nil {
+		return err
+	}
+	r.canaries = canaries
+	if err := r.ingestAll(); err != nil {
+		return err
+	}
+	if err := verifyCompleted(r.lastSummary); err != nil {
+		return err
+	}
+	return r.printCompleted()
+}
+
+func (r *providerRun) embedCanaries() ([]ingestRecord, error) {
+	canaryChunk := min(clampInt(r.cfg.chunkSize, 64), 32)
+	vectors, err := r.provider.EmbedRecords(r.providerCtx, r.spool.Canaries, canaryChunk, 1)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateProviderRecords(vectors, r.spool.Canaries); err != nil {
+		return nil, err
+	}
+	return vectors, nil
+}
+
+func (r *providerRun) ingestAll() error {
+	if r.spool.Misses == 0 {
+		return r.ingest(nil)
+	}
+	return forEachMissWindow(r.spool.Path, r.cfg.ingestEvery, r.ingestWindow)
+}
+
+func (r *providerRun) ingestWindow(window []missRecord) (bool, error) {
+	vectors, err := r.provider.EmbedRecords(r.providerCtx, window, r.cfg.chunkSize, r.cfg.concurrency)
+	if err != nil {
+		return false, err
+	}
+	if err := validateProviderRecords(vectors, window); err != nil {
+		return false, err
+	}
+	if err := r.ingest(vectors); err != nil {
+		return false, err
+	}
+	return r.completed(), nil
+}
+
+func (r *providerRun) ingest(misses []ingestRecord) error {
+	summary, err := r.client.postIngest(r.ctx, r.cfg.batchID, ingestPayload{
+		Canaries: r.canaries,
+		Misses:   misses,
+		UseGzip:  !r.cfg.noGzip,
+	})
+	if err != nil {
+		return err
+	}
+	r.lastSummary = summary
+	r.totalIngested += summary.VectorsIngested
+	return r.printProgress()
+}
+
+func (r *providerRun) completed() bool {
+	if r.lastSummary == nil {
+		return false
+	}
+	return r.lastSummary.Status == statusCompleted
+}
+
+func (r *providerRun) printProgress() error {
+	rate := textsPerSecond(r.totalIngested, r.started)
+	_, err := fmt.Fprintf(r.out,
+		"[fd-burst] progress=%d/%d rate=%.1f texts/s parity_min_cos=%.6f parity_max_l2_diff=%.6f remaining=%d status=%s\n",
+		r.totalIngested, r.spool.Misses, rate,
+		r.lastSummary.Parity.MinCosine, r.lastSummary.Parity.MaxL2Diff,
+		r.lastSummary.RemainingMisses, r.lastSummary.Status,
+	)
+	return err
+}
+
+func (r *providerRun) printCompleted() error {
+	rate := textsPerSecond(r.totalIngested, r.started)
+	_, err := fmt.Fprintf(r.out,
+		"[fd-burst] completed batch=%s status=%s output_file_id=%s min_cosine=%.6f max_l2_diff=%.6f texts/s=%.1f\n",
+		r.cfg.batchID, r.lastSummary.Status, r.lastSummary.OutputFileID,
+		r.lastSummary.Parity.MinCosine, r.lastSummary.Parity.MaxL2Diff, rate,
+	)
+	return err
+}
+
+func textsPerSecond(total int, started time.Time) float64 {
+	elapsed := time.Since(started).Seconds()
+	if elapsed <= 0 {
+		return 0
+	}
+	return float64(total) / elapsed
+}
+
 func validateProviderRecords(got []ingestRecord, want []missRecord) error {
 	if len(got) != len(want) {
 		return fmt.Errorf("provider returned %d records for %d inputs", len(got), len(want))
 	}
-	for i, rec := range got {
-		expected := want[i]
-		expectedType := expected.Type
-		if expectedType == "" {
-			expectedType = recordMiss
-		}
-		if rec.Type != expectedType {
-			return fmt.Errorf("provider record %d type=%q, want %q", i, rec.Type, expectedType)
-		}
-		if rec.Digest != expected.Digest {
-			return fmt.Errorf("provider record %d digest=%q, want %q", i, rec.Digest, expected.Digest)
-		}
-		if rec.Embedding == "" {
-			return fmt.Errorf("provider record %d missing embedding", i)
+	for i := range got {
+		if err := validateProviderRecord(got[i], want[i], i); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-//nolint:gocyclo // checkpoint flow keeps canary, window, completion, and progress handling in one audited path.
-func runProviderFlow(ctx, providerCtx context.Context, cfg config, client *fdClient, spool *spooledMisses, provider vectorProvider, out io.Writer, started time.Time) error {
-	if len(spool.Canaries) == 0 {
-		return errors.New("misses stream returned zero golden canaries")
+func validateProviderRecord(rec ingestRecord, want missRecord, index int) error {
+	expectedType := want.Type
+	if expectedType == "" {
+		expectedType = recordMiss
 	}
-	canaryChunk := min(clampInt(cfg.chunkSize, 64), 32)
-	canaryVecs, err := provider.EmbedRecords(providerCtx, spool.Canaries, canaryChunk, 1)
-	if err != nil {
-		return err
+	if rec.Type != expectedType {
+		return fmt.Errorf("provider record %d type=%q, want %q", index, rec.Type, expectedType)
 	}
-	if err := validateProviderRecords(canaryVecs, spool.Canaries); err != nil {
-		return err
+	if rec.Digest != want.Digest {
+		return fmt.Errorf("provider record %d digest=%q, want %q", index, rec.Digest, want.Digest)
 	}
-
-	var lastSummary *ingestSummary
-	totalIngested := 0
-	ingestChunk := func(missVecs []ingestRecord) error {
-		summary, err := postIngest(ctx, client, cfg.batchID, canaryVecs, missVecs, !cfg.noGzip)
-		if err != nil {
-			return err
-		}
-		lastSummary = summary
-		totalIngested += summary.VectorsIngested
-		elapsedSeconds := time.Since(started).Seconds()
-		rate := 0.0
-		if elapsedSeconds > 0 {
-			rate = float64(totalIngested) / elapsedSeconds
-		}
-		if _, err := fmt.Fprintf(out,
-			"[fd-burst] progress=%d/%d rate=%.1f texts/s parity_min_cos=%.6f parity_max_l2_diff=%.6f remaining=%d status=%s\n",
-			totalIngested, spool.Misses, rate,
-			summary.Parity.MinCosine, summary.Parity.MaxL2Diff,
-			summary.RemainingMisses, summary.Status,
-		); err != nil {
-			return err
-		}
-		return nil
-	}
-
-	if spool.Misses == 0 {
-		if err := ingestChunk(nil); err != nil {
-			return err
-		}
-	} else {
-		err = forEachMissWindow(spool.Path, cfg.ingestEvery, func(window []missRecord) (bool, error) {
-			missVecs, err := provider.EmbedRecords(providerCtx, window, cfg.chunkSize, cfg.concurrency)
-			if err != nil {
-				return false, err
-			}
-			if err := validateProviderRecords(missVecs, window); err != nil {
-				return false, err
-			}
-			if err := ingestChunk(missVecs); err != nil {
-				return false, err
-			}
-			if lastSummary != nil && lastSummary.Status == statusCompleted {
-				return true, nil
-			}
-			return false, nil
-		})
-		if err != nil {
-			return err
-		}
-	}
-	if err := verifyCompleted(lastSummary); err != nil {
-		return err
-	}
-	elapsed := time.Since(started)
-	rate := 0.0
-	if elapsed > 0 {
-		rate = float64(totalIngested) / elapsed.Seconds()
-	}
-	if _, err := fmt.Fprintf(out,
-		"[fd-burst] completed batch=%s status=%s output_file_id=%s min_cosine=%.6f max_l2_diff=%.6f texts/s=%.1f\n",
-		cfg.batchID, lastSummary.Status, lastSummary.OutputFileID,
-		lastSummary.Parity.MinCosine, lastSummary.Parity.MaxL2Diff, rate,
-	); err != nil {
-		return err
+	if rec.Embedding == "" {
+		return fmt.Errorf("provider record %d missing embedding", index)
 	}
 	return nil
 }
