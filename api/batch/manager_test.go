@@ -9,9 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
+	"net"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -254,6 +257,762 @@ func TestManagerValidationFailureCreatesFailedBatch(t *testing.T) {
 	if b.Status != StatusFailed || b.Errors == nil || len(b.Errors.Data) != 2 {
 		t.Fatalf("expected failed batch with 2 validation errors, got status=%s errors=%+v", b.Status, b.Errors)
 	}
+	if b.Errors.TotalErrors != 2 || b.Errors.Truncated {
+		t.Fatalf("expected total_errors=2 truncated=false, got total_errors=%d truncated=%v", b.Errors.TotalErrors, b.Errors.Truncated)
+	}
+	got, err := store.GetBatch(b.ID)
+	if err != nil {
+		t.Fatalf("GetBatch: %v", err)
+	}
+	if got.Errors == nil || got.Errors.TotalErrors != 2 || got.Errors.Truncated {
+		t.Fatalf("persisted batch expected total_errors=2 truncated=false, got %+v", got.Errors)
+	}
+}
+
+func TestManagerValidationFailureTruncationMetadata(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m"}, store, newDeterministicEmbedder(), nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	var bad strings.Builder
+	const totalInvalid = 55
+	for i := range totalInvalid {
+		fmt.Fprintf(&bad, `{"custom_id":"bad-%d","method":"POST","url":"/v1/embeddings","body":{"input":"x","dimensions":256}}`+"\n", i)
+	}
+	b := mustUploadAndCreate(t, mgr, "many-bad.jsonl", bad.String(), nil)
+	if b.Status != StatusFailed || b.Errors == nil {
+		t.Fatalf("expected failed batch with errors, got status=%s errors=%+v", b.Status, b.Errors)
+	}
+	if len(b.Errors.Data) != maxValidationErrors || b.Errors.TotalErrors != totalInvalid || !b.Errors.Truncated {
+		t.Fatalf("returned errors got len=%d total=%d truncated=%v, want len=%d total=%d truncated=true",
+			len(b.Errors.Data), b.Errors.TotalErrors, b.Errors.Truncated, maxValidationErrors, totalInvalid)
+	}
+	got, err := store.GetBatch(b.ID)
+	if err != nil {
+		t.Fatalf("GetBatch: %v", err)
+	}
+	if got.Errors == nil || len(got.Errors.Data) != maxValidationErrors || got.Errors.TotalErrors != totalInvalid || !got.Errors.Truncated {
+		t.Fatalf("persisted errors got %+v, want len=%d total=%d truncated=true", got.Errors, maxValidationErrors, totalInvalid)
+	}
+
+	parsed, emptyErrs, err := ParseInputFile(strings.NewReader(""), 10)
+	if err != nil {
+		t.Fatalf("ParseInputFile(empty): %v", err)
+	}
+	if len(emptyErrs) != 1 || parsed.ValidationErrorCount != 1 {
+		t.Fatalf("empty file got len=%d total=%d, want 1/1", len(emptyErrs), parsed.ValidationErrorCount)
+	}
+}
+
+func setManagerTestStorageQuota(store *Store, quota int64) {
+	store.mu.Lock()
+	store.maxStorageBytes = quota
+	store.mu.Unlock()
+}
+
+//nolint:gocyclo // sequential quota rejection scenario verifies validating batch discard and accounting paths.
+func TestManagerValidationFailureMetadataQuotaRejectionDiscardsValidatingBatch(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Unix(1_700_000_000, 0)
+	store, err := NewStoreWithQuota(dir, time.Hour, 1<<20)
+	if err != nil {
+		t.Fatalf("NewStoreWithQuota: %v", err)
+	}
+	store.now = func() time.Time { return now }
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m"}, store, newDeterministicEmbedder(), nil, nil, nil, nil, MetricsHooks{})
+	mgr.now = func() time.Time { return now }
+	defer func() { _ = mgr.Close() }()
+
+	content := `{"custom_id":"dup","method":"POST","url":"/v1/embeddings","body":{"input":"ok"}}` + "\n" +
+		`{"custom_id":"dup","method":"POST","url":"/v1/embeddings","body":{"input":"second"}}` + "\n" +
+		`{"custom_id":"bad-dim","method":"POST","url":"/v1/embeddings","body":{"input":"x","dimensions":256}}` + "\n"
+	uploaded, err := mgr.UploadFile("bad.jsonl", FilePurposeBatch, strings.NewReader(content))
+	if err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+	parsed, valErrs, err := ParseInputFile(strings.NewReader(content), mgr.cfg.MaxRequestsPerBatch)
+	if err != nil {
+		t.Fatalf("ParseInputFile: %v", err)
+	}
+	if len(valErrs) == 0 {
+		t.Fatal("expected validation errors for quota rejection fixture")
+	}
+	req := CreateBatchRequest{InputFileID: uploaded.ID, Endpoint: EndpointEmbeddings}
+	validatingTemplate, _, err := mgr.newBatchJob(req)
+	if err != nil {
+		t.Fatalf("newBatchJob validating template: %v", err)
+	}
+	validatingMeta := int64(len(mustBatchMetadataPayload(t, validatingTemplate)))
+	failedTemplate := cloneJob(validatingTemplate)
+	failedTemplate.Status = StatusFailed
+	failedTemplate.FailedAt = now.Unix()
+	failedTemplate.Errors = &ErrorList{
+		Object:      ObjectList,
+		Data:        valErrs,
+		TotalErrors: parsed.ValidationErrorCount,
+		Truncated:   parsed.ValidationErrorCount > len(valErrs),
+	}
+	failedMeta := int64(len(mustBatchMetadataPayload(t, failedTemplate)))
+	growth := failedMeta - validatingMeta
+	if growth <= 1 {
+		t.Fatalf("failed metadata growth = %d, want > 1", growth)
+	}
+	usedBefore := store.UsedStorageBytes()
+	if usedBefore != uploaded.Bytes {
+		t.Fatalf("UsedStorageBytes after upload = %d, want %d", usedBefore, uploaded.Bytes)
+	}
+	origQuota := store.MaxStorageBytes()
+	setManagerTestStorageQuota(store, usedBefore+validatingMeta+growth-1)
+
+	created, err := mgr.CreateBatch(context.Background(), req)
+	if !errors.Is(err, ErrStorageQuotaExceeded) {
+		t.Fatalf("CreateBatch over metadata-growth quota err = %v, want ErrStorageQuotaExceeded", err)
+	}
+	if created != nil {
+		t.Fatalf("CreateBatch returned batch %+v alongside error %v", created, err)
+	}
+	if batches := store.ListBatches(); len(batches) != 0 {
+		t.Fatalf("ListBatches after rejected validation failure = %+v, want empty", batches)
+	}
+	batchesDirEntries, err := os.ReadDir(store.batchesDir)
+	if err != nil {
+		t.Fatalf("ReadDir batchesDir: %v", err)
+	}
+	if len(batchesDirEntries) != 0 {
+		t.Fatalf("batchesDir entries after rejected validation failure = %v, want empty", batchesDirEntries)
+	}
+	if got := totalBatchMetadataFileBytes(t, store); got != 0 {
+		t.Fatalf("total batch metadata file bytes after rejection = %d, want 0", got)
+	}
+	if got := store.UsedStorageBytes(); got != uploaded.Bytes {
+		t.Fatalf("UsedStorageBytes after rejection = %d, want file bytes %d", got, uploaded.Bytes)
+	}
+
+	f, meta, err := store.OpenFile(uploaded.ID)
+	if err != nil {
+		t.Fatalf("OpenFile input after rejection: %v", err)
+	}
+	raw, readErr := io.ReadAll(f)
+	closeErr := f.Close()
+	if readErr != nil {
+		t.Fatalf("read input after rejection: %v", readErr)
+	}
+	if closeErr != nil {
+		t.Fatalf("close input after rejection: %v", closeErr)
+	}
+	if string(raw) != content || meta.Bytes != uploaded.Bytes {
+		t.Fatalf("input file after rejection: bytes=%d content=%q, want bytes=%d content=%q", meta.Bytes, raw, uploaded.Bytes, content)
+	}
+
+	// With sufficient quota, the same validation failure still persists a failed batch.
+	setManagerTestStorageQuota(store, origQuota)
+	created, err = mgr.CreateBatch(context.Background(), req)
+	if err != nil {
+		t.Fatalf("CreateBatch under restored quota: %v", err)
+	}
+	if created == nil || created.Status != StatusFailed || created.FailedAt != now.Unix() || created.Errors == nil {
+		t.Fatalf("created failed batch = %+v, want failed metadata", created)
+	}
+	if len(created.Errors.Data) != len(valErrs) || created.Errors.TotalErrors != parsed.ValidationErrorCount ||
+		created.Errors.Truncated != (parsed.ValidationErrorCount > len(valErrs)) {
+		t.Fatalf("created errors = %+v, want len=%d total=%d truncated=%v",
+			created.Errors, len(valErrs), parsed.ValidationErrorCount, parsed.ValidationErrorCount > len(valErrs))
+	}
+	if batches := store.ListBatches(); len(batches) != 1 || batches[0].ID != created.ID {
+		t.Fatalf("ListBatches after restored validation failure = %+v, want only %s", batches, created.ID)
+	}
+	if got := batchMetadataFileSize(t, store, created.ID); got != failedMeta {
+		t.Fatalf("persisted failed metadata bytes = %d, want %d", got, failedMeta)
+	}
+	if got := store.UsedStorageBytes(); got != uploaded.Bytes+failedMeta {
+		t.Fatalf("UsedStorageBytes after restored validation failure = %d, want file bytes + failed metadata = %d", got, uploaded.Bytes+failedMeta)
+	}
+	assertStoredPathExists(t, store.batchMetaPath(created.ID), "persisted failed batch metadata")
+}
+
+//nolint:gocyclo // sequential fail-batch persistence scenario exercises WAL preservation and accounting paths.
+func TestManagerFailBatchPreservesWALWhenStatePersistenceRejected(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Unix(1_700_000_000, 0)
+	store, err := NewStoreWithQuota(dir, time.Hour, 1<<20)
+	if err != nil {
+		t.Fatalf("NewStoreWithQuota: %v", err)
+	}
+	store.now = func() time.Time { return now }
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m"}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	mgr.now = func() time.Time { return now }
+	defer func() { _ = mgr.Close() }()
+
+	b := mustUploadAndCreate(t, mgr, "fail-quota.jsonl",
+		`{"custom_id":"r1","method":"POST","url":"/v1/embeddings","body":{"input":"fail-batch-quota"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionExternal})
+	if b.Status != StatusInProgress {
+		t.Fatalf("external batch status = %s, want %s", b.Status, StatusInProgress)
+	}
+	record := VectorCheckpoint{
+		Digest:    "fail-batch-wal-digest",
+		Embedding: embed.EncodeEmbedding(emb.vectorFor("fail-batch-wal"), embed.EncodingFormatBase64),
+	}
+	if err := store.AppendVectors(b.ID, []VectorCheckpoint{record}); err != nil {
+		t.Fatalf("AppendVectors: %v", err)
+	}
+	walPath := store.batchVectorsPath(b.ID)
+	walBefore, err := os.ReadFile(walPath) //nolint:gosec // G304: under t.TempDir
+	if err != nil {
+		t.Fatalf("read WAL before failBatch: %v", err)
+	}
+	walSizeBefore := int64(len(walBefore))
+	if size, err := store.VectorWALSize(b.ID); err != nil || size != walSizeBefore {
+		t.Fatalf("VectorWALSize before failBatch = %d (err=%v), want %d", size, err, walSizeBefore)
+	}
+	digestsBefore, err := store.LoadVectorDigests(b.ID)
+	if err != nil {
+		t.Fatalf("LoadVectorDigests before failBatch: %v", err)
+	}
+	if len(digestsBefore) != 1 {
+		t.Fatalf("WAL digests before failBatch = %d, want 1", len(digestsBefore))
+	}
+	if _, ok := digestsBefore[record.Digest]; !ok {
+		t.Fatalf("WAL digests before failBatch missing %q", record.Digest)
+	}
+	cur, err := store.GetBatch(b.ID)
+	if err != nil {
+		t.Fatalf("GetBatch before failBatch: %v", err)
+	}
+	metaPath := store.batchMetaPath(b.ID)
+	metaBefore, err := os.ReadFile(metaPath) //nolint:gosec // G304: under t.TempDir
+	if err != nil {
+		t.Fatalf("read batch metadata before failBatch: %v", err)
+	}
+	metaSizeBefore := int64(len(metaBefore))
+
+	const failCode = "backend_error"
+	const failMsg = "persistence rejected test failure"
+	target := cloneJob(cur)
+	target.Status = StatusFailed
+	target.FailedAt = now.Unix()
+	target.Errors = &ErrorList{
+		Object: ObjectList,
+		Data:   []ItemError{{Code: failCode, Message: failMsg}},
+	}
+	targetSize := int64(len(mustBatchMetadataPayload(t, target)))
+	delta := targetSize - metaSizeBefore
+	if delta <= 0 {
+		t.Fatalf("failed metadata growth = %d, want > 0", delta)
+	}
+	usedBefore := store.UsedStorageBytes()
+	origQuota := store.MaxStorageBytes()
+	setManagerTestStorageQuota(store, usedBefore+delta-1)
+
+	var logBuf bytes.Buffer
+	mgr.logger = slog.New(slog.NewTextHandler(&logBuf, nil)).With("component", "batch_manager")
+	mgr.failBatch(b.ID, failCode, failMsg)
+	if !strings.Contains(logBuf.String(), ErrStorageQuotaExceeded.Error()) {
+		t.Fatalf("failBatch quota rejection warning = %q, want %v", logBuf.String(), ErrStorageQuotaExceeded)
+	}
+
+	after, err := store.GetBatch(b.ID)
+	if err != nil {
+		t.Fatalf("GetBatch after rejected failBatch: %v", err)
+	}
+	if after.Status != StatusInProgress || after.FailedAt != 0 || after.Errors != nil {
+		t.Fatalf("batch mutated after rejected failBatch: status=%s failed_at=%d errors=%+v",
+			after.Status, after.FailedAt, after.Errors)
+	}
+	if got := store.UsedStorageBytes(); got != usedBefore {
+		t.Fatalf("UsedStorageBytes after rejected failBatch = %d, want %d", got, usedBefore)
+	}
+	metaAfter, err := os.ReadFile(metaPath) //nolint:gosec // G304: under t.TempDir
+	if err != nil {
+		t.Fatalf("read batch metadata after rejected failBatch: %v", err)
+	}
+	if !bytes.Equal(metaAfter, metaBefore) {
+		t.Fatalf("batch metadata changed after rejected failBatch: got %q, want %q", metaAfter, metaBefore)
+	}
+	walAfter, err := os.ReadFile(walPath) //nolint:gosec // G304: under t.TempDir
+	if err != nil {
+		t.Fatalf("read WAL after rejected failBatch: %v", err)
+	}
+	if !bytes.Equal(walAfter, walBefore) {
+		t.Fatalf("WAL changed after rejected failBatch: got %q, want %q", walAfter, walBefore)
+	}
+	if gotSize, err := store.VectorWALSize(b.ID); err != nil || gotSize != walSizeBefore {
+		t.Fatalf("VectorWALSize after rejected failBatch = %d (err=%v), want %d", gotSize, err, walSizeBefore)
+	}
+	digestsAfter, err := store.LoadVectorDigests(b.ID)
+	if err != nil {
+		t.Fatalf("LoadVectorDigests after rejected failBatch: %v", err)
+	}
+	if len(digestsAfter) != len(digestsBefore) {
+		t.Fatalf("WAL digest count after rejected failBatch = %d, want %d", len(digestsAfter), len(digestsBefore))
+	}
+	for digest := range digestsBefore {
+		if _, ok := digestsAfter[digest]; !ok {
+			t.Fatalf("WAL digest %q lost after rejected failBatch", digest)
+		}
+	}
+
+	setManagerTestStorageQuota(store, origQuota)
+	mgr.failBatch(b.ID, failCode, failMsg)
+
+	final, err := store.GetBatch(b.ID)
+	if err != nil {
+		t.Fatalf("GetBatch after retried failBatch: %v", err)
+	}
+	if final.Status != StatusFailed || final.FailedAt != now.Unix() || final.Errors == nil {
+		t.Fatalf("final failed batch = %+v, want status=failed failed_at=%d errors present", final, now.Unix())
+	}
+	if len(final.Errors.Data) != 1 || final.Errors.Data[0].Code != failCode || final.Errors.Data[0].Message != failMsg {
+		t.Fatalf("final batch errors = %+v, want code=%q message=%q", final.Errors, failCode, failMsg)
+	}
+	assertStoredPathAbsent(t, walPath, "vector WAL after failed batch persisted")
+	if size, err := store.VectorWALSize(b.ID); err != nil || size != 0 {
+		t.Fatalf("VectorWALSize after retried failBatch = %d (err=%v), want 0", size, err)
+	}
+	digestsFinal, err := store.LoadVectorDigests(b.ID)
+	if err != nil || len(digestsFinal) != 0 {
+		t.Fatalf("WAL digests after retried failBatch = %d (err=%v), want 0", len(digestsFinal), err)
+	}
+	if got := batchMetadataFileSize(t, store, b.ID); got != targetSize {
+		t.Fatalf("final failed metadata bytes = %d, want %d", got, targetSize)
+	}
+	if got, want := store.UsedStorageBytes(), usedBefore+targetSize-metaSizeBefore-walSizeBefore; got != want {
+		t.Fatalf("UsedStorageBytes after retried failBatch = %d, want %d (WAL bytes credited)", got, want)
+	}
+}
+
+//nolint:gocyclo // sequential cancellation persistence scenario exercises WAL preservation and accounting paths.
+func TestManagerFinalizeCancelledPreservesWALWhenStatePersistenceRejected(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Unix(1_700_000_000, 0)
+	store, err := NewStoreWithQuota(dir, time.Hour, 1<<20)
+	if err != nil {
+		t.Fatalf("NewStoreWithQuota: %v", err)
+	}
+	store.now = func() time.Time { return now }
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m"}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	mgr.now = func() time.Time { return now }
+	defer func() { _ = mgr.Close() }()
+
+	b := mustUploadAndCreate(t, mgr, "cancel-quota.jsonl",
+		`{"custom_id":"r1","method":"POST","url":"/v1/embeddings","body":{"input":"cancel-batch-quota"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionExternal})
+	if _, err := store.UpdateBatch(b.ID, func(cur *Job) error {
+		cur.Status = StatusCancelling
+		return nil
+	}); err != nil {
+		t.Fatalf("mark batch cancelling: %v", err)
+	}
+	record := VectorCheckpoint{
+		Digest:    "cancel-batch-wal-digest",
+		Embedding: embed.EncodeEmbedding(emb.vectorFor("cancel-batch-wal"), embed.EncodingFormatBase64),
+	}
+	if err := store.AppendVectors(b.ID, []VectorCheckpoint{record}); err != nil {
+		t.Fatalf("AppendVectors: %v", err)
+	}
+	walPath := store.batchVectorsPath(b.ID)
+	walBefore, err := os.ReadFile(walPath) //nolint:gosec // G304: under t.TempDir
+	if err != nil {
+		t.Fatalf("read WAL before finalizeCancelled: %v", err)
+	}
+	walSizeBefore := int64(len(walBefore))
+	if size, err := store.VectorWALSize(b.ID); err != nil || size != walSizeBefore {
+		t.Fatalf("VectorWALSize before finalizeCancelled = %d (err=%v), want %d", size, err, walSizeBefore)
+	}
+	digestsBefore, err := store.LoadVectorDigests(b.ID)
+	if err != nil {
+		t.Fatalf("LoadVectorDigests before finalizeCancelled: %v", err)
+	}
+	if len(digestsBefore) != 1 {
+		t.Fatalf("WAL digests before finalizeCancelled = %d, want 1", len(digestsBefore))
+	}
+	if _, ok := digestsBefore[record.Digest]; !ok {
+		t.Fatalf("WAL digests before finalizeCancelled missing %q", record.Digest)
+	}
+	cur, err := store.GetBatch(b.ID)
+	if err != nil {
+		t.Fatalf("GetBatch before finalizeCancelled: %v", err)
+	}
+	metaPath := store.batchMetaPath(b.ID)
+	metaBefore, err := os.ReadFile(metaPath) //nolint:gosec // G304: under t.TempDir
+	if err != nil {
+		t.Fatalf("read batch metadata before finalizeCancelled: %v", err)
+	}
+	metaSizeBefore := int64(len(metaBefore))
+
+	target := cloneJob(cur)
+	target.Status = StatusCancelled
+	target.CancelledAt = now.Unix()
+	targetSize := int64(len(mustBatchMetadataPayload(t, target)))
+	delta := targetSize - metaSizeBefore
+	if delta <= 0 {
+		t.Fatalf("cancelled metadata growth = %d, want > 0", delta)
+	}
+	usedBefore := store.UsedStorageBytes()
+	origQuota := store.MaxStorageBytes()
+	setManagerTestStorageQuota(store, usedBefore+delta-1)
+
+	var logBuf bytes.Buffer
+	mgr.logger = slog.New(slog.NewTextHandler(&logBuf, nil)).With("component", "batch_manager")
+	mgr.finalizeCancelled(b.ID)
+	if !strings.Contains(logBuf.String(), ErrStorageQuotaExceeded.Error()) {
+		t.Fatalf("finalizeCancelled quota rejection warning = %q, want %v", logBuf.String(), ErrStorageQuotaExceeded)
+	}
+
+	after, err := store.GetBatch(b.ID)
+	if err != nil {
+		t.Fatalf("GetBatch after rejected finalizeCancelled: %v", err)
+	}
+	if after.Status != StatusCancelling || after.CancelledAt != 0 {
+		t.Fatalf("batch mutated after rejected finalizeCancelled: status=%s cancelled_at=%d", after.Status, after.CancelledAt)
+	}
+	if got := store.UsedStorageBytes(); got != usedBefore {
+		t.Fatalf("UsedStorageBytes after rejected finalizeCancelled = %d, want %d", got, usedBefore)
+	}
+	metaAfter, err := os.ReadFile(metaPath) //nolint:gosec // G304: under t.TempDir
+	if err != nil {
+		t.Fatalf("read batch metadata after rejected finalizeCancelled: %v", err)
+	}
+	if !bytes.Equal(metaAfter, metaBefore) {
+		t.Fatalf("batch metadata changed after rejected finalizeCancelled: got %q, want %q", metaAfter, metaBefore)
+	}
+	walAfter, err := os.ReadFile(walPath) //nolint:gosec // G304: under t.TempDir
+	if err != nil {
+		t.Fatalf("read WAL after rejected finalizeCancelled: %v", err)
+	}
+	if !bytes.Equal(walAfter, walBefore) {
+		t.Fatalf("WAL changed after rejected finalizeCancelled: got %q, want %q", walAfter, walBefore)
+	}
+	if gotSize, err := store.VectorWALSize(b.ID); err != nil || gotSize != walSizeBefore {
+		t.Fatalf("VectorWALSize after rejected finalizeCancelled = %d (err=%v), want %d", gotSize, err, walSizeBefore)
+	}
+	digestsAfter, err := store.LoadVectorDigests(b.ID)
+	if err != nil {
+		t.Fatalf("LoadVectorDigests after rejected finalizeCancelled: %v", err)
+	}
+	if len(digestsAfter) != len(digestsBefore) {
+		t.Fatalf("WAL digest count after rejected finalizeCancelled = %d, want %d", len(digestsAfter), len(digestsBefore))
+	}
+	for digest := range digestsBefore {
+		if _, ok := digestsAfter[digest]; !ok {
+			t.Fatalf("WAL digest %q lost after rejected finalizeCancelled", digest)
+		}
+	}
+
+	setManagerTestStorageQuota(store, origQuota)
+	mgr.finalizeCancelled(b.ID)
+
+	final, err := store.GetBatch(b.ID)
+	if err != nil {
+		t.Fatalf("GetBatch after retried finalizeCancelled: %v", err)
+	}
+	if final.Status != StatusCancelled || final.CancelledAt != now.Unix() {
+		t.Fatalf("final cancelled batch = %+v, want status=cancelled cancelled_at=%d", final, now.Unix())
+	}
+	assertStoredPathAbsent(t, walPath, "vector WAL after cancelled batch persisted")
+	if size, err := store.VectorWALSize(b.ID); err != nil || size != 0 {
+		t.Fatalf("VectorWALSize after retried finalizeCancelled = %d (err=%v), want 0", size, err)
+	}
+	digestsFinal, err := store.LoadVectorDigests(b.ID)
+	if err != nil || len(digestsFinal) != 0 {
+		t.Fatalf("WAL digests after retried finalizeCancelled = %d (err=%v), want 0", len(digestsFinal), err)
+	}
+	if got := batchMetadataFileSize(t, store, b.ID); got != targetSize {
+		t.Fatalf("final cancelled metadata bytes = %d, want %d", got, targetSize)
+	}
+	if got, want := store.UsedStorageBytes(), usedBefore+targetSize-metaSizeBefore-walSizeBefore; got != want {
+		t.Fatalf("UsedStorageBytes after retried finalizeCancelled = %d, want %d (WAL bytes credited)", got, want)
+	}
+}
+
+//nolint:gocyclo // sequential worker-tick scenario verifies cancellation backoff and WAL accounting paths.
+func TestManagerProcessNextLocalBatchBacksOffWhenFinalizeCancelledRejected(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Unix(1_700_000_000, 0)
+	store, err := NewStoreWithQuota(dir, time.Hour, 1<<20)
+	if err != nil {
+		t.Fatalf("NewStoreWithQuota: %v", err)
+	}
+	store.now = func() time.Time { return now }
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m"}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	mgr.now = func() time.Time { return now }
+	defer func() { _ = mgr.Close() }()
+
+	b := mustUploadAndCreate(t, mgr, "cancel-backoff.jsonl",
+		`{"custom_id":"r1","method":"POST","url":"/v1/embeddings","body":{"input":"cancel-backoff"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionExternal})
+	if _, err := store.UpdateBatch(b.ID, func(cur *Job) error {
+		cur.Status = StatusCancelling
+		return nil
+	}); err != nil {
+		t.Fatalf("mark batch cancelling: %v", err)
+	}
+	record := VectorCheckpoint{
+		Digest:    "cancel-backoff-wal-digest",
+		Embedding: embed.EncodeEmbedding(emb.vectorFor("cancel-backoff-wal"), embed.EncodingFormatBase64),
+	}
+	if err := store.AppendVectors(b.ID, []VectorCheckpoint{record}); err != nil {
+		t.Fatalf("AppendVectors: %v", err)
+	}
+	walPath := store.batchVectorsPath(b.ID)
+	walBefore, err := os.ReadFile(walPath) //nolint:gosec // G304: under t.TempDir
+	if err != nil {
+		t.Fatalf("read WAL before rejected finalizeCancelled: %v", err)
+	}
+	walSizeBefore := int64(len(walBefore))
+	digestsBefore, err := store.LoadVectorDigests(b.ID)
+	if err != nil {
+		t.Fatalf("LoadVectorDigests before rejected finalizeCancelled: %v", err)
+	}
+	if len(digestsBefore) != 1 {
+		t.Fatalf("WAL digests before rejected finalizeCancelled = %d, want 1", len(digestsBefore))
+	}
+	if _, ok := digestsBefore[record.Digest]; !ok {
+		t.Fatalf("WAL digests before rejected finalizeCancelled missing %q", record.Digest)
+	}
+	cur, err := store.GetBatch(b.ID)
+	if err != nil {
+		t.Fatalf("GetBatch before rejected finalizeCancelled: %v", err)
+	}
+	metaPath := store.batchMetaPath(b.ID)
+	metaBefore, err := os.ReadFile(metaPath) //nolint:gosec // G304: under t.TempDir
+	if err != nil {
+		t.Fatalf("read batch metadata before rejected finalizeCancelled: %v", err)
+	}
+	metaSizeBefore := int64(len(metaBefore))
+	target := cloneJob(cur)
+	target.Status = StatusCancelled
+	target.CancelledAt = now.Unix()
+	targetSize := int64(len(mustBatchMetadataPayload(t, target)))
+	delta := targetSize - metaSizeBefore
+	if delta <= 0 {
+		t.Fatalf("cancelled metadata growth = %d, want > 0", delta)
+	}
+	usedBefore := store.UsedStorageBytes()
+	origQuota := store.MaxStorageBytes()
+	setManagerTestStorageQuota(store, usedBefore+delta-1)
+
+	if mgr.processNextLocalBatch() {
+		t.Fatal("processNextLocalBatch returned true after rejected finalizeCancelled, want false backoff")
+	}
+	after, err := store.GetBatch(b.ID)
+	if err != nil {
+		t.Fatalf("GetBatch after rejected finalizeCancelled: %v", err)
+	}
+	if after.Status != StatusCancelling || after.CancelledAt != 0 {
+		t.Fatalf("batch mutated after rejected finalizeCancelled: status=%s cancelled_at=%d", after.Status, after.CancelledAt)
+	}
+	if got := store.UsedStorageBytes(); got != usedBefore {
+		t.Fatalf("UsedStorageBytes after rejected finalizeCancelled = %d, want %d", got, usedBefore)
+	}
+	metaAfter, err := os.ReadFile(metaPath) //nolint:gosec // G304: under t.TempDir
+	if err != nil {
+		t.Fatalf("read batch metadata after rejected finalizeCancelled: %v", err)
+	}
+	if !bytes.Equal(metaAfter, metaBefore) {
+		t.Fatalf("batch metadata changed after rejected finalizeCancelled: got %q, want %q", metaAfter, metaBefore)
+	}
+	walAfter, err := os.ReadFile(walPath) //nolint:gosec // G304: under t.TempDir
+	if err != nil {
+		t.Fatalf("read WAL after rejected finalizeCancelled: %v", err)
+	}
+	if !bytes.Equal(walAfter, walBefore) {
+		t.Fatalf("WAL changed after rejected finalizeCancelled: got %q, want %q", walAfter, walBefore)
+	}
+	digestsAfter, err := store.LoadVectorDigests(b.ID)
+	if err != nil {
+		t.Fatalf("LoadVectorDigests after rejected finalizeCancelled: %v", err)
+	}
+	if len(digestsAfter) != len(digestsBefore) {
+		t.Fatalf("WAL digest count after rejected finalizeCancelled = %d, want %d", len(digestsAfter), len(digestsBefore))
+	}
+	for digest := range digestsBefore {
+		if _, ok := digestsAfter[digest]; !ok {
+			t.Fatalf("WAL digest %q lost after rejected finalizeCancelled", digest)
+		}
+	}
+	if size, err := store.VectorWALSize(b.ID); err != nil || size != walSizeBefore {
+		t.Fatalf("VectorWALSize after rejected finalizeCancelled = %d (err=%v), want %d", size, err, walSizeBefore)
+	}
+
+	setManagerTestStorageQuota(store, origQuota)
+	if !mgr.processNextLocalBatch() {
+		t.Fatal("processNextLocalBatch returned false after quota restore, want true")
+	}
+	final, err := store.GetBatch(b.ID)
+	if err != nil {
+		t.Fatalf("GetBatch after retried finalizeCancelled: %v", err)
+	}
+	if final.Status != StatusCancelled || final.CancelledAt != now.Unix() {
+		t.Fatalf("final cancelled batch = %+v, want status=cancelled cancelled_at=%d", final, now.Unix())
+	}
+	assertStoredPathAbsent(t, walPath, "vector WAL after cancelled batch persisted")
+	if size, err := store.VectorWALSize(b.ID); err != nil || size != 0 {
+		t.Fatalf("VectorWALSize after retried finalizeCancelled = %d (err=%v), want 0", size, err)
+	}
+	if digestsFinal, err := store.LoadVectorDigests(b.ID); err != nil || len(digestsFinal) != 0 {
+		t.Fatalf("WAL digests after retried finalizeCancelled = %d (err=%v), want 0", len(digestsFinal), err)
+	}
+	if got := batchMetadataFileSize(t, store, b.ID); got != targetSize {
+		t.Fatalf("final cancelled metadata bytes = %d, want %d", got, targetSize)
+	}
+	if got, want := store.UsedStorageBytes(), usedBefore+targetSize-metaSizeBefore-walSizeBefore; got != want {
+		t.Fatalf("UsedStorageBytes after retried finalizeCancelled = %d, want %d (WAL bytes credited)", got, want)
+	}
+}
+
+//nolint:gocyclo // sequential worker-tick scenario verifies input-failure backoff and WAL accounting paths.
+func TestManagerLocalWorkerBacksOffWhenFailBatchRejected(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Unix(1_700_000_000, 0)
+	store, err := NewStoreWithQuota(dir, time.Hour, 1<<20)
+	if err != nil {
+		t.Fatalf("NewStoreWithQuota: %v", err)
+	}
+	store.now = func() time.Time { return now }
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: true}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	mgr.now = func() time.Time { return now }
+	defer func() { _ = mgr.Close() }()
+
+	b := mustUploadAndCreate(t, mgr, "fail-backoff.jsonl",
+		`{"custom_id":"r1","method":"POST","url":"/v1/embeddings","body":{"input":"fail-backoff"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionLocal})
+	if b.Status != StatusInProgress {
+		t.Fatalf("local batch status = %s, want %s", b.Status, StatusInProgress)
+	}
+	record := VectorCheckpoint{
+		Digest:    "fail-backoff-wal-digest",
+		Embedding: embed.EncodeEmbedding(emb.vectorFor("fail-backoff-wal"), embed.EncodingFormatBase64),
+	}
+	if err := store.AppendVectors(b.ID, []VectorCheckpoint{record}); err != nil {
+		t.Fatalf("AppendVectors: %v", err)
+	}
+	walPath := store.batchVectorsPath(b.ID)
+	walBefore, err := os.ReadFile(walPath) //nolint:gosec // G304: under t.TempDir
+	if err != nil {
+		t.Fatalf("read WAL before rejected failBatch: %v", err)
+	}
+	walSizeBefore := int64(len(walBefore))
+	digestsBefore, err := store.LoadVectorDigests(b.ID)
+	if err != nil {
+		t.Fatalf("LoadVectorDigests before rejected failBatch: %v", err)
+	}
+	if len(digestsBefore) != 1 {
+		t.Fatalf("WAL digests before rejected failBatch = %d, want 1", len(digestsBefore))
+	}
+	if _, ok := digestsBefore[record.Digest]; !ok {
+		t.Fatalf("WAL digests before rejected failBatch missing %q", record.Digest)
+	}
+	contentPath := store.fileContentPath(b.InputFileID)
+	if err := os.Remove(contentPath); err != nil { //nolint:gosec // G304: test-controlled stored input under t.TempDir
+		t.Fatalf("remove input content path: %v", err)
+	}
+	_, parseErr := mgr.parseStoredInput(b.InputFileID)
+	if parseErr == nil {
+		t.Fatal("parseStoredInput succeeded after removing input content, want error")
+	}
+	cur, err := store.GetBatch(b.ID)
+	if err != nil {
+		t.Fatalf("GetBatch before rejected failBatch: %v", err)
+	}
+	metaPath := store.batchMetaPath(b.ID)
+	metaBefore, err := os.ReadFile(metaPath) //nolint:gosec // G304: under t.TempDir
+	if err != nil {
+		t.Fatalf("read batch metadata before rejected failBatch: %v", err)
+	}
+	metaSizeBefore := int64(len(metaBefore))
+	target := cloneJob(cur)
+	target.Status = StatusFailed
+	target.FailedAt = now.Unix()
+	target.Errors = &ErrorList{
+		Object: ObjectList,
+		Data:   []ItemError{{Code: "input_read_error", Message: parseErr.Error()}},
+	}
+	targetSize := int64(len(mustBatchMetadataPayload(t, target)))
+	delta := targetSize - metaSizeBefore
+	if delta <= 0 {
+		t.Fatalf("failed metadata growth = %d, want > 0", delta)
+	}
+	usedBefore := store.UsedStorageBytes()
+	origQuota := store.MaxStorageBytes()
+	setManagerTestStorageQuota(store, usedBefore+delta-1)
+
+	if mgr.processNextLocalBatch() {
+		t.Fatal("processNextLocalBatch returned true after rejected failBatch, want false backoff")
+	}
+	after, err := store.GetBatch(b.ID)
+	if err != nil {
+		t.Fatalf("GetBatch after rejected failBatch: %v", err)
+	}
+	if after.Status != StatusInProgress || after.FailedAt != 0 || after.Errors != nil {
+		t.Fatalf("batch mutated after rejected failBatch: status=%s failed_at=%d errors=%+v",
+			after.Status, after.FailedAt, after.Errors)
+	}
+	if got := store.UsedStorageBytes(); got != usedBefore {
+		t.Fatalf("UsedStorageBytes after rejected failBatch = %d, want %d", got, usedBefore)
+	}
+	metaAfter, err := os.ReadFile(metaPath) //nolint:gosec // G304: under t.TempDir
+	if err != nil {
+		t.Fatalf("read batch metadata after rejected failBatch: %v", err)
+	}
+	if !bytes.Equal(metaAfter, metaBefore) {
+		t.Fatalf("batch metadata changed after rejected failBatch: got %q, want %q", metaAfter, metaBefore)
+	}
+	walAfter, err := os.ReadFile(walPath) //nolint:gosec // G304: under t.TempDir
+	if err != nil {
+		t.Fatalf("read WAL after rejected failBatch: %v", err)
+	}
+	if !bytes.Equal(walAfter, walBefore) {
+		t.Fatalf("WAL changed after rejected failBatch: got %q, want %q", walAfter, walBefore)
+	}
+	digestsAfter, err := store.LoadVectorDigests(b.ID)
+	if err != nil {
+		t.Fatalf("LoadVectorDigests after rejected failBatch: %v", err)
+	}
+	if len(digestsAfter) != len(digestsBefore) {
+		t.Fatalf("WAL digest count after rejected failBatch = %d, want %d", len(digestsAfter), len(digestsBefore))
+	}
+	for digest := range digestsBefore {
+		if _, ok := digestsAfter[digest]; !ok {
+			t.Fatalf("WAL digest %q lost after rejected failBatch", digest)
+		}
+	}
+	if size, err := store.VectorWALSize(b.ID); err != nil || size != walSizeBefore {
+		t.Fatalf("VectorWALSize after rejected failBatch = %d (err=%v), want %d", size, err, walSizeBefore)
+	}
+
+	setManagerTestStorageQuota(store, origQuota)
+	if !mgr.processNextLocalBatch() {
+		t.Fatal("processNextLocalBatch returned false after quota restore, want true")
+	}
+	final, err := store.GetBatch(b.ID)
+	if err != nil {
+		t.Fatalf("GetBatch after retried failBatch: %v", err)
+	}
+	if final.Status != StatusFailed || final.FailedAt != now.Unix() || final.Errors == nil {
+		t.Fatalf("final failed batch = %+v, want status=failed failed_at=%d errors present", final, now.Unix())
+	}
+	if len(final.Errors.Data) != 1 || final.Errors.Data[0].Code != "input_read_error" || final.Errors.Data[0].Message != parseErr.Error() {
+		t.Fatalf("final batch errors = %+v, want code=input_read_error message=%q", final.Errors, parseErr.Error())
+	}
+	assertStoredPathAbsent(t, walPath, "vector WAL after failed batch persisted")
+	if size, err := store.VectorWALSize(b.ID); err != nil || size != 0 {
+		t.Fatalf("VectorWALSize after retried failBatch = %d (err=%v), want 0", size, err)
+	}
+	if digestsFinal, err := store.LoadVectorDigests(b.ID); err != nil || len(digestsFinal) != 0 {
+		t.Fatalf("WAL digests after retried failBatch = %d (err=%v), want 0", len(digestsFinal), err)
+	}
+	if got := batchMetadataFileSize(t, store, b.ID); got != targetSize {
+		t.Fatalf("final failed metadata bytes = %d, want %d", got, targetSize)
+	}
+	if got, want := store.UsedStorageBytes(), usedBefore+targetSize-metaSizeBefore-walSizeBefore; got != want {
+		t.Fatalf("UsedStorageBytes after retried failBatch = %d, want %d (WAL bytes credited)", got, want)
+	}
 }
 
 func TestManagerLocalWorkerYieldsAndResumesAcrossRestart(t *testing.T) {
@@ -441,11 +1200,10 @@ func assertChunkedValidIngestCompletes(t *testing.T, mgr *Manager, emb *determin
 	}
 }
 
-func TestManagerReadinessGateTransientRetryAndConcurrentIngestCancelRace(t *testing.T) {
+func TestManagerReadinessGateAndConcurrentIngestCancelRace(t *testing.T) {
 	dir := t.TempDir()
 	store := mustNewTestStore(t, dir, time.Now())
 	emb := newDeterministicEmbedder()
-	emb.failFirstN = 1 // first chunk call fails once; retry must recover
 
 	var ready atomic.Bool
 	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: true}, store, emb, nil, nil, func() int { return 4 }, nil, MetricsHooks{})
@@ -465,15 +1223,15 @@ func TestManagerReadinessGateTransientRetryAndConcurrentIngestCancelRace(t *test
 		t.Fatalf("expected ErrInvalidBatchFile for local mode when worker disabled, got %v", err)
 	}
 
-	b := mustUploadAndCreate(t, mgr, "retry.jsonl", `{"custom_id":"r1","method":"POST","url":"/v1/embeddings","body":{"input":"retry-text"}}`+"\n", nil)
+	b := mustUploadAndCreate(t, mgr, "ready.jsonl", `{"custom_id":"r1","method":"POST","url":"/v1/embeddings","body":{"input":"ready-text"}}`+"\n", nil)
 	time.Sleep(100 * time.Millisecond)
 	if emb.callCount() != 0 {
 		t.Fatalf("worker ran before ready=true (calls=%d)", emb.callCount())
 	}
 	ready.Store(true)
 	got := waitForBatchComplete(t, store, b.ID)
-	if got.OutputFileID == "" || emb.callCount() < 2 {
-		t.Fatalf("expected transient retry to complete batch, got=%+v calls=%d", got, emb.callCount())
+	if got.OutputFileID == "" || emb.callCount() != 1 {
+		t.Fatalf("expected batch to complete in a single embed call, got=%+v calls=%d", got, emb.callCount())
 	}
 
 	// Concurrent ingest + cancel race check (-race).
@@ -493,6 +1251,48 @@ func TestManagerReadinessGateTransientRetryAndConcurrentIngestCancelRace(t *test
 	finalJob, err := store.GetBatch(ext.ID)
 	if err != nil || !finalJob.Status.IsTerminal() {
 		t.Fatalf("expected terminal status after concurrent ingest/cancel, got err=%v job=%+v", err, finalJob)
+	}
+}
+
+func TestManagerLocalDrainDoesNotRetryFailedChunk(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	emb.failFirstN = 10 // fail every call
+
+	var chunkErrors atomic.Int32
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: true}, store, emb, nil, nil, func() int { return 4 }, nil, MetricsHooks{
+		OnChunk: func(runner, result string) {
+			if runner == RunnerLocal && result == metricResultError {
+				chunkErrors.Add(1)
+			}
+		},
+	})
+	defer func() { _ = mgr.Close() }()
+
+	b := mustUploadAndCreate(t, mgr, "fail-once.jsonl", `{"custom_id":"f1","method":"POST","url":"/v1/embeddings","body":{"input":"always-fail"}}`+"\n", nil)
+	parsed, err := mgr.parseStoredInput(b.InputFileID)
+	if err != nil {
+		t.Fatalf("parseStoredInput: %v", err)
+	}
+	if ok := mgr.drainMissingChunks(b.ID, parsed, map[string]struct{}{}); ok {
+		t.Fatal("expected drainMissingChunks to return false on permanent embedder failure")
+	}
+	if calls := emb.callCount(); calls != 1 {
+		t.Fatalf("Embed called %d times, want 1 (no outer retry)", calls)
+	}
+	if chunkErrors.Load() != 1 {
+		t.Fatalf("local error chunk metric count = %d, want 1", chunkErrors.Load())
+	}
+	got, err := store.GetBatch(b.ID)
+	if err != nil {
+		t.Fatalf("GetBatch: %v", err)
+	}
+	if got.Status != StatusFailed || got.Errors == nil || len(got.Errors.Data) != 1 || got.Errors.Data[0].Code != "backend_error" {
+		t.Fatalf("expected failed batch with backend_error, got status=%s errors=%+v", got.Status, got.Errors)
+	}
+	if got.Errors.TotalErrors != 0 || got.Errors.Truncated {
+		t.Fatalf("runtime failure must leave truncation metadata unset, got %+v", got.Errors)
 	}
 }
 
@@ -579,8 +1379,12 @@ func TestManagerIngestReplayWindows(t *testing.T) {
 				sizes = append(sizes, len(recs))
 				return nil
 			}
-			if err := mgr.replayIngestSpool(context.Background(), batchID, texts, spool, appendFn); err != nil {
+			appended, err := mgr.replayIngestSpool(context.Background(), batchID, texts, spool, appendFn)
+			if err != nil {
 				t.Fatalf("replayIngestSpool: %v", err)
+			}
+			if appended != total {
+				t.Fatalf("replayIngestSpool appended = %d, want %d", appended, total)
 			}
 			var want []int
 			for start := 0; start < total; start += ingestWindowSize {
@@ -624,8 +1428,9 @@ func TestManagerIngestReplayRollsBackFailedWindow(t *testing.T) {
 		}
 		return store.AppendVectors(id, recs)
 	}
-	if err := mgr.replayIngestSpool(context.Background(), batchID, texts, spool, appendFn); !errors.Is(err, boom) {
-		t.Fatalf("replay err = %v, want injected failure", err)
+	appended, err := mgr.replayIngestSpool(context.Background(), batchID, texts, spool, appendFn)
+	if !errors.Is(err, boom) || appended != 0 {
+		t.Fatalf("replay appended=%d err=%v, want 0 and injected failure", appended, err)
 	}
 	if calls != 2 {
 		t.Fatalf("append calls = %d, want 2 (third window must not be attempted)", calls)
@@ -1208,10 +2013,17 @@ func TestManagerIngestCrossChunkRetryDedupAndConflict(t *testing.T) {
 		t.Fatalf("VectorWALSize after chunk 1 = %d (err=%v)", walSize1, err)
 	}
 
-	// Retrying the identical chunk must succeed without appending duplicate WAL bytes.
+	// Retrying the identical chunk must succeed without appending duplicate WAL bytes
+	// or inflating ingested vector counts.
 	retrySummary, err := mgr.IngestVectors(context.Background(), b.ID, buildIngestPayload(emb, canaries, misses[:1], false))
 	if err != nil || retrySummary.Status != StatusInProgress {
 		t.Fatalf("retry chunk 1 err=%v summary=%+v", err, retrySummary)
+	}
+	if retrySummary.VectorsIngested != 0 {
+		t.Fatalf("retrySummary.VectorsIngested = %d, want 0", retrySummary.VectorsIngested)
+	}
+	if curJob, err := store.GetBatch(b.ID); err != nil || curJob.FDEstimate == nil || curJob.FDEstimate.IngestedVectors != 1 {
+		t.Fatalf("FDEstimate.IngestedVectors after retry = %+v (err=%v), want 1", curJob, err)
 	}
 	walSize2, err := store.VectorWALSize(b.ID)
 	if err != nil || walSize2 != walSize1 {
@@ -1311,9 +2123,9 @@ func TestIngestReplayCrossChunkConflictRollsBackEarlierWindow(t *testing.T) {
 		t.Fatalf("spool append conflict: %v", err)
 	}
 
-	err = mgr.replayIngestSpool(context.Background(), batchID, map[string]string{}, spool, store.AppendVectors)
-	if !errors.Is(err, ErrInvalidBatchFile) {
-		t.Fatalf("replay err = %v, want ErrInvalidBatchFile", err)
+	appended, err := mgr.replayIngestSpool(context.Background(), batchID, map[string]string{}, spool, store.AppendVectors)
+	if !errors.Is(err, ErrInvalidBatchFile) || appended != 0 {
+		t.Fatalf("replay appended=%d err=%v, want 0 and ErrInvalidBatchFile", appended, err)
 	}
 	if !strings.Contains(err.Error(), "conflicting duplicate embedding for digest") {
 		t.Fatalf("replay err = %v, want conflicting duplicate message", err)
@@ -1592,8 +2404,8 @@ func TestManagerIngestRetryUnderTightQuota(t *testing.T) {
 	fx.setRemainingQuota(fx.recEst + 128)
 
 	summary, err := fx.mgr.IngestVectors(context.Background(), fx.batchID, buildIngestPayload(fx.emb, fx.canaries, fx.misses[:1], false))
-	if err != nil || summary.Status != StatusInProgress || summary.RemainingMisses != 2 {
-		t.Fatalf("identical retry under tight quota err=%v summary=%+v", err, summary)
+	if err != nil || summary.Status != StatusInProgress || summary.RemainingMisses != 2 || summary.VectorsIngested != 0 {
+		t.Fatalf("identical retry under tight quota err=%v summary=%+v, want VectorsIngested=0", err, summary)
 	}
 	if gotSize, err := fx.store.VectorWALSize(fx.batchID); err != nil || gotSize != fx.walSizeAfterFirst {
 		t.Fatalf("WAL size after identical retry = %d (err=%v), want %d", gotSize, err, fx.walSizeAfterFirst)
@@ -1622,8 +2434,11 @@ func TestManagerIngestPartialRetryUnderDeltaQuota(t *testing.T) {
 	fx.setRemainingQuota(3*fx.recEst + 64)
 
 	summary, err := fx.mgr.IngestVectors(context.Background(), fx.batchID, buildIngestPayload(fx.emb, fx.canaries, fx.misses[:2], false))
-	if err != nil || summary.Status != StatusInProgress || summary.RemainingMisses != 1 {
-		t.Fatalf("partial retry under delta quota err=%v summary=%+v", err, summary)
+	if err != nil || summary.Status != StatusInProgress || summary.RemainingMisses != 1 || summary.VectorsIngested != 1 {
+		t.Fatalf("partial retry under delta quota err=%v summary=%+v, want VectorsIngested=1", err, summary)
+	}
+	if curJob, err := fx.store.GetBatch(fx.batchID); err != nil || curJob.FDEstimate == nil || curJob.FDEstimate.IngestedVectors != 2 {
+		t.Fatalf("FDEstimate.IngestedVectors after partial retry = %+v (err=%v), want 2", curJob, err)
 	}
 	digests, err := fx.store.LoadVectorDigests(fx.batchID)
 	if err != nil || len(digests) != 2 {
@@ -1683,7 +2498,7 @@ func assertCancelledReplayRollsBack(t *testing.T, total int) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	appendCalls := 0
-	err = mgr.replayIngestSpool(ctx, b.ID, parsed.UniqueTexts, spool, func(batchID string, records []VectorCheckpoint) error {
+	appended, err := mgr.replayIngestSpool(ctx, b.ID, parsed.UniqueTexts, spool, func(batchID string, records []VectorCheckpoint) error {
 		appendCalls++
 		if err := store.AppendVectors(batchID, records); err != nil {
 			return err
@@ -1691,8 +2506,8 @@ func assertCancelledReplayRollsBack(t *testing.T, total int) {
 		cancel()
 		return nil
 	})
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("replayIngestSpool err = %v, want context.Canceled", err)
+	if !errors.Is(err, context.Canceled) || appended != 0 {
+		t.Fatalf("replayIngestSpool appended=%d err=%v, want 0 and context.Canceled", appended, err)
 	}
 	if appendCalls != 1 {
 		t.Fatalf("appendCalls = %d, want 1 (replay must stop after cancellation)", appendCalls)
@@ -1830,4 +2645,800 @@ func TestIngestVectorsCancelsWhileWaitingForBatchLock(t *testing.T) {
 		t.Fatalf("IngestVectors err = %v, want context.DeadlineExceeded", err)
 	}
 	assertNoIngestSpoolFiles(t, store)
+}
+
+func batchLockMapState(mgr *Manager, batchID string) (mapLen, refs int, exists bool) {
+	mgr.batchLocksMu.Lock()
+	defer mgr.batchLocksMu.Unlock()
+	entry, ok := mgr.batchLocks[batchID]
+	if !ok {
+		return len(mgr.batchLocks), 0, false
+	}
+	return len(mgr.batchLocks), entry.refs, true
+}
+
+func assertBatchLockState(t *testing.T, mgr *Manager, batchID, label string, wantLen, wantRefs int, wantExists bool) {
+	t.Helper()
+	n, refs, exists := batchLockMapState(mgr, batchID)
+	if n != wantLen || refs != wantRefs || exists != wantExists {
+		t.Fatalf("%s: len=%d refs=%d exists=%v, want %d/%d/%v", label, n, refs, exists, wantLen, wantRefs, wantExists)
+	}
+}
+
+func waitForBatchLockRefs(mgr *Manager, batchID string, wantRefs int, timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if _, refs, _ := batchLockMapState(mgr, batchID); refs == wantRefs {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func assertLockBatchPreCanceledNoEntry(t *testing.T, mgr *Manager, batchID string) {
+	t.Helper()
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if _, err := mgr.lockBatch(canceledCtx, batchID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-canceled lockBatch err = %v, want context.Canceled", err)
+	}
+	assertBatchLockState(t, mgr, batchID, "pre-canceled lockBatch mutated map", 0, 0, false)
+}
+
+func assertLockBatchWaiterAndCancelPrune(t *testing.T, mgr *Manager, batchID string) {
+	t.Helper()
+	unlock1, err := mgr.lockBatch(context.Background(), batchID)
+	if err != nil {
+		t.Fatalf("lockBatch 1: %v", err)
+	}
+	assertBatchLockState(t, mgr, batchID, "while held", 1, 1, true)
+
+	// Start a waiter that will acquire after unlock1 releases.
+	waiterAcquired := make(chan func(), 1)
+	waiterErr := make(chan error, 1)
+	go func() {
+		u, err := mgr.lockBatch(context.Background(), batchID)
+		if err != nil {
+			waiterErr <- err
+			return
+		}
+		waiterAcquired <- u
+	}()
+
+	waitForBatchLockRefs(mgr, batchID, 2, time.Second)
+	assertBatchLockState(t, mgr, batchID, "with waiter", 1, 2, true)
+
+	// A canceled waiter must decrement refs without leaking or breaking the other waiter.
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancelWait()
+	if _, err := mgr.lockBatch(waitCtx, batchID); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("canceled waiter err = %v, want context.DeadlineExceeded", err)
+	}
+	assertBatchLockState(t, mgr, batchID, "after canceled waiter", 1, 2, true)
+
+	// Release holder; waiter must acquire and map must still have 1 entry.
+	unlock1()
+	var unlock2 func()
+	select {
+	case err := <-waiterErr:
+		t.Fatalf("waiter lockBatch: %v", err)
+	case unlock2 = <-waiterAcquired:
+	case <-time.After(time.Second):
+		t.Fatal("waiter did not acquire after holder released")
+	}
+	assertBatchLockState(t, mgr, batchID, "while waiter holds", 1, 1, true)
+
+	// Release last holder; entry must be pruned.
+	unlock2()
+	assertBatchLockState(t, mgr, batchID, "after final release", 0, 0, false)
+}
+
+func assertLockBatchRelockAfterPrune(t *testing.T, mgr *Manager, batchID string) {
+	t.Helper()
+	unlock3, err := mgr.lockBatch(context.Background(), batchID)
+	if err != nil {
+		t.Fatalf("re-lock after prune: %v", err)
+	}
+	assertBatchLockState(t, mgr, batchID, "while re-locked", 1, 1, true)
+	unlock3()
+	assertBatchLockState(t, mgr, batchID, "after re-lock release", 0, 0, false)
+}
+
+func TestLockBatchPrunesRefCountedEntries(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m"}, store, newDeterministicEmbedder(), nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	const batchID = "batch_lock_prune"
+	assertLockBatchPreCanceledNoEntry(t, mgr, batchID)
+	assertLockBatchWaiterAndCancelPrune(t, mgr, batchID)
+	assertLockBatchRelockAfterPrune(t, mgr, batchID)
+}
+
+func TestLockBatchMutualExclusionAndPruneUnderContention(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m"}, store, newDeterministicEmbedder(), nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	const batchID = "batch_lock_race"
+	var inCritical atomic.Int32
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ctx := context.Background()
+			var cancel context.CancelFunc
+			if i%4 == 0 {
+				ctx, cancel = context.WithTimeout(ctx, 5*time.Millisecond)
+				defer cancel()
+			}
+			unlock, err := mgr.lockBatch(ctx, batchID)
+			if err != nil {
+				return
+			}
+			if inCritical.Add(1) != 1 {
+				t.Errorf("mutual exclusion violated for batch %s", batchID)
+			}
+			time.Sleep(2 * time.Millisecond)
+			inCritical.Add(-1)
+			unlock()
+		}(i)
+	}
+	wg.Wait()
+
+	mgr.batchLocksMu.Lock()
+	n := len(mgr.batchLocks)
+	mgr.batchLocksMu.Unlock()
+	if n != 0 {
+		t.Fatalf("batchLocks retained %d entries after contention settled, want 0", n)
+	}
+}
+
+func assertNoBatchMaterializeFiles(t *testing.T, store *Store) {
+	t.Helper()
+	entries, err := os.ReadDir(store.filesDir)
+	if err != nil {
+		t.Fatalf("ReadDir files dir: %v", err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.Contains(name, "batch-out") || strings.Contains(name, "batch-err") || strings.Contains(name, "_output.jsonl") || strings.Contains(name, "_errors.jsonl") {
+			t.Fatalf("unexpected materialized/temp file left behind: %s", name)
+		}
+	}
+}
+
+func buildMultiWindowParsedBatch(t *testing.T, count int) *ParsedBatch {
+	t.Helper()
+	var buf strings.Builder
+	for i := range count {
+		fmt.Fprintf(&buf, `{"custom_id":"m%d","method":"POST","url":"/v1/embeddings","body":{"input":"mat-cancel-%d"}}`+"\n", i, i)
+	}
+	parsed, valErrs, err := ParseInputFile(strings.NewReader(buf.String()), count+1)
+	if err != nil || len(valErrs) > 0 {
+		t.Fatalf("ParseInputFile err=%v valErrs=%v", err, valErrs)
+	}
+	return parsed
+}
+
+func TestMaterializeOutputBatchedPreCanceled(t *testing.T) {
+	store := mustNewTestStore(t, t.TempDir(), time.Now())
+	parsed := buildMultiWindowParsedBatch(t, 3)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	resolveCalled := false
+	outFile, errFile, _, _, err := MaterializeOutputBatched(ctx, store, "batch_precancel", parsed, func([]string) map[string][]float32 {
+		resolveCalled = true
+		return nil
+	}, "m", time.Hour, true)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if resolveCalled || outFile != nil || errFile != nil {
+		t.Fatalf("unexpected side effects: resolveCalled=%v out=%v err=%v", resolveCalled, outFile, errFile)
+	}
+	assertNoBatchMaterializeFiles(t, store)
+}
+
+func TestMaterializeOutputBatchedMidWindowCancel(t *testing.T) {
+	store := mustNewTestStore(t, t.TempDir(), time.Now())
+	emb := newDeterministicEmbedder()
+	parsed := buildMultiWindowParsedBatch(t, defaultCacheLookupSize+10)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	windows := 0
+	resolveMany := func(digests []string) map[string][]float32 {
+		windows++
+		if windows == 2 {
+			cancel()
+			// Return empty map to prove ctx.Err() takes precedence over errMissingVector.
+			return map[string][]float32{}
+		}
+		res := make(map[string][]float32, len(digests))
+		for _, dig := range digests {
+			res[dig] = emb.vectorFor(parsed.UniqueTexts[dig])
+		}
+		return res
+	}
+	outFile, errFile, _, _, err := MaterializeOutputBatched(ctx, store, "batch_midcancel", parsed, resolveMany, "m", time.Hour, true)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled (not errMissingVector)", err)
+	}
+	if windows != 2 || outFile != nil || errFile != nil {
+		t.Fatalf("windows=%d out=%v err=%v, want 2/nil/nil", windows, outFile, errFile)
+	}
+	assertNoBatchMaterializeFiles(t, store)
+}
+
+type blockingValkeyServer struct {
+	addr        string
+	mgetEntered chan struct{}
+	release     chan struct{}
+	blockOnMGet atomic.Int32
+	mgetCalls   atomic.Int32
+	enteredOnce sync.Once
+	releaseOnce sync.Once
+}
+
+func startBlockingValkeyServer(t *testing.T, blockAtCall int32) *blockingValkeyServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen fake valkey: %v", err)
+	}
+	s := &blockingValkeyServer{
+		addr:        ln.Addr().String(),
+		mgetEntered: make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+	s.blockOnMGet.Store(blockAtCall)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go s.serveConn(conn)
+		}
+	}()
+	t.Cleanup(func() {
+		s.unblock()
+		_ = ln.Close()
+	})
+	return s
+}
+
+func (s *blockingValkeyServer) unblock() {
+	s.releaseOnce.Do(func() { close(s.release) })
+}
+
+func (s *blockingValkeyServer) serveConn(conn net.Conn) {
+	defer func() { _ = conn.Close() }()
+	br := bufio.NewReader(conn)
+	for {
+		args, err := readRESPArray(br)
+		if err != nil || len(args) == 0 {
+			return
+		}
+		if err := s.handleCommand(conn, args); err != nil {
+			return
+		}
+	}
+}
+
+func (s *blockingValkeyServer) handleCommand(conn net.Conn, args []string) error {
+	switch strings.ToUpper(args[0]) {
+	case "HELLO":
+		_, err := io.WriteString(conn, "-ERR unknown command 'HELLO'\r\n")
+		return err
+	case "PING":
+		_, err := io.WriteString(conn, "+PONG\r\n")
+		return err
+	case "MGET":
+		if s.mgetCalls.Add(1) == s.blockOnMGet.Load() {
+			s.enteredOnce.Do(func() { close(s.mgetEntered) })
+			<-s.release
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "*%d\r\n", len(args)-1)
+		for range len(args) - 1 {
+			b.WriteString("$-1\r\n")
+		}
+		_, err := io.WriteString(conn, b.String())
+		return err
+	default:
+		_, err := io.WriteString(conn, "+OK\r\n")
+		return err
+	}
+}
+
+func readRESPArray(br *bufio.Reader) ([]string, error) {
+	line, err := br.ReadString('\n')
+	if err != nil {
+		return nil, err
+	}
+	line = strings.TrimRight(line, "\r\n")
+	if !strings.HasPrefix(line, "*") {
+		return strings.Fields(line), nil
+	}
+	n, err := strconv.Atoi(line[1:])
+	if err != nil || n < 0 {
+		return nil, fmt.Errorf("invalid RESP array header %q", line)
+	}
+	args := make([]string, n)
+	for i := range n {
+		hdr, err := br.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+		hdr = strings.TrimRight(hdr, "\r\n")
+		if !strings.HasPrefix(hdr, "$") {
+			return nil, fmt.Errorf("invalid RESP bulk header %q", hdr)
+		}
+		sz, err := strconv.Atoi(hdr[1:])
+		if err != nil || sz < 0 {
+			return nil, fmt.Errorf("invalid RESP bulk len %q", hdr)
+		}
+		buf := make([]byte, sz+2)
+		if _, err := io.ReadFull(br, buf); err != nil {
+			return nil, err
+		}
+		args[i] = string(buf[:sz])
+	}
+	return args, nil
+}
+
+func newBlockingTieredCache(t *testing.T, addr string) *cache.TieredCache {
+	t.Helper()
+	local := cache.NewLocalCacheWithBudget(1000, 16<<20, time.Minute)
+	vc := cache.NewValkeyCache(addr, "test:", 2)
+	t.Cleanup(func() { _ = vc.Close() })
+	return cache.NewTieredCache(local, vc, time.Minute)
+}
+
+func seedBatchWALForAllParsed(t *testing.T, store *Store, emb *deterministicEmbedder, batchID string, parsed *ParsedBatch) int64 {
+	t.Helper()
+	recs := make([]VectorCheckpoint, len(parsed.UniqueOrder))
+	for i, dig := range parsed.UniqueOrder {
+		recs[i] = VectorCheckpoint{
+			Digest:    dig,
+			Embedding: embed.EncodeEmbedding(emb.vectorFor(parsed.UniqueTexts[dig]), embed.EncodingFormatBase64),
+		}
+	}
+	if err := store.AppendVectors(batchID, recs); err != nil {
+		t.Fatalf("AppendVectors: %v", err)
+	}
+	walSize, err := store.VectorWALSize(batchID)
+	if err != nil || walSize <= 0 {
+		t.Fatalf("VectorWALSize = %d (err=%v)", walSize, err)
+	}
+	return walSize
+}
+
+func TestManagerCloseDuringCompleteLazyPreservesWAL(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	// Keep MGET unblocked during CreateBatch setup; arm right before tryCompleteLocalBatch.
+	srv := startBlockingValkeyServer(t, 0)
+	tiered := newBlockingTieredCache(t, srv.addr)
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, tiered, nil, nil, nil, MetricsHooks{})
+
+	b := mustUploadAndCreate(t, mgr, "close-mat.jsonl",
+		`{"custom_id":"w0","method":"POST","url":"/v1/embeddings","body":{"input":"close-mat-0"}}`+"\n"+
+			`{"custom_id":"w1","method":"POST","url":"/v1/embeddings","body":{"input":"close-mat-1"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionExternal})
+	parsed, err := mgr.parseStoredInput(b.InputFileID)
+	if err != nil {
+		t.Fatalf("parseStoredInput: %v", err)
+	}
+	walSizeBefore := seedBatchWALForAllParsed(t, store, emb, b.ID, parsed)
+
+	srv.blockOnMGet.Store(srv.mgetCalls.Load() + 1)
+	type result struct{ done, retry bool }
+	resCh := make(chan result, 1)
+	go func() {
+		done, retry := mgr.tryCompleteLocalBatch(b, parsed)
+		resCh <- result{done: done, retry: retry}
+	}()
+
+	// Block until completeLazy -> MaterializeOutputBatched -> Valkey GetMany is active.
+	select {
+	case <-srv.mgetEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("completeLazy never entered MaterializeOutputBatched cache lookup")
+	}
+	assertBatchLockState(t, mgr, b.ID, "batch lock must be held during completeLazy", 1, 1, true)
+
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("Manager.Close: %v", err)
+	}
+	srv.unblock()
+
+	res := <-resCh
+	if !res.done || res.retry {
+		t.Fatalf("tryCompleteLocalBatch = (done=%v, retry=%v), want (true, false)", res.done, res.retry)
+	}
+	after, err := store.GetBatch(b.ID)
+	if err != nil || after.Status != StatusInProgress {
+		t.Fatalf("batch after shutdown cancel = %+v (err=%v), want StatusInProgress", after, err)
+	}
+	walSizeAfter, err := store.VectorWALSize(b.ID)
+	if err != nil || walSizeAfter != walSizeBefore {
+		t.Fatalf("VectorWALSize after = %d (err=%v), want unchanged %d", walSizeAfter, err, walSizeBefore)
+	}
+	assertNoBatchMaterializeFiles(t, store)
+}
+
+func TestFinalizeIngestProgressCancellationPreservesIngestedCount(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	// Keep MGET unblocked during setup; arm on the 2nd MGET after arming
+	// (#1 is loadKnownDigests, #2 is completeLazy -> MaterializeOutputBatched).
+	srv := startBlockingValkeyServer(t, 0)
+	tiered := newBlockingTieredCache(t, srv.addr)
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: false}, store, emb, tiered, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	b := mustUploadAndCreate(t, mgr, "fin-cancel.jsonl",
+		`{"custom_id":"f0","method":"POST","url":"/v1/embeddings","body":{"input":"fin-cancel-0"}}`+"\n"+
+			`{"custom_id":"f1","method":"POST","url":"/v1/embeddings","body":{"input":"fin-cancel-1"}}`+"\n",
+		&FDCreateOptions{ExecutionMode: ExecutionExternal})
+	canaries, misses := readExportedMisses(t, mgr, b.ID)
+	parsed, err := mgr.parseStoredInput(b.InputFileID)
+	if err != nil {
+		t.Fatalf("parseStoredInput: %v", err)
+	}
+	seedBatchWALForAllParsed(t, store, emb, b.ID, parsed)
+	if _, err := store.UpdateBatch(b.ID, func(cur *Job) error {
+		cur.FDEstimate.IngestedVectors = 1
+		return nil
+	}); err != nil {
+		t.Fatalf("seed IngestedVectors: %v", err)
+	}
+	cur, err := store.GetBatch(b.ID)
+	if err != nil {
+		t.Fatalf("GetBatch: %v", err)
+	}
+
+	srv.blockOnMGet.Store(srv.mgetCalls.Load() + 2)
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := mgr.finalizeIngestProgress(ctx, cur, parsed, ParityReport{Passed: true}, 1)
+		errCh <- err
+	}()
+
+	select {
+	case <-srv.mgetEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("finalizeIngestProgress never entered completeLazy materialization lookup")
+	}
+	cancel()
+	srv.unblock()
+
+	if err := <-errCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("finalizeIngestProgress err = %v, want context.Canceled", err)
+	}
+	mid, err := store.GetBatch(b.ID)
+	if err != nil || mid.Status != StatusInProgress || mid.FDEstimate.IngestedVectors != 2 {
+		t.Fatalf("batch after canceled finalize = %+v (err=%v), want in_progress with IngestedVectors=2", mid, err)
+	}
+	assertNoBatchMaterializeFiles(t, store)
+
+	// Retrying the same payload sees zero newly appended WAL records and completes
+	// with the exact persisted count (2, neither 1 nor 3).
+	retry, err := mgr.IngestVectors(context.Background(), b.ID, buildIngestPayload(emb, canaries, misses, false))
+	if err != nil || retry.Status != StatusCompleted || retry.VectorsIngested != 0 {
+		t.Fatalf("retry ingest err=%v summary=%+v, want completed with VectorsIngested=0", err, retry)
+	}
+	done, err := store.GetBatch(b.ID)
+	if err != nil || done.FDEstimate.IngestedVectors != 2 {
+		t.Fatalf("final IngestedVectors = %+v (err=%v), want 2", done, err)
+	}
+}
+
+func TestManagerCreateBatchTTLValidation(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Unix(1_700_000_000, 0))
+	mgr := NewManager(Config{
+		StorageDir:         dir,
+		ModelID:            "m",
+		Retention:          2 * time.Hour,
+		LocalWorkerEnabled: false,
+	}, store, newDeterministicEmbedder(), nil, nil, nil, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+	mgr.now = func() time.Time { return time.Unix(1_700_000_000, 0) }
+
+	input := `{"custom_id":"r1","method":"POST","url":"/v1/embeddings","body":{"input":"ttl-test"}}` + "\n"
+	f, err := mgr.UploadFile("ttl.jsonl", FilePurposeBatch, strings.NewReader(input))
+	if err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		opts    *FDCreateOptions
+		wantTTL int64
+	}{
+		{"omitted", nil, int64((2 * time.Hour).Seconds())},
+		{"zero", &FDCreateOptions{ExecutionMode: ExecutionExternal, OutputTTLSec: 0}, int64((2 * time.Hour).Seconds())},
+		{"explicit", &FDCreateOptions{ExecutionMode: ExecutionExternal, OutputTTLSec: 3600}, 3600},
+		{"boundary_30d", &FDCreateOptions{ExecutionMode: ExecutionExternal, OutputTTLSec: maxOutputTTLSeconds}, maxOutputTTLSeconds},
+	} {
+		job, err := mgr.CreateBatch(context.Background(), CreateBatchRequest{
+			InputFileID: f.ID,
+			Endpoint:    EndpointEmbeddings,
+			FDOptions:   tc.opts,
+		})
+		if err != nil {
+			t.Fatalf("%s: CreateBatch err=%v", tc.name, err)
+		}
+		if got := job.ExpiresAt - job.CreatedAt; got != tc.wantTTL {
+			t.Fatalf("%s: TTL=%d, want %d", tc.name, got, tc.wantTTL)
+		}
+	}
+
+	beforeCount := len(store.ListBatches())
+	for _, bad := range []int64{-1, maxOutputTTLSeconds + 1, math.MaxInt64} {
+		_, err := mgr.CreateBatch(context.Background(), CreateBatchRequest{
+			InputFileID: f.ID,
+			Endpoint:    EndpointEmbeddings,
+			FDOptions:   &FDCreateOptions{ExecutionMode: ExecutionExternal, OutputTTLSec: bad},
+		})
+		if !errors.Is(err, ErrInvalidBatchFile) {
+			t.Fatalf("output_ttl_seconds=%d: err=%v, want ErrInvalidBatchFile", bad, err)
+		}
+	}
+	if afterCount := len(store.ListBatches()); afterCount != beforeCount {
+		t.Fatalf("invalid TTL left batch records in store: got %d, want %d", afterCount, beforeCount)
+	}
+}
+
+type canaryTestEmbedder struct {
+	mu      sync.Mutex
+	calls   atomic.Int32
+	failErr error
+	bias    float32
+	entered chan struct{}
+	once    sync.Once
+	release chan struct{}
+}
+
+func (e *canaryTestEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	e.calls.Add(1)
+	if e.entered != nil {
+		e.once.Do(func() { close(e.entered) })
+	}
+	if e.release != nil {
+		select {
+		case <-e.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	e.mu.Lock()
+	failErr := e.failErr
+	bias := e.bias
+	e.mu.Unlock()
+	if failErr != nil {
+		return nil, failErr
+	}
+	out := make([][]float32, len(texts))
+	for i := range texts {
+		vec := make([]float32, CanonicalDim)
+		vec[0] = bias + float32(i)*0.001
+		out[i] = vec
+	}
+	return out, nil
+}
+
+type canaryResult struct {
+	ref map[string][]float32
+	err error
+}
+
+type doneProbeContext struct {
+	context.Context
+	done     chan struct{}
+	doneOnce sync.Once
+	called   chan struct{}
+	callOnce sync.Once
+	canceled atomic.Bool
+}
+
+func newDoneProbeContext() *doneProbeContext {
+	return &doneProbeContext{
+		Context: context.Background(),
+		done:    make(chan struct{}),
+		called:  make(chan struct{}),
+	}
+}
+
+func (c *doneProbeContext) Done() <-chan struct{} {
+	c.callOnce.Do(func() { close(c.called) })
+	return c.done
+}
+
+func (c *doneProbeContext) Err() error {
+	if c.canceled.Load() {
+		return context.Canceled
+	}
+	return nil
+}
+
+func (c *doneProbeContext) cancel() {
+	c.canceled.Store(true)
+	c.doneOnce.Do(func() { close(c.done) })
+}
+
+func waitSignal(t *testing.T, ch <-chan struct{}, label string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("%s timed out", label)
+	}
+}
+
+func waitResult(t *testing.T, ch <-chan canaryResult, label string) canaryResult {
+	t.Helper()
+	select {
+	case res := <-ch:
+		return res
+	case <-time.After(3 * time.Second):
+		t.Fatalf("%s timed out", label)
+		return canaryResult{}
+	}
+}
+
+func TestManagerCanaryReferenceCoalescesAndWaiterCancels(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := &canaryTestEmbedder{
+		bias:    1.0,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	mgr := NewManager(Config{
+		StorageDir: dir,
+		ModelID:    "model-a",
+	}, store, emb, nil, nil, func() int { return defaultLocalBurstCap }, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	leaderCh := make(chan canaryResult, 1)
+	go func() {
+		ref, err := mgr.getCanaryReference(context.Background())
+		leaderCh <- canaryResult{ref, err}
+	}()
+
+	waitSignal(t, emb.entered, "leader entering Embed")
+
+	waiterCtx := newDoneProbeContext()
+	waiterCh := make(chan canaryResult, 1)
+	go func() {
+		ref, err := mgr.getCanaryReference(waiterCtx)
+		waiterCh <- canaryResult{ref, err}
+	}()
+	waitSignal(t, waiterCtx.called, "coalescing waiter reaching select")
+
+	probeCtx := newDoneProbeContext()
+	cancelCh := make(chan canaryResult, 1)
+	go func() {
+		ref, err := mgr.getCanaryReference(probeCtx)
+		cancelCh <- canaryResult{ref, err}
+	}()
+	waitSignal(t, probeCtx.called, "canceled waiter reaching select")
+	probeCtx.cancel()
+	if res := waitResult(t, cancelCh, "canceled waiter"); !errors.Is(res.err, context.Canceled) {
+		t.Fatalf("canceled waiter err=%v, want context.Canceled", res.err)
+	}
+
+	close(emb.release)
+
+	leaderRes := waitResult(t, leaderCh, "leader")
+	waiterRes := waitResult(t, waiterCh, "waiter")
+	if leaderRes.err != nil || waiterRes.err != nil {
+		t.Fatalf("leaderErr=%v waiterErr=%v", leaderRes.err, waiterRes.err)
+	}
+	if emb.calls.Load() != 1 {
+		t.Fatalf("Embed calls=%d, want 1", emb.calls.Load())
+	}
+	sampleDigest := CanaryTexts()[0].Digest
+	if leaderRes.ref[sampleDigest][0] != waiterRes.ref[sampleDigest][0] {
+		t.Fatalf("mismatched coalesced refs: leader=%v waiter=%v", leaderRes.ref[sampleDigest][0], waiterRes.ref[sampleDigest][0])
+	}
+}
+
+func TestManagerCanaryReferenceCanceledByClose(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := &canaryTestEmbedder{
+		bias:    1.0,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	mgr := NewManager(Config{
+		StorageDir: dir,
+		ModelID:    "model-a",
+	}, store, emb, nil, nil, func() int { return defaultLocalBurstCap }, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	resCh := make(chan canaryResult, 1)
+	go func() {
+		ref, err := mgr.getCanaryReference(context.Background())
+		resCh <- canaryResult{ref, err}
+	}()
+
+	waitSignal(t, emb.entered, "Embed entry")
+
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("Close err=%v", err)
+	}
+	if res := waitResult(t, resCh, "canary call canceled by Close"); !errors.Is(res.err, context.Canceled) {
+		t.Fatalf("err=%v, want context.Canceled", res.err)
+	}
+	if mgr.cachedCanaryReference("model-a") != nil {
+		t.Fatal("canceled canary computation must not be cached")
+	}
+}
+
+func TestManagerCanaryReferenceRetriesFailureAndKeysByModel(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := &canaryTestEmbedder{
+		failErr: errors.New("transient tei error"),
+		bias:    1.0,
+	}
+	mgr := NewManager(Config{
+		StorageDir: dir,
+		ModelID:    "model-a",
+	}, store, emb, nil, nil, func() int { return defaultLocalBurstCap }, nil, MetricsHooks{})
+	defer func() { _ = mgr.Close() }()
+
+	if _, err := mgr.getCanaryReference(context.Background()); err == nil {
+		t.Fatal("expected first call to fail")
+	}
+	if mgr.cachedCanaryReference("model-a") != nil {
+		t.Fatal("failed computation must not be cached")
+	}
+
+	emb.mu.Lock()
+	emb.failErr = nil
+	emb.mu.Unlock()
+
+	refA1, err := mgr.getCanaryReference(context.Background())
+	if err != nil {
+		t.Fatalf("retry call failed: %v", err)
+	}
+	refA2, err := mgr.getCanaryReference(context.Background())
+	if err != nil {
+		t.Fatalf("cached call failed: %v", err)
+	}
+	if emb.calls.Load() != 2 {
+		t.Fatalf("Embed calls after retry+cache hit=%d, want 2", emb.calls.Load())
+	}
+
+	emb.mu.Lock()
+	emb.bias = 2.0
+	emb.mu.Unlock()
+	mgr.cfg.ModelID = "model-b"
+
+	refB, err := mgr.getCanaryReference(context.Background())
+	if err != nil {
+		t.Fatalf("model-b call failed: %v", err)
+	}
+	if emb.calls.Load() != 3 {
+		t.Fatalf("Embed calls after model change=%d, want 3", emb.calls.Load())
+	}
+	sampleDigest := CanaryTexts()[0].Digest
+	if refA1[sampleDigest][0] != refA2[sampleDigest][0] || refA1[sampleDigest][0] == refB[sampleDigest][0] {
+		t.Fatalf("unexpected canary refs: A1=%v A2=%v B=%v", refA1[sampleDigest][0], refA2[sampleDigest][0], refB[sampleDigest][0])
+	}
 }

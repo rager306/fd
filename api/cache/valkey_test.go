@@ -146,7 +146,7 @@ func TestValkeyCacheNamespaceIncludesConfiguredFields(t *testing.T) {
 func TestValkeyCacheOptionsFromEnvDefaults(t *testing.T) {
 	clearValkeyCacheEnv(t)
 
-	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50)
+	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "")
 	if err != nil {
 		t.Fatalf("options: %v", err)
 	}
@@ -159,13 +159,19 @@ func TestValkeyCacheOptionsFromEnvDefaults(t *testing.T) {
 	if opts.Namespace.CacheVersion != "v2" {
 		t.Fatalf("CacheVersion=%q, want v2", opts.Namespace.CacheVersion)
 	}
+	if opts.Namespace.ModelID != "" {
+		t.Fatalf("ModelID=%q, want empty", opts.Namespace.ModelID)
+	}
+	if got := opts.Namespace.String(); got != "v2" {
+		t.Fatalf("Namespace.String()=%q, want v2", got)
+	}
 }
 
 func TestValkeyCacheOptionsFromEnvTTL(t *testing.T) {
 	clearValkeyCacheEnv(t)
 	t.Setenv("VALKEY_CACHE_TTL", "168h")
 
-	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50)
+	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "")
 	if err != nil {
 		t.Fatalf("options: %v", err)
 	}
@@ -178,7 +184,7 @@ func TestValkeyCacheOptionsFromEnvNoExpire(t *testing.T) {
 	clearValkeyCacheEnv(t)
 	t.Setenv("VALKEY_CACHE_NO_EXPIRE", "true")
 
-	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50)
+	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "")
 	if err != nil {
 		t.Fatalf("options: %v", err)
 	}
@@ -201,7 +207,7 @@ func TestValkeyCacheOptionsFromEnvLegacyRedisFallbackAndPrecedence(t *testing.T)
 		t.Setenv("REDIS_CACHE_TTL", "48h")
 		t.Setenv("REDIS_CACHE_KEY_FASTPATH", "false")
 
-		opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50)
+		opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "")
 		if err != nil {
 			t.Fatalf("options: %v", err)
 		}
@@ -222,7 +228,7 @@ func TestValkeyCacheOptionsFromEnvLegacyRedisFallbackAndPrecedence(t *testing.T)
 		t.Setenv("REDIS_CACHE_KEY_FASTPATH", "false")
 		t.Setenv("VALKEY_CACHE_KEY_FASTPATH", "true")
 
-		opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50)
+		opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "")
 		if err != nil {
 			t.Fatalf("options: %v", err)
 		}
@@ -243,7 +249,7 @@ func TestValkeyCacheOptionsFromEnvRejectsTTLWithNoExpire(t *testing.T) {
 	t.Setenv("VALKEY_CACHE_NO_EXPIRE", "true")
 	t.Setenv("VALKEY_CACHE_TTL", "168h")
 
-	_, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50)
+	_, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "")
 	if err == nil {
 		t.Fatal("expected conflict error")
 	}
@@ -256,7 +262,7 @@ func TestValkeyCacheOptionsFromEnvRejectsInvalidTTL(t *testing.T) {
 	clearValkeyCacheEnv(t)
 	t.Setenv("VALKEY_CACHE_TTL", "not-a-duration")
 
-	_, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50)
+	_, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "")
 	if err == nil {
 		t.Fatal("expected invalid TTL error")
 	}
@@ -265,7 +271,7 @@ func TestValkeyCacheOptionsFromEnvRejectsInvalidTTL(t *testing.T) {
 func TestValkeyCacheKeyFastPathDefaultsOn(t *testing.T) {
 	clearValkeyCacheEnv(t)
 
-	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50)
+	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "")
 	if err != nil {
 		t.Fatalf("options: %v", err)
 	}
@@ -278,7 +284,7 @@ func TestValkeyCacheOptionsFromEnvKeyFastPathOff(t *testing.T) {
 	clearValkeyCacheEnv(t)
 	t.Setenv("VALKEY_CACHE_KEY_FASTPATH", "false")
 
-	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50)
+	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "")
 	if err != nil {
 		t.Fatalf("options: %v", err)
 	}
@@ -291,9 +297,23 @@ func TestValkeyCacheOptionsFromEnvKeyFastPathInvalid(t *testing.T) {
 	clearValkeyCacheEnv(t)
 	t.Setenv("VALKEY_CACHE_KEY_FASTPATH", "not-a-bool")
 
-	_, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50)
+	_, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "")
 	if err == nil {
 		t.Fatal("expected invalid key fastpath error")
+	}
+}
+
+func TestValkeyCacheOptionsFromEnvBooleanTokenParity(t *testing.T) {
+	clearValkeyCacheEnv(t)
+	t.Setenv("VALKEY_CACHE_NO_EXPIRE", " yes ")
+	t.Setenv("VALKEY_CACHE_KEY_FASTPATH", " on ")
+
+	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "")
+	if err != nil {
+		t.Fatalf("options: %v", err)
+	}
+	if !opts.NoExpire || !opts.KeyFastPath {
+		t.Fatalf("NoExpire=%v KeyFastPath=%v, want both true", opts.NoExpire, opts.KeyFastPath)
 	}
 }
 
@@ -326,7 +346,7 @@ func TestValkeyCacheOptionsFromEnvNamespace(t *testing.T) {
 	t.Setenv("EMBEDDING_TOKENIZER_VERSION", "tokenizer-sha")
 	t.Setenv("EMBEDDING_CHUNKING_VERSION", "chunk-v1")
 
-	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50)
+	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "")
 	if err != nil {
 		t.Fatalf("options: %v", err)
 	}
@@ -335,6 +355,83 @@ func TestValkeyCacheOptionsFromEnvNamespace(t *testing.T) {
 	}
 	if opts.Namespace.ModelID == "" || opts.Namespace.TokenizerVersion == "" || opts.Namespace.ChunkingVersion == "" {
 		t.Fatalf("namespace fields not populated: %+v", opts.Namespace)
+	}
+}
+
+func TestValkeyCacheOptionsFromEnvModelIDFallbackPopulatesNamespace(t *testing.T) {
+	clearValkeyCacheEnv(t)
+
+	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "deepvk/USER-bge-m3")
+	if err != nil {
+		t.Fatalf("options: %v", err)
+	}
+	if opts.Namespace.ModelID != "deepvk/USER-bge-m3" {
+		t.Fatalf("ModelID=%q, want %q", opts.Namespace.ModelID, "deepvk/USER-bge-m3")
+	}
+	ns := opts.Namespace.String()
+	if !strings.HasPrefix(ns, "v2:m") {
+		t.Fatalf("Namespace.String()=%q, want prefix v2:m", ns)
+	}
+	if strings.Contains(ns, "deepvk/USER-bge-m3") {
+		t.Fatalf("Namespace.String()=%q should hash model ID instead of embedding raw value", ns)
+	}
+	c, err := NewValkeyCacheWithOptions("127.0.0.1:0", opts)
+	if err != nil {
+		t.Fatalf("new cache: %v", err)
+	}
+	defer closeValkeyCache(t, c)
+	key := c.key("hello", 1024)
+	if !strings.HasPrefix(key, "embed:cache:v2:m") {
+		t.Fatalf("key=%q, want prefix embed:cache:v2:m", key)
+	}
+	if key == (&ValkeyCache{prefix: "embed:cache:", namespace: "v2", keyFastPath: true}).key("hello", 1024) {
+		t.Fatalf("fallback model ID should isolate key from legacy v2 namespace")
+	}
+}
+
+func TestValkeyCacheOptionsFromEnvModelIDFallbackTrimsWhitespace(t *testing.T) {
+	clearValkeyCacheEnv(t)
+
+	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "  deepvk/USER-bge-m3  ")
+	if err != nil {
+		t.Fatalf("options: %v", err)
+	}
+	if opts.Namespace.ModelID != "deepvk/USER-bge-m3" {
+		t.Fatalf("ModelID=%q, want trimmed %q", opts.Namespace.ModelID, "deepvk/USER-bge-m3")
+	}
+	wantNS := (&ValkeyCacheNamespace{CacheVersion: "v2", ModelID: "deepvk/USER-bge-m3"}).String()
+	if got := opts.Namespace.String(); got != wantNS {
+		t.Fatalf("Namespace.String()=%q, want %q", got, wantNS)
+	}
+}
+
+func TestValkeyCacheOptionsFromEnvModelIDExplicitEnvWins(t *testing.T) {
+	clearValkeyCacheEnv(t)
+	t.Setenv("EMBEDDING_MODEL_ID", "custom/override-model")
+
+	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "deepvk/USER-bge-m3")
+	if err != nil {
+		t.Fatalf("options: %v", err)
+	}
+	if opts.Namespace.ModelID != "custom/override-model" {
+		t.Fatalf("ModelID=%q, want %q", opts.Namespace.ModelID, "custom/override-model")
+	}
+	wantNS := (&ValkeyCacheNamespace{CacheVersion: "v2", ModelID: "custom/override-model"}).String()
+	if got := opts.Namespace.String(); got != wantNS {
+		t.Fatalf("Namespace.String()=%q, want %q", got, wantNS)
+	}
+}
+
+func TestValkeyCacheOptionsFromEnvModelIDWhitespaceEnvFallsBack(t *testing.T) {
+	clearValkeyCacheEnv(t)
+	t.Setenv("EMBEDDING_MODEL_ID", "   ")
+
+	opts, err := ValkeyCacheOptionsFromEnv("embed:cache:", 50, "  fallback-model  ")
+	if err != nil {
+		t.Fatalf("options: %v", err)
+	}
+	if opts.Namespace.ModelID != "fallback-model" {
+		t.Fatalf("ModelID=%q, want %q", opts.Namespace.ModelID, "fallback-model")
 	}
 }
 

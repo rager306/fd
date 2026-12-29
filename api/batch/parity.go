@@ -84,36 +84,60 @@ func DecodeBase64Vector(b64 string) ([]float32, error) {
 	return decodeVectorBytes(raw)
 }
 
-// decodeBase64VectorCanonical decodes an embedding once, validates dimensions
-// and finiteness, and returns the decoded vector plus the canonical base64
+// base64VectorScratch reuses the raw decoded bytes and canonical base64 buffer
+// across records in one ingest stream, so validation does not allocate a new
+// vector for every miss.
+type base64VectorScratch struct {
+	raw       []byte
+	canonical []byte
+}
+
+// decodeCanonical decodes an embedding, validates dimensions and finiteness,
+// and returns the decoded vector when wantVec is true plus the canonical base64
 // encoding of the raw little-endian bytes (no CR/LF and no non-zero trailing
 // pad bits) and the SHA-256 fingerprint of those raw bytes. Raw-byte
 // fingerprinting makes duplicate detection independent of the wire base64 form.
-func decodeBase64VectorCanonical(b64 string) (vec []float32, canonicalB64 string, fingerprint [sha256.Size]byte, err error) {
-	raw, err := base64.StdEncoding.DecodeString(b64)
+// The returned canonical slice is only valid until the next decodeCanonical.
+func (s *base64VectorScratch) decodeCanonical(b64 string, wantVec bool) (vec []float32, canonicalB64 []byte, fingerprint [sha256.Size]byte, err error) {
+	raw, err := base64.StdEncoding.AppendDecode(s.raw[:0], []byte(b64))
 	if err != nil {
-		return nil, "", fingerprint, fmt.Errorf("invalid base64 embedding: %w", err)
+		return nil, nil, fingerprint, fmt.Errorf("invalid base64 embedding: %w", err)
 	}
-	vec, err = decodeVectorBytes(raw)
-	if err != nil {
-		return nil, "", fingerprint, err
+	s.raw = raw
+	if wantVec {
+		vec, err = decodeVectorBytes(raw)
+		if err != nil {
+			return nil, nil, fingerprint, err
+		}
+	} else if err := validateVectorBytes(raw); err != nil {
+		return nil, nil, fingerprint, err
 	}
-	canonicalB64 = base64.StdEncoding.EncodeToString(raw)
+	canonicalB64 = base64.StdEncoding.AppendEncode(s.canonical[:0], raw)
+	s.canonical = canonicalB64
 	fingerprint = sha256.Sum256(raw)
 	return vec, canonicalB64, fingerprint, nil
 }
 
-func decodeVectorBytes(raw []byte) ([]float32, error) {
+func validateVectorBytes(raw []byte) error {
 	if len(raw) != CanonicalDim*4 {
-		return nil, fmt.Errorf("unexpected embedding byte length %d, want %d", len(raw), CanonicalDim*4)
+		return fmt.Errorf("unexpected embedding byte length %d, want %d", len(raw), CanonicalDim*4)
+	}
+	for i := range CanonicalDim {
+		bits := binary.LittleEndian.Uint32(raw[i*4 : i*4+4])
+		if bits&float32ExpMask == float32ExpMask {
+			return fmt.Errorf("non-finite float32 at index %d", i)
+		}
+	}
+	return nil
+}
+
+func decodeVectorBytes(raw []byte) ([]float32, error) {
+	if err := validateVectorBytes(raw); err != nil {
+		return nil, err
 	}
 	vec := make([]float32, CanonicalDim)
 	for i := range vec {
-		bits := binary.LittleEndian.Uint32(raw[i*4 : i*4+4])
-		if bits&float32ExpMask == float32ExpMask {
-			return nil, fmt.Errorf("non-finite float32 at index %d", i)
-		}
-		vec[i] = math.Float32frombits(bits)
+		vec[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4 : i*4+4]))
 	}
 	return vec, nil
 }

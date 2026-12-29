@@ -6,6 +6,7 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"hash/fnv"
 	"io"
@@ -474,4 +475,270 @@ func TestBatchHTTPStorageQuotaReturns413(t *testing.T) {
 	if w3.Code != http.StatusOK {
 		t.Fatalf("upload after delete = %d %s, want 200", w3.Code, w3.Body.String())
 	}
+}
+
+func postRawFile(r *gin.Engine, body []byte, contentEncoding string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/v1/files?filename=raw.jsonl&purpose=batch", bytes.NewReader(body))
+	if contentEncoding != "" {
+		req.Header.Set("Content-Encoding", contentEncoding)
+	}
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	return w
+}
+
+func gzipCompressBytes(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gzw := gzip.NewWriter(&buf)
+	if _, err := gzw.Write(data); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func makeGzipWithExtraField(extraLen uint16) []byte {
+	// RFC 1952 header with FLG_EXTRA (0x04) and XLEN bytes of extra header data.
+	header := []byte{0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0xff, byte(extraLen & 0xff), byte(extraLen >> 8)}
+	payload := make([]byte, len(header)+int(extraLen))
+	copy(payload, header)
+	return payload
+}
+
+func TestBatchHTTPRawUploadSizeAndGzipLimits(t *testing.T) {
+	const maxBytes = int64(1024)
+	r := newTestBatchRouter(t, false, maxBytes)
+
+	// Exact MaxFileBytes non-gzip raw file is accepted.
+	exactW := postRawFile(r, bytes.Repeat([]byte("a"), int(maxBytes)), "")
+	if exactW.Code != http.StatusOK {
+		t.Fatalf("exact raw upload = %d %s, want 200", exactW.Code, exactW.Body.String())
+	}
+
+	// Non-gzip raw file over MaxFileBytes returns 413.
+	overW := postRawFile(r, bytes.Repeat([]byte("a"), int(maxBytes)+1), "")
+	if overW.Code != http.StatusRequestEntityTooLarge || !strings.Contains(overW.Body.String(), CodePayloadTooLarge) {
+		t.Fatalf("oversize raw upload = %d %s, want 413 payload_too_large", overW.Code, overW.Body.String())
+	}
+
+	// Small valid gzip is accepted.
+	smallGz := gzipCompressBytes(t, []byte(`{"custom_id":"s1","method":"POST","url":"/v1/embeddings","body":{"input":"ok"}}`+"\n"))
+	smallW := postRawFile(r, smallGz, "gzip")
+	if smallW.Code != http.StatusOK {
+		t.Fatalf("small gzip upload = %d %s, want 200", smallW.Code, smallW.Body.String())
+	}
+
+	// Corrupt gzip still returns 400 invalid_json.
+	corruptW := postRawFile(r, []byte{0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00}, "gzip")
+	if corruptW.Code != http.StatusBadRequest || !strings.Contains(corruptW.Body.String(), CodeInvalidJSON) {
+		t.Fatalf("corrupt gzip upload = %d %s, want 400 invalid_json", corruptW.Code, corruptW.Body.String())
+	}
+}
+
+func TestBatchHTTPRawGzipIncompressibleAndPreGzipCap(t *testing.T) {
+	const maxBytes = int64(1024)
+	r := newTestBatchRouter(t, false, maxBytes)
+
+	// Incompressible payload of exact MaxFileBytes expands beyond MaxFileBytes once gzip-framed.
+	raw := make([]byte, maxBytes)
+	if _, err := rand.Read(raw); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	incompGz := gzipCompressBytes(t, raw)
+	if int64(len(incompGz)) <= maxBytes {
+		t.Fatalf("expected compressed incompressible payload > %d bytes, got %d", maxBytes, len(incompGz))
+	}
+	incompW := postRawFile(r, incompGz, "gzip")
+	if incompW.Code != http.StatusOK {
+		t.Fatalf("incompressible gzip upload = %d %s, want 200", incompW.Code, incompW.Body.String())
+	}
+
+	// Multi-member gzip stream that decompresses to 1 byte (<= MaxFileBytes)
+	// but exceeds the pre-gzip cap must return 413 payload_too_large.
+	oneByteGz := gzipCompressBytes(t, []byte("x"))
+	emptyGz := gzipCompressBytes(t, nil)
+	rawCap := maxBytes + multipartOverheadBytes
+	repeats := int(rawCap)/len(emptyGz) + 2
+	padded := make([]byte, 0, len(oneByteGz)+repeats*len(emptyGz))
+	padded = append(padded, oneByteGz...)
+	for range repeats {
+		padded = append(padded, emptyGz...)
+	}
+	capW := postRawFile(r, padded, "gzip")
+	if capW.Code != http.StatusRequestEntityTooLarge || !strings.Contains(capW.Body.String(), CodePayloadTooLarge) {
+		t.Fatalf("pre-gzip cap exceeded = %d %s, want 413 payload_too_large", capW.Code, capW.Body.String())
+	}
+}
+
+func TestBatchHTTPIngestGzipHeaderExceedsCapReturns413(t *testing.T) {
+	const maxBytes = int64(1024)
+	r := newTestBatchRouter(t, false, maxBytes)
+
+	upW := uploadMultipartJSONL(t, r, "ok.jsonl", "batch", `{"custom_id":"g1","method":"POST","url":"/v1/embeddings","body":{"input":"cap"}}`+"\n")
+	if upW.Code != http.StatusOK {
+		t.Fatalf("upload status = %d %s", upW.Code, upW.Body.String())
+	}
+	var f batch.FileObject
+	if err := json.Unmarshal(upW.Body.Bytes(), &f); err != nil {
+		t.Fatalf("unmarshal file: %v", err)
+	}
+	crW := httptest.NewRecorder()
+	r.ServeHTTP(crW, httptest.NewRequest(http.MethodPost, "/v1/batches", strings.NewReader(`{"input_file_id":"`+f.ID+`","endpoint":"/v1/embeddings","fd_options":{"execution_mode":"external"}}`)))
+	if crW.Code != http.StatusOK {
+		t.Fatalf("create batch status = %d %s", crW.Code, crW.Body.String())
+	}
+	var job batch.Job
+	if err := json.Unmarshal(crW.Body.Bytes(), &job); err != nil {
+		t.Fatalf("unmarshal job: %v", err)
+	}
+
+	// 12-byte header + 65535-byte FEXTRA exceeds the 64 KiB (65536-byte) ingest cap.
+	oversizedHeader := makeGzipWithExtraField(65535)
+	req := httptest.NewRequest(http.MethodPost, "/v1/batches/"+job.ID+"/ingest", bytes.NewReader(oversizedHeader))
+	req.Header.Set("Content-Encoding", "gzip")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusRequestEntityTooLarge || !strings.Contains(w.Body.String(), CodePayloadTooLarge) {
+		t.Fatalf("oversized gzip ingest header = %d %s, want 413 payload_too_large", w.Code, w.Body.String())
+	}
+}
+
+func TestWriteGunzipErrorClassification(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	w413 := httptest.NewRecorder()
+	c413, _ := gin.CreateTestContext(w413)
+	writeGunzipError(c413, "file", &http.MaxBytesError{Limit: 123})
+	if w413.Code != http.StatusRequestEntityTooLarge || !strings.Contains(w413.Body.String(), CodePayloadTooLarge) {
+		t.Fatalf("MaxBytesError = %d %s, want 413 payload_too_large", w413.Code, w413.Body.String())
+	}
+
+	w400 := httptest.NewRecorder()
+	c400, _ := gin.CreateTestContext(w400)
+	writeGunzipError(c400, "file", gzip.ErrHeader)
+	if w400.Code != http.StatusBadRequest || !strings.Contains(w400.Body.String(), CodeInvalidJSON) {
+		t.Fatalf("ErrHeader = %d %s, want 400 invalid_json", w400.Code, w400.Body.String())
+	}
+}
+
+func assertListBatchesValid(t *testing.T, r *gin.Engine, target string, wantLimit, wantCount int, wantHasMore bool) {
+	t.Helper()
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, target, http.NoBody))
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d %s, want 200", target, w.Code, w.Body.String())
+	}
+	var resp struct {
+		Object  string      `json:"object"`
+		Data    []batch.Job `json:"data"`
+		Limit   int         `json:"limit"`
+		HasMore bool        `json:"has_more"`
+		FirstID string      `json:"first_id"`
+		LastID  string      `json:"last_id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("GET %s invalid JSON: %v", target, err)
+	}
+	if resp.Limit != wantLimit || len(resp.Data) != wantCount || resp.HasMore != wantHasMore {
+		t.Fatalf("GET %s got limit=%d len=%d has_more=%v, want limit=%d len=%d has_more=%v",
+			target, resp.Limit, len(resp.Data), resp.HasMore, wantLimit, wantCount, wantHasMore)
+	}
+	if wantCount > 0 && (resp.FirstID != resp.Data[0].ID || resp.LastID != resp.Data[len(resp.Data)-1].ID) {
+		t.Fatalf("GET %s bad cursors first=%q last=%q", target, resp.FirstID, resp.LastID)
+	}
+}
+
+func TestBatchHTTPListBatchesLimitValidation(t *testing.T) {
+	r := newTestBatchRouter(t, false, 1<<20)
+	for _, name := range []string{"b1.jsonl", "b2.jsonl"} {
+		upW := uploadMultipartJSONL(t, r, name, "batch", `{"custom_id":"c1","method":"POST","url":"/v1/embeddings","body":{"input":"`+name+`"}}`+"\n")
+		var f batch.FileObject
+		if err := json.Unmarshal(upW.Body.Bytes(), &f); err != nil {
+			t.Fatalf("unmarshal file: %v", err)
+		}
+		crW := httptest.NewRecorder()
+		r.ServeHTTP(crW, httptest.NewRequest(http.MethodPost, "/v1/batches", strings.NewReader(`{"input_file_id":"`+f.ID+`","endpoint":"/v1/embeddings","fd_options":{"execution_mode":"external"}}`)))
+		if crW.Code != http.StatusOK {
+			t.Fatalf("create batch %s = %d %s", name, crW.Code, crW.Body.String())
+		}
+	}
+
+	assertListBatchesValid(t, r, "/v1/batches", defaultListLimit, 2, false)
+	assertListBatchesValid(t, r, "/v1/batches?limit=1", 1, 1, true)
+	assertListBatchesValid(t, r, "/v1/batches?limit=100", maxListLimit, 2, false)
+
+	for _, bad := range []string{"", "0", "-1", "abc", "101", "1.5"} {
+		target := "/v1/batches?limit=" + bad
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, target, http.NoBody))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s = %d %s, want 400", target, w.Code, w.Body.String())
+		}
+		var env struct {
+			Error struct {
+				Code  string `json:"code"`
+				Param string `json:"param"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+			t.Fatalf("GET %s invalid error JSON: %v", target, err)
+		}
+		if env.Error.Code != CodeInvalidJSON || env.Error.Param != "limit" {
+			t.Fatalf("GET %s error=%+v, want code=%s param=limit", target, env.Error, CodeInvalidJSON)
+		}
+	}
+}
+
+func TestBatchHTTPInvalidOutputTTLReturns400(t *testing.T) {
+	r := newTestBatchRouter(t, false, 1<<20)
+	upW := uploadMultipartJSONL(t, r, "ttl.jsonl", "batch", `{"custom_id":"c1","method":"POST","url":"/v1/embeddings","body":{"input":"hello"}}`+"\n")
+	if upW.Code != http.StatusOK {
+		t.Fatalf("upload status = %d %s", upW.Code, upW.Body.String())
+	}
+	var f batch.FileObject
+	if err := json.Unmarshal(upW.Body.Bytes(), &f); err != nil {
+		t.Fatalf("unmarshal file: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		ttl  int64
+	}{
+		{"negative", -1},
+		{"above_30d", 2592001},
+		{"max_int64", math.MaxInt64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, err := json.Marshal(batch.CreateBatchRequest{
+				InputFileID: f.ID,
+				Endpoint:    batch.EndpointEmbeddings,
+				FDOptions: &batch.FDCreateOptions{
+					ExecutionMode: batch.ExecutionExternal,
+					OutputTTLSec:  tc.ttl,
+				},
+			})
+			if err != nil {
+				t.Fatalf("marshal request: %v", err)
+			}
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/batches", bytes.NewReader(payload))
+			req.Header.Set("Content-Type", "application/json")
+			r.ServeHTTP(w, req)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("POST /v1/batches ttl=%d = %d %s, want 400", tc.ttl, w.Code, w.Body.String())
+			}
+			var env ErrorResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+				t.Fatalf("unmarshal error response: %v", err)
+			}
+			if env.Error.Code != CodeInvalidJSON {
+				t.Fatalf("POST /v1/batches ttl=%d error=%+v, want code=%s", tc.ttl, env.Error, CodeInvalidJSON)
+			}
+		})
+	}
+
+	assertListBatchesValid(t, r, "/v1/batches", defaultListLimit, 0, false)
 }

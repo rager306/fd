@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -13,6 +14,9 @@ import (
 
 const (
 	defaultL2Cooldown = 5 * time.Second
+
+	cooldownScopeRead  = "read"
+	cooldownScopeWrite = "write"
 
 	lookupTierMiss uint8 = 0
 	lookupTierL1   uint8 = 1
@@ -30,8 +34,12 @@ type TieredCache struct {
 	logger   *slog.Logger
 	sf       singleflight.Group
 
+	invalidationMu    sync.RWMutex
+	invalidationEpoch atomic.Uint64
+
 	observer         Observer
 	lookupDurationFn func(time.Duration)
+	l2CooldownFn     func(scope string)
 
 	l2Cooldown           time.Duration
 	l2ReadCooldownUntil  atomic.Int64
@@ -95,6 +103,23 @@ func (tc *TieredCache) recordLookupDuration(d time.Duration) {
 	}
 }
 
+// SetL2CooldownObserver registers a callback invoked synchronously when an L2
+// cooldown deadline transitions from inactive to active ("read" or "write").
+// Must be called at startup before the cache begins serving concurrent traffic.
+// Pass nil to detach. Observers must be cheap and non-blocking.
+func (tc *TieredCache) SetL2CooldownObserver(fn func(scope string)) {
+	tc.l2CooldownFn = fn
+}
+
+// L2CooldownState reports whether the L2 read and write cooldowns are
+// currently active using the cache clock.
+func (tc *TieredCache) L2CooldownState() (readActive, writeActive bool) {
+	now := tc.currentTime().UnixNano()
+	readUntil := tc.l2ReadCooldownUntil.Load()
+	writeUntil := tc.l2WriteCooldownUntil.Load()
+	return readUntil != 0 && now < readUntil, writeUntil != 0 && now < writeUntil
+}
+
 func (tc *TieredCache) currentTime() time.Time {
 	if tc.now != nil {
 		return tc.now()
@@ -118,14 +143,16 @@ func (tc *TieredCache) inL2WriteCooldown() bool {
 	return tc.inCooldown(&tc.l2WriteCooldownUntil)
 }
 
-func armCooldown(deadline *atomic.Int64, until int64) {
+// armCooldown advances deadline to until when until is later than the current
+// value and reports whether the deadline transitioned from inactive to active.
+func armCooldown(deadline *atomic.Int64, now, until int64) bool {
 	for {
 		cur := deadline.Load()
 		if cur >= until {
-			return
+			return false
 		}
 		if deadline.CompareAndSwap(cur, until) {
-			return
+			return cur == 0 || now >= cur
 		}
 	}
 }
@@ -137,21 +164,43 @@ func (tc *TieredCache) shouldArmL2Cooldown(ctx context.Context, err error) bool 
 	return ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
 }
 
+func (tc *TieredCache) recordL2CooldownArmed(scope string, err error) {
+	tc.logger.Warn(
+		"cache l2 cooldown armed",
+		"event", "cache_l2_cooldown_armed",
+		"scope", scope,
+		"cooldown_ms", tc.l2Cooldown.Milliseconds(),
+		"error", err,
+	)
+	if tc.l2CooldownFn != nil {
+		tc.l2CooldownFn(scope)
+	}
+}
+
 func (tc *TieredCache) noteL2ReadError(ctx context.Context, err error) {
 	if !tc.shouldArmL2Cooldown(ctx, err) {
 		return
 	}
-	until := tc.currentTime().Add(tc.l2Cooldown).UnixNano()
-	armCooldown(&tc.l2ReadCooldownUntil, until)
-	armCooldown(&tc.l2WriteCooldownUntil, until)
+	now := tc.currentTime()
+	nowNano := now.UnixNano()
+	until := now.Add(tc.l2Cooldown).UnixNano()
+	if armCooldown(&tc.l2ReadCooldownUntil, nowNano, until) {
+		tc.recordL2CooldownArmed(cooldownScopeRead, err)
+	}
+	if armCooldown(&tc.l2WriteCooldownUntil, nowNano, until) {
+		tc.recordL2CooldownArmed(cooldownScopeWrite, err)
+	}
 }
 
 func (tc *TieredCache) noteL2WriteError(ctx context.Context, err error) {
 	if !tc.shouldArmL2Cooldown(ctx, err) {
 		return
 	}
-	until := tc.currentTime().Add(tc.l2Cooldown).UnixNano()
-	armCooldown(&tc.l2WriteCooldownUntil, until)
+	now := tc.currentTime()
+	until := now.Add(tc.l2Cooldown).UnixNano()
+	if armCooldown(&tc.l2WriteCooldownUntil, now.UnixNano(), until) {
+		tc.recordL2CooldownArmed(cooldownScopeWrite, err)
+	}
 }
 
 func canonicalL1Copy(emb []float32) ([]float32, bool) {
@@ -197,6 +246,47 @@ func (tc *TieredCache) setValkeyByDigest(ctx context.Context, digest [32]byte, k
 	}
 }
 
+func (tc *TieredCache) snapshotInvalidationEpoch() uint64 {
+	tc.invalidationMu.RLock()
+	epoch := tc.invalidationEpoch.Load()
+	tc.invalidationMu.RUnlock()
+	return epoch
+}
+
+func (tc *TieredCache) setLocalIfEpoch(ctx context.Context, epoch uint64, digest [32]byte, canonical []float32) {
+	if tc.local == nil {
+		return
+	}
+	tc.invalidationMu.RLock()
+	defer tc.invalidationMu.RUnlock()
+	if tc.invalidationEpoch.Load() != epoch {
+		return
+	}
+	tc.setLocalRaw(ctx, digest, canonical)
+}
+
+func (tc *TieredCache) setLocalManyIfEpoch(ctx context.Context, epoch uint64, digests [][32]byte, canonicals [][]float32) {
+	if tc.local == nil || len(digests) == 0 {
+		return
+	}
+	tc.invalidationMu.RLock()
+	defer tc.invalidationMu.RUnlock()
+	if tc.invalidationEpoch.Load() != epoch {
+		return
+	}
+	tc.local.SetMany(ctx, digests, canonicals, tc.localTTL)
+}
+
+func (tc *TieredCache) setCanonicalIfEpoch(ctx context.Context, epoch uint64, digest [32]byte, keyHash string, canonical []float32) {
+	tc.invalidationMu.RLock()
+	defer tc.invalidationMu.RUnlock()
+	if tc.invalidationEpoch.Load() != epoch {
+		return
+	}
+	tc.setLocalRaw(ctx, digest, canonical)
+	tc.setValkeyByDigest(ctx, digest, keyHash, canonical)
+}
+
 // GetOrLoad checks L1 then L2, invoking loader if both miss. Concurrent callers
 // requesting different output dimensions for the same text coalesce on the
 // canonical digest and each receives a cap-clipped [:dim:dim] view.
@@ -233,6 +323,7 @@ func (tc *TieredCache) GetOrLoad(ctx context.Context, key string, dim int, loade
 }
 
 func (tc *TieredCache) loadCanonical(ctx context.Context, digest [32]byte, keyHash string, dim int, loader func(context.Context) ([]float32, error)) ([]float32, error) {
+	epoch := tc.snapshotInvalidationEpoch()
 	if emb, ok := tc.getLocalCanonical(ctx, digest); ok {
 		tc.logger.Debug("cache l1 hit", "event", "cache_l1_hit", "key_hash", keyHash, "dim", dim, "source", "singleflight_double_check")
 		tc.observe("l1", true)
@@ -247,7 +338,7 @@ func (tc *TieredCache) loadCanonical(ctx context.Context, digest [32]byte, keyHa
 		} else if ok {
 			tc.logger.Debug("cache l2 hit", "event", "cache_l2_hit", "key_hash", keyHash, "dim", dim)
 			tc.observe("l2", true)
-			tc.setLocalRaw(ctx, digest, emb)
+			tc.setLocalIfEpoch(ctx, epoch, digest, emb)
 			return emb, nil
 		}
 	}
@@ -263,8 +354,7 @@ func (tc *TieredCache) loadCanonical(ctx context.Context, digest [32]byte, keyHa
 	}
 
 	if canonical, ok := canonicalL1Copy(emb); ok {
-		tc.setLocalRaw(ctx, digest, canonical)
-		tc.setValkeyByDigest(ctx, digest, keyHash, canonical)
+		tc.setCanonicalIfEpoch(ctx, epoch, digest, keyHash, canonical)
 		return canonical, nil
 	}
 	return emb, nil
@@ -274,6 +364,9 @@ func (tc *TieredCache) loadCanonical(ctx context.Context, digest [32]byte, keyHa
 // canonical :d1024 and legacy :d512 entries from Valkey regardless of dim.
 func (tc *TieredCache) Delete(ctx context.Context, key string, _ int) error {
 	digest := TextDigest(key)
+	tc.invalidationMu.Lock()
+	defer tc.invalidationMu.Unlock()
+	tc.invalidationEpoch.Add(1)
 	if tc.local != nil {
 		tc.local.Delete(ctx, digest)
 	}
@@ -285,6 +378,9 @@ func (tc *TieredCache) Delete(ctx context.Context, key string, _ int) error {
 
 // Flush removes all local entries and all Valkey entries in this cache namespace.
 func (tc *TieredCache) Flush(ctx context.Context) (int64, error) {
+	tc.invalidationMu.Lock()
+	defer tc.invalidationMu.Unlock()
+	tc.invalidationEpoch.Add(1)
 	if tc.local != nil {
 		tc.local.Flush(ctx)
 	}
@@ -404,12 +500,13 @@ func (tc *TieredCache) getSingleIfPresent(ctx context.Context, key string, dim i
 		}
 	}
 	if tc.valkey != nil && !tc.inL2ReadCooldown() {
+		epoch := tc.snapshotInvalidationEpoch()
 		emb, found, err := tc.valkey.getByDigest(ctx, digest)
 		if err != nil {
 			tc.noteL2ReadError(ctx, err)
 			tc.logger.Warn("cache l2 get failed", "event", "cache_l2_get_failed", "dim", dim, "miss_count", 1, "error", err)
 		} else if view, ok := clipEmbedding(emb, dim); found && ok {
-			tc.setLocalRaw(ctx, digest, emb)
+			tc.setLocalIfEpoch(ctx, epoch, digest, emb)
 			hits[0] = view
 			tc.observe("l2", true)
 			return
@@ -481,6 +578,7 @@ func (tc *TieredCache) backfillFromL2(
 	uniqueVecs [][]float32,
 	uniqueTiers []uint8,
 ) {
+	epoch := tc.snapshotInvalidationEpoch()
 	l2Hits, err := tc.valkey.getManyByDigests(ctx, missDigests)
 	if err != nil {
 		tc.noteL2ReadError(ctx, err)
@@ -516,7 +614,7 @@ func (tc *TieredCache) backfillFromL2(
 		uniqueTiers[u] = lookupTierL2
 	}
 	if tc.local != nil && len(backfillDigests) > 0 {
-		tc.local.SetMany(ctx, backfillDigests, backfillVecs, tc.localTTL)
+		tc.setLocalManyIfEpoch(ctx, epoch, backfillDigests, backfillVecs)
 	}
 }
 
@@ -524,18 +622,19 @@ func (tc *TieredCache) backfillFromL2(
 // Vectors whose length is not 1024 are skipped so non-canonical payloads never
 // enter the shared canonical cache.
 func (tc *TieredCache) Set(ctx context.Context, key string, _ int, emb []float32) {
+	epoch := tc.snapshotInvalidationEpoch()
 	canonical, ok := canonicalL1Copy(emb)
 	if !ok {
 		return
 	}
 	digest := TextDigest(key)
-	tc.setLocalRaw(ctx, digest, canonical)
-	tc.setValkeyByDigest(ctx, digest, shortHashDigest(digest), canonical)
+	tc.setCanonicalIfEpoch(ctx, epoch, digest, shortHashDigest(digest), canonical)
 }
 
 // SetMany stores canonical 1024-dimension embeddings in L1 and backfills L2 in
 // a single Valkey pipeline. Entries whose length is not 1024 are skipped.
 func (tc *TieredCache) SetMany(ctx context.Context, keys []string, _ int, embs [][]float32) {
+	epoch := tc.snapshotInvalidationEpoch()
 	n := min(len(keys), len(embs))
 	if n == 0 {
 		return
@@ -551,6 +650,11 @@ func (tc *TieredCache) SetMany(ctx context.Context, keys []string, _ int, embs [
 		canonicals = append(canonicals, canonical)
 	}
 	if len(digests) == 0 {
+		return
+	}
+	tc.invalidationMu.RLock()
+	defer tc.invalidationMu.RUnlock()
+	if tc.invalidationEpoch.Load() != epoch {
 		return
 	}
 	if tc.local != nil {

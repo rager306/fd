@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"fd-api/internal/envutil"
+
 	"github.com/redis/go-redis/v9"
 )
 
@@ -90,25 +92,32 @@ func envWithFallback(primary, fallback string) (key, val string) {
 // VALKEY_CACHE_NO_EXPIRE, VALKEY_CACHE_TTL, and VALKEY_CACHE_KEY_FASTPATH
 // (falling back to the legacy REDIS_CACHE_* equivalents when unset) from the
 // process environment and overlays them onto DefaultValkeyCacheOptions.
-// Returns an error if the no-expire, TTL, or fast-path flags are set but unparseable.
+// If EMBEDDING_MODEL_ID is empty after trimming, defaultModelID (trimmed) is
+// used as opts.Namespace.ModelID so keys stay isolated per active model by
+// default. Returns an error if the no-expire, TTL, or fast-path flags are set
+// but unparseable.
 //
 // The namespace fields are critical for isolating TEI vs ONNX cache keys
 // (per M040/M041 gotcha: cross-backend cache pollution silently produces
 // false-positive equivalence).
-func ValkeyCacheOptionsFromEnv(prefix string, poolSize int) (ValkeyCacheOptions, error) {
+func ValkeyCacheOptionsFromEnv(prefix string, poolSize int, defaultModelID string) (ValkeyCacheOptions, error) {
 	opts := DefaultValkeyCacheOptions(prefix, poolSize)
 
 	if v := strings.TrimSpace(os.Getenv("EMBEDDING_CACHE_VERSION")); v != "" {
 		opts.Namespace.CacheVersion = v
 	}
-	opts.Namespace.ModelID = strings.TrimSpace(os.Getenv("EMBEDDING_MODEL_ID"))
+	modelID := strings.TrimSpace(os.Getenv("EMBEDDING_MODEL_ID"))
+	if modelID == "" {
+		modelID = strings.TrimSpace(defaultModelID)
+	}
+	opts.Namespace.ModelID = modelID
 	opts.Namespace.ModelRevision = strings.TrimSpace(os.Getenv("EMBEDDING_MODEL_REVISION"))
 	opts.Namespace.TokenizerVersion = strings.TrimSpace(os.Getenv("EMBEDDING_TOKENIZER_VERSION"))
 	opts.Namespace.ChunkingVersion = strings.TrimSpace(os.Getenv("EMBEDDING_CHUNKING_VERSION"))
 
 	noExpireKey, noExpireVal := envWithFallback("VALKEY_CACHE_NO_EXPIRE", "REDIS_CACHE_NO_EXPIRE")
 	if noExpireVal != "" {
-		parsed, err := strconv.ParseBool(noExpireVal)
+		parsed, err := envutil.ParseBool(noExpireVal)
 		if err != nil {
 			return ValkeyCacheOptions{}, fmt.Errorf("invalid %s %q: %w", noExpireKey, noExpireVal, err)
 		}
@@ -116,7 +125,7 @@ func ValkeyCacheOptionsFromEnv(prefix string, poolSize int) (ValkeyCacheOptions,
 	}
 
 	if fastPathKey, fastPathVal := envWithFallback("VALKEY_CACHE_KEY_FASTPATH", "REDIS_CACHE_KEY_FASTPATH"); fastPathVal != "" {
-		parsed, err := strconv.ParseBool(fastPathVal)
+		parsed, err := envutil.ParseBool(fastPathVal)
 		if err != nil {
 			return ValkeyCacheOptions{}, fmt.Errorf("invalid %s %q: %w", fastPathKey, fastPathVal, err)
 		}

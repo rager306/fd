@@ -6,8 +6,10 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"fd-api/embed"
+	"fd-api/internal/reqctx"
 
 	"github.com/gin-gonic/gin"
 	"log/slog"
@@ -68,6 +70,7 @@ func (h *BatchHandler) CreateBatchEmbeddings(c *gin.Context) {
 	if !ok {
 		return
 	}
+	reqctx.RecordInputCount(c.Request.Context(), len(req.Inputs))
 
 	timeout := h.requestTimeout
 	if timeout <= 0 {
@@ -104,7 +107,7 @@ func validateLegacyBatchRequest(c *gin.Context, req embed.BatchEmbeddingsRequest
 		return 0, false
 	}
 	for i, text := range req.Inputs {
-		if len(text) > maxBatchInputChars {
+		if utf8.RuneCountInString(text) > maxBatchInputChars {
 			WriteError(c, CodeInputTooLong, "inputs["+strconv.Itoa(i)+"]", "input["+strconv.Itoa(i)+"] exceeds max length "+strconv.Itoa(maxBatchInputChars)+" chars")
 			return 0, false
 		}

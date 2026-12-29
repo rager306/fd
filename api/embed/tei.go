@@ -16,12 +16,15 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"fd-api/internal/reqctx"
 )
 
 const (
 	expectedTEIEmbeddingDim  = 1024
 	maxTEIResponseDrainBytes = 64 << 10
 	maxTEIInfoResponseBytes  = 64 << 10
+	maxTEIDeviceBytes        = 64
 	maxTEIResponseBytes      = 16 << 20
 	maxTEIBase64Len          = 64 << 10
 	float32ExpMask           = 0x7f800000
@@ -36,9 +39,11 @@ const (
 // TEIInfo captures safe batching and token limits reported by TEI GET /info.
 // Local model paths, commit SHAs, and internal URLs are intentionally excluded.
 type TEIInfo struct {
-	MaxBatchRequests   int `json:"max_batch_requests"`
-	MaxClientBatchSize int `json:"max_client_batch_size"`
-	MaxBatchTokens     int `json:"max_batch_tokens"`
+	MaxBatchRequests   int    `json:"max_batch_requests"`
+	MaxClientBatchSize int    `json:"max_client_batch_size"`
+	MaxBatchTokens     int    `json:"max_batch_tokens"`
+	MaxInputLength     int    `json:"max_input_length"`
+	Device             string `json:"device,omitempty"`
 }
 
 // ErrWrongEmbeddingCount is returned when TEI responds with a different number
@@ -59,10 +64,11 @@ type TEIClient struct {
 	now                     func() time.Time
 	sleep                   func(context.Context, time.Duration) error
 
-	mu                  sync.Mutex
-	consecutiveFailures int
-	circuitOpenUntil    time.Time
-	omitRequestModel    atomic.Bool
+	mu                   sync.Mutex
+	consecutiveFailures  int
+	circuitOpenUntil     time.Time
+	circuitProbeInFlight bool
+	omitRequestModel     atomic.Bool
 
 	// Observability hooks — filled by WithObservers, may be nil.
 	metrics struct {
@@ -162,8 +168,12 @@ func (c *TEIClient) FetchInfo(ctx context.Context) (TEIInfo, error) {
 		return TEIInfo{}, fmt.Errorf("decode TEI /info: %w", err)
 	}
 	info := payload.TEIInfo
-	if info.MaxBatchRequests < 0 || info.MaxClientBatchSize < 0 || info.MaxBatchTokens < 0 {
+	if info.MaxBatchRequests < 0 || info.MaxClientBatchSize < 0 || info.MaxBatchTokens < 0 || info.MaxInputLength < 0 {
 		return TEIInfo{}, fmt.Errorf("TEI /info returned negative limit")
+	}
+	info.Device = strings.TrimSpace(info.Device)
+	if len(info.Device) > maxTEIDeviceBytes {
+		info.Device = ""
 	}
 	served := strings.TrimSpace(payload.ServedModelName)
 	if served == "" {
@@ -185,11 +195,6 @@ func (c *TEIClient) Embed(ctx context.Context, texts []string) ([][]float32, err
 	if len(texts) == 0 {
 		return nil, fmt.Errorf("no texts provided")
 	}
-	if err := c.checkCircuitOpen(); err != nil {
-		c.observeError(teiErrReasonCircuitOpen)
-		return nil, err
-	}
-
 	// Send the FULL slice as TEI input. TEI accepts both single string and
 	// []string via the OpenAI-compatible endpoint (the spec's "input" field
 	// is defined as either). Previously this code used texts[0] only,
@@ -213,6 +218,12 @@ func (c *TEIClient) Embed(ctx context.Context, texts []string) ([][]float32, err
 		return nil, fmt.Errorf("marshal error: %w", err)
 	}
 
+	isProbe, err := c.checkCircuitOpen()
+	if err != nil {
+		c.observeError(teiErrReasonCircuitOpen)
+		return nil, err
+	}
+
 	c.reportBatchFill(len(texts))
 
 	maxAttempts := c.retryMaxAttempts
@@ -223,19 +234,19 @@ func (c *TEIClient) Embed(ctx context.Context, texts []string) ([][]float32, err
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		embeddings, retriable, err := c.doEmbedRequest(ctx, jsonBody, len(texts))
 		if err == nil {
-			c.recordTEISuccess()
+			c.recordTEISuccess(isProbe)
 			return embeddings, nil
 		}
 		lastErr = err
 		if !retriable || attempt == maxAttempts {
-			c.recordTEIFailure(retriable)
+			c.recordTEIFailure(ctx, isProbe, retriable, err)
 			if retriable && attempt == maxAttempts {
 				return nil, fmt.Errorf("TEI retry exhausted after %d attempts: %w", attempt, err)
 			}
 			return nil, err
 		}
 		if err := c.sleep(ctx, c.retryBackoff(attempt)); err != nil {
-			c.recordTEIFailure(true)
+			c.recordTEIFailure(ctx, isProbe, false, err)
 			return nil, fmt.Errorf("TEI retry backoff: %w", err)
 		}
 	}
@@ -248,13 +259,19 @@ func (c *TEIClient) doEmbedRequest(ctx context.Context, jsonBody []byte, expecte
 		c.metrics.incInFlight()
 		defer c.metrics.decInFlight()
 	}
-	defer func() { c.recordDuration(started, err) }()
+	defer func() {
+		reqctx.RecordTEIAttempt(ctx, time.Since(started))
+		c.recordDuration(started, err)
+	}()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/embeddings", bytes.NewReader(jsonBody))
 	if err != nil {
 		return nil, false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if requestID := reqctx.RequestIDFromContext(ctx); requestID != "" {
+		req.Header.Set("X-Request-Id", requestID)
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -443,34 +460,57 @@ func (c *TEIClient) retryBackoff(attempt int) time.Duration {
 	return backoff/2 + time.Duration(rand.Int64N(int64(backoff/2)+1)) //nolint:gosec // G404: retry jitter only; unpredictability is not a security requirement
 }
 
-func (c *TEIClient) checkCircuitOpen() error {
+func (c *TEIClient) checkCircuitOpen() (isProbe bool, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.circuitOpenUntil.IsZero() {
-		return nil
+		return false, nil
+	}
+	if c.circuitProbeInFlight {
+		return false, fmt.Errorf("TEI circuit open until %s after %d consecutive retriable failures (probe in flight)", c.circuitOpenUntil.Format(time.RFC3339Nano), c.consecutiveFailures)
 	}
 	now := c.now()
 	if now.Before(c.circuitOpenUntil) {
-		return fmt.Errorf("TEI circuit open until %s after %d consecutive retriable failures", c.circuitOpenUntil.Format(time.RFC3339Nano), c.consecutiveFailures)
+		return false, fmt.Errorf("TEI circuit open until %s after %d consecutive retriable failures", c.circuitOpenUntil.Format(time.RFC3339Nano), c.consecutiveFailures)
 	}
-	c.circuitOpenUntil = time.Time{}
-	c.consecutiveFailures = 0
-	return nil
+	c.circuitProbeInFlight = true
+	return true, nil
 }
 
-func (c *TEIClient) recordTEISuccess() {
+func (c *TEIClient) recordTEISuccess(isProbe bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.consecutiveFailures = 0
-	c.circuitOpenUntil = time.Time{}
-}
-
-func (c *TEIClient) recordTEIFailure(retriable bool) {
-	if !retriable {
+	if c.circuitProbeInFlight && !isProbe {
 		return
 	}
+	c.consecutiveFailures = 0
+	c.circuitOpenUntil = time.Time{}
+	c.circuitProbeInFlight = false
+}
+
+func isInconclusiveTEIError(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func (c *TEIClient) recordTEIFailure(ctx context.Context, isProbe, retriable bool, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	ownsProbe := isProbe && c.circuitProbeInFlight
+	if ownsProbe {
+		c.circuitProbeInFlight = false
+	}
+	if !retriable {
+		if !ownsProbe {
+			return
+		}
+		if isInconclusiveTEIError(ctx, err) {
+			c.circuitOpenUntil = c.now().Add(c.circuitCooldown)
+			return
+		}
+		c.consecutiveFailures = 0
+		c.circuitOpenUntil = time.Time{}
+		return
+	}
 	c.consecutiveFailures++
 	if c.circuitFailureThreshold > 0 && c.consecutiveFailures >= c.circuitFailureThreshold {
 		c.circuitOpenUntil = c.now().Add(c.circuitCooldown)

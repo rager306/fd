@@ -1,7 +1,7 @@
 # FD Embedding Service
 
 [![Go Quality](https://github.com/rager306/fd/actions/workflows/go-quality.yml/badge.svg?branch=master)](https://github.com/rager306/fd/actions/workflows/go-quality.yml)
-[![Go](https://img.shields.io/badge/Go-1.26.12-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.27.5-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 [![Version](https://img.shields.io/badge/version-1.0.3-blue)](./CHANGELOG.md)
 [![Contributor Covenant](https://img.shields.io/badge/Contributor%20Covenant-3.0-4baaaa.svg)](./CODE_OF_CONDUCT.md)
@@ -16,10 +16,10 @@ The runtime is **TEI-only** with `deepvk/USER-bge-m3`. Vectors are 1024-dimensio
 | Model | `deepvk/USER-bge-m3` |
 | Dimensions | `1024` default, `512` on request |
 | Cache | 32-shard in-process L1 LRU + Valkey L2 binary cache (`valkey/valkey:8.1-alpine`) |
-| Runtime image | Non-root shell-less `scratch` container (`USER 65532:65532`), loopback-only Compose ports (`127.0.0.1`) |
-| Cross-request coalescing | Opt-in, `FD_COALESCE_ENABLED` (default `false`) |
+| Runtime image | Non-root shell-less `scratch` container (`USER 65532:65532`), single loopback Compose entrypoint `127.0.0.1:8000` (fd_api); TEI/Valkey internal-only |
+| Cross-request coalescing | Enabled in Compose, binary default `false` (`FD_COALESCE_ENABLED`) |
 | Async bulk queue | Opt-in, `FD_QUEUE_ENABLED` (default `false`) |
-| Persistent Batch API | Opt-in, `FD_BATCH_ENABLED` (default `false`), disk Claim-Check + idle-aware local worker + external GPU burst (`tools/burst/fd_burst.py`) |
+| Persistent Batch API | Opt-in, `FD_BATCH_ENABLED` (default `false`), disk Claim-Check + idle-aware local worker + external GPU burst (native `api/cmd/fd-burst`; legacy `tools/burst/fd_burst.py`) |
 | Auth | Bearer `FD_API_KEY`, fail-closed |
 | Observability & docs | Prometheus at `/metrics`, trace ring at `/v1/traces`, public `/help`, `/docs`, `/openapi.json` |
 
@@ -35,6 +35,7 @@ The runtime is **TEI-only** with `deepvk/USER-bge-m3`. Vectors are 1024-dimensio
 - [Operations](#operations)
 - [Troubleshooting](#troubleshooting)
 - [Development](#development)
+- [Native Go Burst CLI](#native-go-burst-cli)
 - [Performance](#performance)
 - [Repository Layout](#repository-layout)
 - [Documentation Map](#documentation-map)
@@ -64,7 +65,7 @@ cp .env.example .env
 docker compose up -d
 ```
 
-`docker-compose.override.yaml` loads `.env` when it exists, and `FD_API_KEY` fails closed: with an empty or missing key, every protected endpoint returns `401`. Compose pins `GIN_MODE=release`.
+`docker-compose.override.yaml` loads `.env` when it exists, and `FD_API_KEY` fails closed: with an empty or missing key, every protected endpoint returns `401`. Compose pins `GIN_MODE=release`. TEI and Valkey are internal to the Docker network; raw host access (`127.0.0.1:30080`, `127.0.0.1:6379`) requires the opt-in local debugging overlay, e.g. `docker compose -f docker-compose.yaml -f docker-compose.override.yaml -f docker-compose.debug.yaml up -d tei`.
 
 Wait until the API is ready. TEI loads the BERT model on CPU at first start and can take several minutes; fd retries warmup in the background, reporting `503` on `/ready` and `503` (`status: degraded`) on `/health` until TEI answers.
 
@@ -145,7 +146,7 @@ Public routes: `GET /live`, `/ready`, `/health`, `/v1/healthcheck`, `/help`, `/d
 | `GET` | `/live`, `/ready`, `/health`, `/v1/healthcheck` | Liveness, readiness, deep health, and its alias. |
 | `GET` | `/info`, `/version` | Model metadata; build hash, date, and uptime. |
 | `GET` | `/metrics` | Prometheus text. Protected. |
-| `GET` | `/v1/traces` | Ring buffer of the last 100 non-probe requests (excludes `/live`, `/ready`, `/health`, `/v1/healthcheck`, `/metrics`, `/v1/traces`). |
+| `GET` | `/v1/traces` | Ring buffer of the last 100 non-probe requests (excludes `/live`, `/ready`, `/health`, `/v1/healthcheck`, `/metrics`, `/v1/traces`), including route template, cache outcome, canonical error code, input count, and per-request TEI attempt/duration context. |
 | `GET` / `POST` | `/warmup` | Warmup status, or start warmup in the background. |
 | `POST` | `/v1/embeddings` | OpenAI-compatible embeddings. |
 | `POST` | `/v1/batch` | Up to 100 groups of up to 32 inputs each. |
@@ -266,14 +267,15 @@ Variables are read at startup. `.env.example` lists the local compose values; th
 | `EMBEDDING_BACKEND` | `tei` | Only `tei` is supported; any other value fails startup. |
 | `MODEL_ID` | `deepvk/USER-bge-m3` | Model identity in responses and `/health`. |
 | `TEI_URL` | `http://tei:80` | TEI base URL. |
-| `FD_TEI_TIMEOUT` | `30s` | TEI HTTP client timeout and `/v1/embeddings` handler deadline (Go duration). |
+| `FD_TEI_TIMEOUT` | `120s` | TEI HTTP client timeout and `/v1/embeddings` handler deadline, and the startup/recovery/manual `POST /warmup` warmup attempt budget (Go duration, minimum `5s`). |
+| `FD_TEI_MAX_CONCURRENCY` | `1` | Maximum simultaneous `fd_api` -> `fd_tei` embedding calls. Excess calls wait in the embedder instead of contending for CPU; values above `32` are clamped. |
 | `FD_TEI_SUB_BATCH_SIZE` | `0` (auto) | Texts per TEI sub-batch call (`1..32`); `0` auto-discovers TEI `GET /info` `max_batch_requests`. |
 | `PORT` | `8000` | API listen port. |
 | `BIND_HOST` | `0.0.0.0` | API bind address. |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error`; JSON logs to stdout. |
 | `GIN_MODE` | unset | Compose pins `release`; `debug` enables Gin debug output. |
-| `FD_HTTP_READ_TIMEOUT` | `35s` | Read deadline: 30s handler budget + 5s body margin. |
-| `FD_HTTP_WRITE_TIMEOUT` | `165s` | Write deadline: 35s read + 120s batch handler + 10s response margin. |
+| `FD_HTTP_READ_TIMEOUT` | `35s` | Request-body read deadline; clients must send headers and body within this window. |
+| `FD_HTTP_WRITE_TIMEOUT` | `165s` | Write deadline: 35s read + 120s handler + 10s response margin. |
 | `FD_HTTP_IDLE_TIMEOUT` | `75s` | Keep-alive idle timeout. |
 
 Zero, negative, or unparseable values for any of the HTTP deadlines or `FD_TEI_TIMEOUT` fall back to the default. `ReadHeaderTimeout` is fixed at 10s. fd does not set `GOMAXPROCS`: the runtime sizes itself from the container CPU limit, and the resolved value is logged as `gomaxprocs`.
@@ -288,7 +290,8 @@ Zero, negative, or unparseable values for any of the HTTP deadlines or `FD_TEI_T
 | `VALKEY_CACHE_NO_EXPIRE` | `false` | Disable L2 expiry. Mutually exclusive with a set `VALKEY_CACHE_TTL` (falls back to legacy `REDIS_CACHE_NO_EXPIRE`). |
 | `VALKEY_CACHE_KEY_FASTPATH` | `true` | String literals for 1024/512 dims; key format unchanged (falls back to legacy `REDIS_CACHE_KEY_FASTPATH`). |
 | `EMBEDDING_CACHE_VERSION` | `v2` | Primary namespace component. |
-| `EMBEDDING_MODEL_ID`, `EMBEDDING_MODEL_REVISION`, `EMBEDDING_TOKENIZER_VERSION`, `EMBEDDING_CHUNKING_VERSION` | empty | Optional namespace components, hashed into the key. |
+| `EMBEDDING_MODEL_ID` | active `MODEL_ID` | Model namespace component, hashed into the key; defaults to `MODEL_ID` when unset. |
+| `EMBEDDING_MODEL_REVISION`, `EMBEDDING_TOKENIZER_VERSION`, `EMBEDDING_CHUNKING_VERSION` | empty | Optional namespace components, hashed into the key. |
 | `FD_CACHE_MAX_SIZE` | `200000` | L1 entry budget; `0` disables it. |
 | `FD_CACHE_MAX_BYTES` | `536870912` | L1 payload budget (512 MiB); `0` disables it. |
 | `FD_CACHE_LOCAL_TTL` | `30s` | L1 entry TTL with ±10% jitter. |
@@ -311,7 +314,7 @@ CORS allows `GET,POST,DELETE,OPTIONS` and the `Content-Type,Authorization,X-Requ
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `FD_COALESCE_ENABLED` | `false` | Merge concurrent calls into fewer TEI requests. |
+| `FD_COALESCE_ENABLED` | `false` (Compose `true`) | Merge concurrent calls into fewer TEI requests; enabled by default in Compose, binary default `false`. |
 | `FD_COALESCE_WINDOW_MS` | `5ms` | Collection window before a batch is flushed (Go duration like `5ms` or bare integer milliseconds like `5`). |
 | `FD_QUEUE_ENABLED` | `false` | Registers `/v1/queue` and starts the worker. |
 | `FD_QUEUE_MAX_SIZE` | `1024` | Bounded in-memory channel capacity. |
@@ -326,7 +329,7 @@ CORS allows `GET,POST,DELETE,OPTIONS` and the `Content-Type,Authorization,X-Requ
 | `FD_BATCH_MAX_REQUESTS` | `50000` | Maximum JSONL request lines per batch. |
 | `FD_BATCH_RETENTION` | `24h` | Default retention TTL for uploaded/generated batch files and jobs (Go duration). |
 | `FD_BATCH_LOCAL_WORKER_ENABLED` | `true` | Enables the idle-aware local CPU worker (yields while live `/v1/embeddings` calls are in flight). |
-| `FD_BATCH_LOCAL_AUTO_MAX_TEXTS` | `5000` | In `execution_mode: "auto"`, unique cache misses above this threshold wait for an external GPU burst runner (`tools/burst/fd_burst.py`). |
+| `FD_BATCH_LOCAL_AUTO_MAX_TEXTS` | `5000` | In `execution_mode: "auto"`, unique cache misses above this threshold wait for an external GPU burst runner (native `api/cmd/fd-burst`, or legacy `tools/burst/fd_burst.py`). |
 | `FD_BATCH_IO_TIMEOUT` | `10m` | Per-request read/write deadline extension for streaming `/v1/files`, `/misses`, and `/ingest` endpoints. |
 | `FD_WARMUP_START_MAX_ATTEMPTS` | `5` | Startup attempts before the recovery loop takes over. |
 | `FD_WARMUP_START_BACKOFF_SEC` | `5` | Fixed wait between startup attempts. |
@@ -334,7 +337,7 @@ CORS allows `GET,POST,DELETE,OPTIONS` and the `Content-Type,Authorization,X-Requ
 | `FD_WARMUP_RECOVERY_ENABLED` | `true` | Set `false` for manual-restart-only behavior. |
 | `FD_TRACES_ENABLED` | `true` | Trace ring for `/v1/traces`; set `false` to disable. |
 
-The coalescer flushes when it has collected the effective TEI sub-batch size (auto-discovered from TEI `/info` and capped at `32`; `32` when `/info` is unavailable) or the window expires; callers block until their batch returns. Shutdown cancels the in-flight batch and fails pending jobs instead of dropping them.
+The coalescer flushes when it has collected the effective TEI sub-batch size (auto-discovered from TEI `/info` and capped at `32`; `32` when `/info` is unavailable) or the window expires; callers block until their batch returns. `fd_api` -> `fd_tei` embedding calls are additionally capped by `FD_TEI_MAX_CONCURRENCY` (default `1`): callers beyond the cap wait at the limiter until a slot is free or their request context ends, so cold CPU misses queue instead of thrashing TEI. Shutdown cancels the in-flight batch and fails pending jobs instead of dropping them.
 
 ## Operations
 
@@ -369,7 +372,7 @@ docker compose build --no-cache api
 docker compose up -d api
 ```
 
-The `api` container is a minimal shell-less non-root `FROM scratch` image (`USER 65532:65532`) with CA certificates and a built-in `/api -healthcheck` probe (which reads `PORT`/`BIND_HOST`, or accepts `-healthcheck-url`, and exits `0` on HTTP 200). Logs are structured JSON on stdout; request bodies and secrets are never logged. `docker compose up -d --force-recreate api` re-reads `.env`: if the file is missing or `FD_API_KEY` is empty, protected routes start returning `401`, so verify the key after a recreate. Never commit the key. Compose publishes the API only on `127.0.0.1:8000`, TEI only on `127.0.0.1:30080`, and the override publishes Valkey only on `127.0.0.1:6379`; L2 survives API restarts in the `valkey_data` volume.
+The `api` container is a minimal shell-less non-root `FROM scratch` image (`USER 65532:65532`) with CA certificates and a built-in `/api -healthcheck` probe (which reads `PORT`/`BIND_HOST`, or accepts `-healthcheck-url`, and exits `0` on HTTP 200). Logs are structured JSON on stdout; request bodies and secrets are never logged. `docker compose up -d --force-recreate api` re-reads `.env`: if the file is missing or `FD_API_KEY` is empty, protected routes start returning `401`, so verify the key after a recreate. Never commit the key. Compose publishes only the API on `127.0.0.1:8000`; TEI and Valkey are internal to the Docker network (raw host ports require the opt-in `docker-compose.debug.yaml` overlay, which binds them to `127.0.0.1`); L2 survives API restarts in the `valkey_data` volume.
 
 ### Metrics
 
@@ -377,7 +380,7 @@ The `api` container is a minimal shell-less non-root `FROM scratch` image (`USER
 
 - HTTP: `fd_requests_total{status="success|error|timeout"}`, `fd_request_duration_seconds`, `fd_batch_size` (buckets through 128), `fd_errors_total{code}`.
 - Lifecycle: `fd_model_loaded` (derived from lifecycle readiness at scrape time), `fd_in_flight_requests`, `fd_in_flight_capacity`.
-- Cache: `fd_cache_hits_total{result="hit|miss",tier="l1|l2|miss|all"}`, `fd_cache_entries{tier}`, `fd_cache_memory_bytes{tier}`, `fd_cache_lookup_duration_seconds`, `fd_cache_evictions_total` (capacity evictions only, not TTL expiry).
+- Cache: `fd_cache_hits_total{result="hit|miss",tier="l1|l2|miss|all"}`, `fd_cache_entries{tier}`, `fd_cache_memory_bytes{tier}`, `fd_cache_lookup_duration_seconds`, `fd_cache_evictions_total` (capacity evictions only, not TTL expiry), `fd_cache_l2_cooldown_total{scope="read|write"}`, `fd_cache_l2_cooldown_active{scope="read|write"}`.
 - TEI: `fd_tei_request_duration_seconds`, `fd_tei_requests_in_flight`, `fd_tei_errors_total{reason="timeout|http_error|circuit_open|model_mismatch|transport"}`, `fd_tei_batch_fill_ratio`.
 - Coalescer: `fd_coalesce_batches_total`, `fd_coalesce_batch_size`, `fd_coalesce_dedup_saved_total`. Active when `FD_COALESCE_ENABLED=true`.
 - Queue: `fd_queue_depth` (sampled at scrape time from the channel buffer), `fd_queue_drain_total`, `fd_queue_submit_total{result="accepted|rejected"}`, `fd_queue_batch_size` (items per worker batch cycle), `fd_queue_process_duration_seconds`. Active when `FD_QUEUE_ENABLED=true`.
@@ -398,22 +401,23 @@ The `api` container is a minimal shell-less non-root `FROM scratch` image (`USER
 | `503 model_not_loaded` | Warmup not complete | Wait for `/ready`; inspect warmup logs. |
 | `504 request_timeout` | CPU TEI call exceeded `FD_TEI_TIMEOUT` (oversized batch or very long text) | Retry after `Retry-After` (completed sub-batches are already cached); reduce batch size to `runtime.recommended_batch_size` or split long inputs. |
 | `/health` stays `503 degraded` | TEI still loading or unreachable | Check `docker compose logs tei`; recovery retries automatically. |
-| Embeddings look wrong after a model change | Old vectors in the L2 namespace | Change `EMBEDDING_CACHE_VERSION` or flush the namespace. |
+| Embeddings look wrong after a model change | Explicit `EMBEDDING_MODEL_ID` kept the old L2 namespace (when unset, `MODEL_ID` is hashed into the namespace automatically) | Update or unset `EMBEDDING_MODEL_ID`, bump `EMBEDDING_CACHE_VERSION`, or flush the namespace. |
 | `/metrics` returns `401` | It is a protected route | Add the bearer key. |
 
 ## Development
 
-The module lives in `api/` and declares `go 1.26.12`; CI reads the toolchain from `api/go.mod`. Run the full local CI gate from the repository root with `make check`:
+The module lives in `api/` and, along with `tests/integration/go.mod`, declares minimum `go 1.27.5`; CI reads `api/go.mod` via `go-version-file`, and both Docker builders (`api/Dockerfile`, `api/Dockerfile.tests`) track `golang:1.27.5-alpine` (`make toolchain-check` enforces `Dockerfile == go.mod` and CI tool pin parity). Run the full local CI gate from the repository root with `make check`:
 
 ```bash
-make check          # fmt, vet, vet-integration, lint (18 linters), test (-short -race), test-python, vuln
+make check          # fmt, toolchain-check, vet, vet-integration, lint (18 linters), test (-short -race), test-python, vuln
 make test-full      # full Go test suite (-race -count=1 -tags=go_json)
 make test-python    # offline Python unit tests (tools/burst, tools/model_ab)
+make fd-burst       # build the native Go burst CLI -> api/dist/fd-burst (gitignored)
 make bench          # Go benchmarks under api/ (-benchmem -count=3)
 make docker-build   # build the production scratch fd-api image
 ```
 
-Individual targets (`make fmt`, `make fmt-fix`, `make vet`, `make vet-integration`, `make lint`, `make test`, `make test-python`, `make vuln`) mirror `.github/workflows/go-quality.yml` using `-tags=go_json`, `golangci-lint@v2.12.2` with `.golangci.yml`, and `govulncheck@v1.10.0`. Use `-race` for changes that touch `cache`, `embed` (the coalescer), `lifecycle`, or `queue`. TEI on CPU can take minutes for the first load, so do not restart the API repeatedly during that window.
+Individual targets (`make fmt`, `make fmt-fix`, `make toolchain-check`, `make vet`, `make vet-integration`, `make lint`, `make test`, `make test-python`, `make vuln`) mirror `.github/workflows/go-quality.yml` using `-tags=go_json`, `golangci-lint@v2.16.0` with `.golangci.yml`, and `govulncheck@v1.10.0`. `make fd-burst` is the local build target for the dependency-free CLI. Use `-race` for changes that touch `cache`, `embed` (the coalescer), `lifecycle`, or `queue`. TEI on CPU can take minutes for the first load, so do not restart the API repeatedly during that window.
 
 Run black-box integration and contract checks against a running local stack:
 
@@ -427,9 +431,69 @@ Without `FD_INTEGRATION_API_KEY`, the Go integration suite checks public diagnos
 
 ### CI and review
 
-- `Go Quality` runs on every pull request to `master` and on pushes to `master`. Its job `Go tests and lint` is a required check: `gofmt` on `api` and `tests/integration`, `go test -tags=go_json ./... -short -race -count=1`, `go vet -tags=go_json`, `tests/integration` vet and compile check, `golangci-lint@v2.12.2` (`--build-tags=go_json`), offline Python unit tests (`tools/burst`, `tools/model_ab`), and `govulncheck@v1.10.0 -tags=go_json`. There are no path filters, so a documentation-only PR still reports the check.
+- `Go Quality` runs on every pull request to `master` and on pushes to `master`. Its job `Go tests and lint` is a required check: `gofmt` on `api` and `tests/integration`, `go test -tags=go_json ./... -short -race -count=1`, `go vet -tags=go_json`, `tests/integration` vet and compile check, `golangci-lint@v2.16.0` (`--build-tags=go_json`), offline Python unit tests (`tools/burst`, `tools/model_ab`), and `govulncheck@v1.10.0 -tags=go_json`. There are no path filters, so a documentation-only PR still reports the check.
 - `Release notes` runs on a `v*` tag and generates the GitHub release notes with `cliff.toml`; `CHANGELOG.md` stays authoritative.
 - CodeRabbit is configured in `.coderabbit.yaml` and checks diffs against `CODING_STANDARDS.md`, `REVIEW.md`, and `AGENTS.md`. Comment `@coderabbitai review` on a pull request to request a review if automatic review is skipped.
+
+## Native Go Burst CLI
+
+`api/cmd/fd-burst` is the native Go burst worker for persistent batches (`/v1/batches`). It is a pure Go stdlib program (zero third-party imports; `api/go.mod` and `api/go.sum` stay unchanged). The Python worker in `tools/burst/fd_burst.py` remains documented as a legacy/alternative zero-dependency implementation.
+
+Build it from the repository root (the output stays under gitignored `dist/`):
+
+```bash
+make fd-burst              # -> api/dist/fd-burst
+# or directly:
+cd api && go build -tags=go_json -o dist/fd-burst ./cmd/fd-burst
+```
+
+For live local runs, enable persistent batches only in the gitignored local `.env` and restart `fd_api`; never commit `.env`:
+
+```bash
+FD_BATCH_ENABLED=true      # local .env only
+export FD_API_KEY="$(grep -E '^FD_API_KEY=' .env | cut -d= -f2-)"
+api/dist/fd-burst --batch-id "$BATCH_ID" --dry-run
+```
+
+`FD_API_KEY` is required and read from the environment only (never in argv or logs); the HTTP provider also accepts optional `TEI_API_KEY`.
+
+### Flags
+
+| Flag | Default | Purpose |
+|------|---------|---------|
+| `--provider` | `http` | `http` (external TEI/OpenAI-compatible endpoint) or `colab` (ephemeral Colab GPU). |
+| `--fd-url` | `http://127.0.0.1:8000` | `fd` base URL. |
+| `--batch-id` | required | Persistent batch to drain (`/v1/batches/:id/misses`, `/ingest`). |
+| `--tei-url` | required for `http` unless `--dry-run` | Embedding endpoint for the HTTP provider. |
+| `--tei-api` | `tei` | `tei` (`/embed`) or `openai` (`/v1/embeddings`). |
+| `--model` | `deepvk/USER-bge-m3` | Model ID sent where the API accepts it. |
+| `--chunk-size` | `32` | Texts per embedding request (clamped to `1..64`). |
+| `--concurrency` | `4` | Bounded in-flight embedding windows. |
+| `--ingest-every` | `2000` | Misses per gzipped NDJSON ingest chunk (minimum `1`). |
+| `--timeout` | `60` | Per-request timeout in seconds. |
+| `--no-gzip` | `false` | Send plain NDJSON instead of gzip-compressed chunks. |
+| `--dry-run` | `false` | Print batch/canary/miss counts without calling an embedding provider or ingesting. |
+| `--gpu` | `L4` | `colab` GPU: `L4`, `T4`, or `A100`; `auto` tries `L4` then `T4`; other values are rejected. |
+| `--max-cu` | `2.0` | Colab CU budget (`> 0`): pre-flight requires balance >= `--max-cu`; post-stop rejects CU spent above `--max-cu` (small rounding tolerance). |
+| `--min-misses` | `1` | Skip the Colab VM cleanly when total misses are below this threshold unless `--force`. |
+| `--force` | `false` | Run the Colab provider even below `--min-misses`. |
+| `--classification` | empty | Must be exactly `public_normative_only` for `colab`; any other value fails closed before VM allocation or upload. |
+| `--colab-binary` | `FD_COLAB_BINARY`, else `colab` | `colab` CLI binary resolved via `PATH` or explicit path. |
+| `--colab-adc-path` | `FD_COLAB_ADC_PATH` (required for `colab`) | ADC JSON injected only into `colab` subprocesses via `GOOGLE_APPLICATION_CREDENTIALS`; empty or missing values fail closed. |
+| `--colab-lock` | `/var/lock/colab-gpu.lock` | Exclusive host `flock` held for the VM lifetime. |
+| `--colab-session` | generated | Explicit Colab session name. |
+| `--colab-timeout` | `900` | Per-Colab-command timeout in seconds. |
+
+### Providers and safety gates
+
+- **Streaming spool and retries:** `GET /v1/batches/:id/misses` NDJSON is streamed into an auto-deleted temp spool (O(1) RAM relative to miss count); only the 32 canary records stay in memory. Transient `429`/`502`/`503`/`504` and transport errors retry with bounded backoff; error bodies are sanitized to `error.type`/`error.code`.
+- **HTTP provider (`--provider http`):** parity with `tools/burst/fd_burst.py`. Embeds canaries first (concurrency `1`, chunk size `<= 32`), then spooled miss windows with bounded concurrency; encodes float32 little-endian base64 and POSTs gzipped NDJSON to `/v1/batches/:id/ingest` every `--ingest-every` misses. `--tei-api tei` calls `/embed` with `inputs`, `normalize: true`, `truncate: true`; `--tei-api openai` calls `/v1/embeddings` with `encoding_format: base64` and validates the `index` permutation. `409` fetches batch status and treats `completed` as success. A zero exit requires final `status == "completed"` and `remaining_misses == 0`.
+- **Colab provider (`--provider colab`):**
+  - **Classification fail-closed:** requires `--classification` exactly `public_normative_only`; otherwise the `colab` runner is never invoked and nothing is uploaded. PII, judicial, and internal-evaluation texts must never be sent to Colab.
+  - **Pre-flight:** validates the GPU (`L4`/`T4`/`A100`, or `auto` for `L4` then `T4` fallback), requires ADC via `--colab-adc-path`/`FD_COLAB_ADC_PATH`, acquires the exclusive host `flock` on `--colab-lock`, parses `colab --auth=adc usage` (`Current balance`, `Active assignments`), and refuses when `Active assignments > 0` or balance < `--max-cu`. Below `--min-misses` it skips cleanly without launching a VM unless `--force`.
+  - **Transport:** creates an explicitly named session, uploads a self-contained remote Python script once, then per canary+miss window uploads gzipped NDJSON, runs the script via `colab exec`, and downloads gzipped NDJSON vectors for order/count validation and ingest. It never uses `colab ssh` or ngrok. The remote script pins `deepvk/USER-bge-m3` revision `0cc6cfe48e260fb0474c753087a69369e88709ae`, disables TF32, uses the fast tokenizer and CUDA `torch.float32` with CLS pooling and L2 normalization, preserves exact input text bytes, truncates at 8192 tokens, and emits `{type, digest, embedding}` base64 little-endian float32 records.
+  - **Always-stop and budget enforcement:** `signal.NotifyContext(SIGINT, SIGTERM)` and context timeouts bound all work; a deferred `colab stop -s <session>` runs on success, error, and cancellation with a fresh background context. Usage is parsed again after stop: `Active assignments: 0` is required, and CU spent above `--max-cu` (within a small rounding tolerance) fails the run. `GOOGLE_APPLICATION_CREDENTIALS` is set only on `colab` subprocesses and is not inherited by others.
+- **Output:** progress prints batch/canary/miss counts, per-window progress/rate, final parity `min_cosine`/`max_l2_diff`, `texts/s`, CU spent, and `Active assignments` without raw texts or secrets. On error the CLI prints one sanitized line and exits non-zero.
 
 ## Performance
 
@@ -450,19 +514,20 @@ Cold latency grows steeply with batch size and concurrent load because TEI sched
 ## Repository Layout
 
 ```text
-api/                     Go service: batch/, buildinfo/, cache/, embed/, handlers/,
-                         internal/, lifecycle/, middleware/, observability/,
+api/                     Go service: batch/, buildinfo/, cache/, cmd/fd-burst/, embed/,
+                         handlers/, internal/, lifecycle/, middleware/, observability/,
                          openapi/, queue/
 tests/integration/       black-box Go module for a running stack
-tools/                   contract, perf, model verification scripts, and burst/ GPU CLI
+tools/                   contract, perf, model verification scripts, and legacy burst/ Python GPU CLI
 docs/                    consumer contract and design notes
 documents/               investigation and closeout reports
 benchmark-results/       committed local benchmark snapshots
 .github/                 workflows, issue forms, PR template, CODEOWNERS, dependabot
 Makefile                 single-command local CI gates (make check, bench, docker-build)
 benchmark.py             host-side latency and cache benchmark
-docker-compose.yaml      tei + api + valkey (loopback-only ports)
-docker-compose.override.yaml  local env, Valkey port binding, TEI health grace
+docker-compose.yaml      tei + api + valkey (only fd_api loopback port published)
+docker-compose.override.yaml  local env, Compose coalescing/TEI defaults, TEI health grace
+docker-compose.debug.yaml    opt-in local debugging overlay for raw TEI/Valkey loopback ports
 .env.example             local environment template
 .golangci.yml            lint configuration
 .coderabbit.yaml         CodeRabbit review configuration
@@ -509,7 +574,7 @@ Only `api/` is compiled into the service. Everything else is tooling, documentat
 
 ## Contributing
 
-Read [CONTRIBUTING.md](./CONTRIBUTING.md) before opening a pull request. One logical change per PR; `make check` (`gofmt`, `go vet -tags=go_json`, `tests/integration` vet/compile, `golangci-lint@v2.12.2`, `go test -tags=go_json ./... -short -race -count=1`, `test-python`, and `govulncheck@v1.10.0`) must be clean; user-visible changes need a `CHANGELOG.md` entry under `[Unreleased]`; new configuration must be documented here and in `.env.example`. The [issue chooser](https://github.com/rager306/fd/issues/new/choose) has forms for bugs and feature requests.
+Read [CONTRIBUTING.md](./CONTRIBUTING.md) before opening a pull request. One logical change per PR; `make check` (`gofmt`, `toolchain-check`, `go vet -tags=go_json`, `tests/integration` vet/compile, `golangci-lint@v2.16.0`, `go test -tags=go_json ./... -short -race -count=1`, `test-python`, and `govulncheck@v1.10.0`) must be clean; user-visible changes need a `CHANGELOG.md` entry under `[Unreleased]`; new configuration must be documented here and in `.env.example`. The [issue chooser](https://github.com/rager306/fd/issues/new/choose) has forms for bugs and feature requests.
 
 ## Security
 

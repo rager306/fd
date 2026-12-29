@@ -1,0 +1,10 @@
+# Opt-in local debugging only; never loaded by default.
+# Raw TEI/Valkey host ports are loopback-only for debugging; default host
+# consumers must use cached fd_api on 127.0.0.1:8000.
+services:
+  tei:
+    ports:
+      - "127.0.0.1:30080:80"
+  valkey:
+    ports:
+      - "127.0.0.1:6379:6379"

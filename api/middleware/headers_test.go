@@ -10,6 +10,7 @@ import (
 
 	"fd-api/buildinfo"
 	"fd-api/handlers"
+	"fd-api/internal/reqctx"
 
 	"github.com/gin-gonic/gin"
 )
@@ -114,6 +115,60 @@ func TestHeadersMiddlewareUnwrapsForResponseControllerDeadlines(t *testing.T) {
 	}
 	if readErr != nil || writeErr != nil {
 		t.Fatalf("ResponseController deadlines failed through HeadersMiddleware: readErr=%v writeErr=%v", readErr, writeErr)
+	}
+}
+
+func TestHeadersMiddlewareRejectsInvalidRequestIDsAndAttachesContext(t *testing.T) {
+	uuidPattern := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	cases := []struct {
+		name      string
+		incoming  string
+		wantExact string
+	}{
+		{name: "valid_simple", incoming: "abc", wantExact: "abc"},
+		{name: "valid_caller_id", incoming: "caller-id", wantExact: "caller-id"},
+		{name: "valid_punctuation", incoming: "req-123_abc:def.456", wantExact: "req-123_abc:def.456"},
+		{name: "valid_uuid", incoming: "550e8400-e29b-41d4-a716-446655440000", wantExact: "550e8400-e29b-41d4-a716-446655440000"},
+		{name: "valid_max_128", incoming: strings.Repeat("a", 128), wantExact: strings.Repeat("a", 128)},
+		{name: "empty_generated", incoming: ""},
+		{name: "oversize_129", incoming: strings.Repeat("a", 129)},
+		{name: "crlf", incoming: "bad\r\nid"},
+		{name: "nul_byte", incoming: "bad\x00id"},
+		{name: "tab", incoming: "bad\tid"},
+		{name: "space", incoming: "bad id"},
+		{name: "del_char", incoming: "bad\x7fid"},
+		{name: "non_ascii_cyrillic", incoming: "req-я"},
+		{name: "non_ascii_emoji", incoming: "req-🚀"},
+		{name: "slash", incoming: "bad/id"},
+		{name: "angle_brackets", incoming: "bad<id>"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var ctxID string
+			w := serveHeadersRequest(t, tc.incoming, http.MethodGet, "/unready", "", func(c *gin.Context) {
+				ctxID = reqctx.RequestIDFromContext(c.Request.Context())
+				c.Status(http.StatusNoContent)
+			})
+			gotHeader := w.Header().Get(HeaderRequestID)
+			assertRequestIDResult(t, tc.wantExact, gotHeader, ctxID, uuidPattern)
+		})
+	}
+}
+
+func assertRequestIDResult(t *testing.T, wantExact, gotHeader, ctxID string, uuidPattern *regexp.Regexp) {
+	t.Helper()
+	if ctxID != gotHeader {
+		t.Fatalf("context request ID = %q, response header = %q, want equal", ctxID, gotHeader)
+	}
+	if wantExact != "" {
+		if gotHeader != wantExact {
+			t.Fatalf("X-Request-Id = %q, want %q", gotHeader, wantExact)
+		}
+		return
+	}
+	if !uuidPattern.MatchString(gotHeader) {
+		t.Fatalf("X-Request-Id = %q, want generated UUIDv4", gotHeader)
 	}
 }
 

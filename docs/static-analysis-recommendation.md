@@ -5,6 +5,7 @@ sources:
   - analysis-tools.dev Go rankings
   - 2026 Go community consensus (Reddit r/golang, blogs)
 date: 2026-06-13
+updated: 2026-12-25
 author: gsd-orchestrator
 related: M041-4tw0w7 (fd v2 quality baseline)
 ---
@@ -13,7 +14,7 @@ related: M041-4tw0w7 (fd v2 quality baseline)
 
 ## 1. Current state
 
-As of **M043 S03**, `fd` uses `golangci-lint v2.12.2` (pinned in CI) with **18 enabled linters** in fail mode:
+As of **2026-12-25**, `fd` uses `golangci-lint v2.16.0` (pinned in `Makefile` and CI, enforced by `make toolchain-check`) with **18 enabled linters** in fail mode:
 
 ```yaml
 # .golangci.yml
@@ -42,18 +43,20 @@ linters:
     - nilnil
 ```
 
-CI: `.github/workflows/go-quality.yml` runs `go test ./... -short`, ONNX artifact metadata checks, binary-tracking guard, `golangci-lint run`, and standalone `govulncheck` on push to master and PRs. Go version: `1.25.x` in CI.
+CI: `.github/workflows/go-quality.yml` runs `gofmt`, `make toolchain-check`, `go test -tags=go_json ./... -short -race -count=1`, `go vet -tags=go_json`, `tests/integration` vet/compile, `golangci-lint@v2.16.0 --build-tags=go_json`, offline Python tooling tests, and standalone `govulncheck@v1.10.0 -tags=go_json` on push to master and PRs. Go version: `1.27.5` in CI via `go-version-file: api/go.mod`.
 
-`govulncheck` is run with `go run golang.org/x/vuln/cmd/govulncheck@latest ./...`; it is intentionally separate from golangci-lint because it reasons about reachable vulnerabilities rather than style/static lint findings.
+`govulncheck` is run from `api/` with `go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -tags=go_json ./...`; it is intentionally separate from golangci-lint because it reasons about reachable vulnerabilities rather than style/static lint findings.
 
 ## 2. Gap analysis vs curated awesome list
+
+Historical 2026-06-13 assessment: all Tier 1 and Tier 2 linters listed as "NOT enabled" below were later enabled in M043 (§7).
 
 The dpolivaev/static-analysis repo (Go section) lists ~50+ tools. Mapping to current fd:
 
 | Tier | Tool | Status | fd value | Notes |
 |---|---|---|---|---|
 | 1 | **gosec** | NOT enabled | **HIGH** | Security. Catches: weak crypto, file perms, hardcoded creds, G107 (URL from variable), G110 (HTTP server without timeouts). fd has HTTP server (M041 S02 lifecycle), request body parsing, env var loading — all relevant. |
-| 1 | **govulncheck** | NOT enabled (separate tool) | **HIGH** | Official Go vuln scanner. Checks stdlib + dependencies. Critical for production. Runs separately from golangci-lint (`go install golang.org/x/vuln/cmd/govulncheck@latest && govulncheck ./...`). |
+| 1 | **govulncheck** | NOT enabled (separate tool) | **HIGH** | Official Go vuln scanner. Checks stdlib + dependencies. Critical for production. Runs separately from golangci-lint (`go install golang.org/x/vuln/cmd/govulncheck@v1.10.0 && govulncheck -tags=go_json ./...`). |
 | 1 | **bodyclose** | NOT enabled | HIGH | Catches `resp.Body` not closed. fd has 2 outbound HTTP clients (`tei.go`, `onnx.go`); embedded/handlers don't make outbound calls. Risk: future regression in any HTTP client code path. |
 | 1 | **prealloc** | NOT enabled | MED-HIGH | Slice preallocation hints. fd already preallocates (`make([][]float32, len(texts))`, `make([]int, 0, len(chunk))`) — prealloc would catch any regression to `make([]T, 0)` + `append` pattern. |
 | 1 | **errorlint** | NOT enabled | MED-HIGH | Checks `error` wrapping via `%w` (Go 1.13+). fd already uses `%w` consistently in `api/embed/onnx.go`, `api/embed/hf_tokenizer_native.go`. errorlint catches subtle bugs like `errors.New(fmt.Errorf(...))` (loses wrap), `errors.Wrap` from `pkg/errors` (not in fd, but defensive). |
@@ -136,8 +139,8 @@ Run: `golangci-lint run --config .golangci.yml ./...` — capture warnings count
 - name: Run govulncheck
   working-directory: api
   run: |
-    go install golang.org/x/vuln/cmd/govulncheck@latest
-    $(go env GOPATH)/bin/govulncheck ./...
+    go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+    $(go env GOPATH)/bin/govulncheck -tags=go_json ./...
 ```
 
 **Step 1.3**: Fix or document each warning. Likely fixes needed:
@@ -185,13 +188,13 @@ linters:
 
 ## 4. Tooling dependencies
 
-Adding these linters doesn't require new `go.mod` deps — `golangci-lint v2.12.2` already bundles them. But `govulncheck` needs:
+Adding these linters doesn't require new `go.mod` deps — `golangci-lint v2.16.0` already bundles them. But `govulncheck` needs:
 
 ```bash
-go install golang.org/x/vuln/cmd/govulncheck@latest
+go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
 ```
 
-Or pin in CI via `go run golang.org/x/vuln/cmd/govulncheck@latest`.
+Or pin in CI via `go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -tags=go_json ./...`.
 
 ## 5. Risks
 
@@ -218,17 +221,18 @@ M043 was executed as a formal GSD milestone with three slices:
   - Fixed 17 Tier 2 issues: gocritic style/diagnostic findings, gocyclo production complexity splits, unparam test helper cleanup.
   - Evidence: `docs/static-analysis-phase2-report-m043.md`, `benchmark-results/m043-s02-*`.
 - **S03: govulncheck CI integration and final docs** — complete.
-  - Added CI step `Run govulncheck` using `go run golang.org/x/vuln/cmd/govulncheck@latest ./...`.
+  - Added standalone `Run govulncheck` CI step (now pinned to `v1.10.0` in `Makefile` and CI; run via `make check`).
   - Baseline: direct reachable vulnerabilities = 0, exit 0.
   - Note: govulncheck reports imported/required package vulnerabilities that fd does not call; those do not fail the scan because they are not reachable.
 
 Final local verification:
 
 ```bash
+# From repository root: make check (fmt, toolchain-check, vet, vet-integration, lint, test, test-python, vuln)
 cd api
-go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2 run --config ../.golangci.yml ./...
-go test ./...
-go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run --build-tags=go_json --config ../.golangci.yml ./...
+go test -tags=go_json ./...
+go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -tags=go_json ./...
 ```
 
 Expected state: all commands exit 0.

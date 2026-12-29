@@ -414,7 +414,9 @@ func TestMetricsPersistentBatchCollectorsAndActiveGauge(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	metrics := NewMetrics()
 	active := 2
+	storageUsed, storageQuota := int64(1536), int64(4096)
 	metrics.SetBatchActiveJobsObserver(func() int { return active })
+	metrics.SetBatchStorageObserver(func() (int64, int64) { return storageUsed, storageQuota })
 	metrics.IncBatchJobState("in_progress")
 	metrics.IncBatchJobState("completed")
 	metrics.IncBatchChunk("local", "success")
@@ -428,6 +430,8 @@ func TestMetricsPersistentBatchCollectorsAndActiveGauge(t *testing.T) {
 	body := serveMetricsRequest(r, http.MethodGet, "/metrics", "").Body.String()
 	for _, want := range []string{
 		"fd_batch_active_jobs 2",
+		"fd_batch_storage_used_bytes 1536",
+		"fd_batch_storage_quota_bytes 4096",
 		`fd_batch_jobs_total{status="in_progress"} 1`,
 		`fd_batch_jobs_total{status="completed"} 1`,
 		`fd_batch_chunks_total{result="success",runner="local"} 1`,
@@ -441,8 +445,57 @@ func TestMetricsPersistentBatchCollectorsAndActiveGauge(t *testing.T) {
 		}
 	}
 	active = 0
+	storageUsed = 0
 	body = serveMetricsRequest(r, http.MethodGet, "/metrics", "").Body.String()
-	if !strings.Contains(body, "fd_batch_active_jobs 0") {
-		t.Fatalf("expected fd_batch_active_jobs 0 after update:\n%s", body)
+	for _, want := range []string{"fd_batch_active_jobs 0", "fd_batch_storage_used_bytes 0", "fd_batch_storage_quota_bytes 4096"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("expected %q after update:\n%s", want, body)
+		}
+	}
+}
+
+func TestMetricsL2CooldownColdStartAndObserverUpdates(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	metrics := NewMetrics()
+	r := gin.New()
+	r.GET("/metrics", metrics.Handler())
+
+	body := serveMetricsRequest(r, http.MethodGet, "/metrics", "").Body.String()
+	for _, want := range []string{
+		`fd_cache_l2_cooldown_total{scope="read"} 0`,
+		`fd_cache_l2_cooldown_total{scope="write"} 0`,
+		`fd_cache_l2_cooldown_active{scope="read"} 0`,
+		`fd_cache_l2_cooldown_active{scope="write"} 0`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("cold metrics output missing %q:\n%s", want, body)
+		}
+	}
+
+	readActive, writeActive := true, false
+	metrics.ObserveCacheL2Cooldown("read")
+	metrics.SetL2CooldownStateObserver(func() (bool, bool) { return readActive, writeActive })
+
+	body = serveMetricsRequest(r, http.MethodGet, "/metrics", "").Body.String()
+	for _, want := range []string{
+		`fd_cache_l2_cooldown_total{scope="read"} 1`,
+		`fd_cache_l2_cooldown_total{scope="write"} 0`,
+		`fd_cache_l2_cooldown_active{scope="read"} 1`,
+		`fd_cache_l2_cooldown_active{scope="write"} 0`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics output missing %q:\n%s", want, body)
+		}
+	}
+
+	metrics.SetL2CooldownStateObserver(nil)
+	body = serveMetricsRequest(r, http.MethodGet, "/metrics", "").Body.String()
+	for _, want := range []string{
+		`fd_cache_l2_cooldown_active{scope="read"} 0`,
+		`fd_cache_l2_cooldown_active{scope="write"} 0`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("nil observer should reset gauges, missing %q:\n%s", want, body)
+		}
 	}
 }

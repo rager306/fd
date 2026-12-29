@@ -2,10 +2,12 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -281,5 +283,72 @@ func TestOpenAPIBatchRoutesDocumentServerAndConflictErrors(t *testing.T) {
 	}
 	if batchOpCount < 10 {
 		t.Fatalf("expected at least 10 batch/file operations in openapi.json, got %d", batchOpCount)
+	}
+}
+
+const (
+	contractDocsDir   = "../docs"
+	contractDocPath   = "../docs/same-host-embedding-service-contract.md"
+	leadingPathChars  = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-/"
+	trailingPathChars = leadingPathChars + "{}"
+)
+
+func readContractSectionOne(t *testing.T) string {
+	t.Helper()
+	if _, err := os.Stat(contractDocsDir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// api/Dockerfile.tests copies only api/, so ../docs is absent in container test images; CI runs from the repo tree.
+			t.Skipf("docs dir not present at %s (skipping in isolated api/ test context)", contractDocsDir)
+		}
+		t.Fatalf("stat docs dir %s: %v", contractDocsDir, err)
+	}
+	data, err := os.ReadFile(contractDocPath)
+	if err != nil {
+		t.Fatalf("read contract doc %s: %v", contractDocPath, err)
+	}
+	content := string(data)
+	start := strings.Index(content, "## 1. Endpoints")
+	if start == -1 {
+		t.Fatalf("contract doc %s missing %q heading", contractDocPath, "## 1. Endpoints")
+	}
+	rest := content[start:]
+	end := strings.Index(rest, "\n## 2.")
+	if end == -1 {
+		t.Fatalf("contract doc %s missing %q heading after section 1", contractDocPath, "## 2.")
+	}
+	return rest[:end]
+}
+
+func containsExactPath(text, path string) bool {
+	offset := 0
+	for {
+		idx := strings.Index(text[offset:], path)
+		if idx == -1 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(path)
+		prevOK := start == 0 || strings.IndexByte(leadingPathChars, text[start-1]) == -1
+		nextOK := end == len(text) || strings.IndexByte(trailingPathChars, text[end]) == -1
+		if prevOK && nextOK {
+			return true
+		}
+		offset = start + 1
+	}
+}
+
+func TestContractDocSectionOneCoversAllOpenAPIPaths(t *testing.T) {
+	sectionOne := readContractSectionOne(t)
+	pathsMap, ok := openapi.Spec()["paths"].(map[string]any)
+	if !ok {
+		t.Fatal("openapi paths missing or invalid")
+	}
+	if len(pathsMap) == 0 {
+		t.Fatal("openapi paths map is empty")
+	}
+	for path := range pathsMap {
+		if !containsExactPath(sectionOne, path) {
+			t.Errorf("OpenAPI path %q is missing verbatim from %s §1", path, contractDocPath)
+		}
 	}
 }

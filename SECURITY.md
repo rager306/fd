@@ -72,4 +72,4 @@ expected and is not a reason to block a dependency update.
 
 - Never commit or log secrets; `FD_API_KEY` belongs in `.env` (gitignored) or the shell environment.
 - Bind the service to the same host or a trusted network segment: `fd` is designed for same-host consumers, not public internet exposure.
-- API (`127.0.0.1:8000`), TEI (`127.0.0.1:30080`), and Valkey (`127.0.0.1:6379`) are all bound to loopback by default in `docker-compose.yaml` and `docker-compose.override.yaml`. Keep them that way unless the network is trusted.
+- Only the API is published on loopback (`127.0.0.1:8000`) by default; TEI and Valkey are internal Docker-network services with no host ports. The `docker-compose.debug.yaml` overlay is opt-in for local debugging only and must never be included in default or remote deployments.

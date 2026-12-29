@@ -131,6 +131,8 @@ func loadEmbeddingRuntimeConfig() (*embeddingRuntimeConfig, error) {
 	return &embeddingRuntimeConfig{Backend: embeddingBackendTEI}, nil
 }
 
+// defaultWarmupTimeout is the minimum warmup budget; FD_TEI_TIMEOUT is used
+// when it is larger via warmupTimeoutForTEI.
 const defaultWarmupTimeout = 5 * time.Second
 
 func closeResource(name string, resource interface{ Close() error }, logger *slog.Logger) {
@@ -174,15 +176,15 @@ func awaitShutdownTrigger(sigCh <-chan os.Signal, serverErrCh <-chan error) (sig
 	}
 }
 
-// HTTP server deadlines. Single-request /v1/embeddings calls use a 30s handler
-// budget (behind http.Client.Timeout = 30s), while /embeddings/batch and
-// /v1/batch use a 120s handler budget. Go starts the read deadline when the
-// connection is accepted and the write deadline after the request headers are
-// read, so the write deadline must cover a slow body read plus the longest
-// documented handler budget:
+// HTTP server deadlines. Single-request /v1/embeddings calls use the
+// configured TEI timeout (default 120s) as their handler budget (behind
+// http.Client.Timeout), and /embeddings/batch and /v1/batch use at least the
+// same 120s budget. Go starts the read deadline when the connection is
+// accepted and the write deadline after the request headers are read, so the
+// write deadline must cover a slow body read plus the longest handler budget:
 //
-//	read  = 30s + 5s body margin = 35s
-//	write = read 35s (headers+body) + batch handler 120s + 10s response margin = 165s
+//	read  = 35s request-body deadline
+//	write = read 35s (headers+body) + handler 120s + 10s response margin = 165s
 //	idle  = 75s keep-alive reuse
 //
 // ReadHeaderTimeout stays at 10s: request bodies are small (S01 caps at 10MB),
@@ -194,7 +196,9 @@ const (
 	defaultHTTPReadHeaderTimeout  = 10 * time.Second
 	defaultHTTPWriteMargin        = 10 * time.Second
 	defaultBatchHandlerTimeout    = 120 * time.Second
-	defaultTEITimeout             = 30 * time.Second
+	defaultTEITimeout             = 120 * time.Second
+	defaultTEIMaxConcurrency      = 1
+	maxTEIConcurrency             = 32
 	defaultTEISubBatchSize        = 32
 	teiInfoFailureCooldown        = 5 * time.Second
 	defaultHealthcheckTimeout     = 2 * time.Second
@@ -213,6 +217,17 @@ func teiSubBatchSizeFromEnv() int {
 		return defaultTEISubBatchSize
 	}
 	return v
+}
+
+// teiMaxConcurrencyFromEnv bounds simultaneous fd_api -> fd_tei embedding
+// calls. CPU Candle inference degrades sharply under concurrent requests, so
+// the default is intentionally one call; excess callers wait in the embedder.
+func teiMaxConcurrencyFromEnv() int {
+	n := envutil.PositiveInt("FD_TEI_MAX_CONCURRENCY", defaultTEIMaxConcurrency)
+	if n > maxTEIConcurrency {
+		return maxTEIConcurrency
+	}
+	return n
 }
 
 type teiCapabilities struct {
@@ -358,6 +373,12 @@ func (c *teiCapabilities) RuntimeHealth(base *handlers.RuntimeHealth) *handlers.
 		if info.MaxBatchTokens > 0 {
 			out.MaxBatchTokens = info.MaxBatchTokens
 		}
+		if info.MaxInputLength > 0 {
+			out.MaxInputLengthTokens = info.MaxInputLength
+		}
+		if device := strings.TrimSpace(info.Device); device != "" {
+			out.Device = device
+		}
 	}
 	return &out
 }
@@ -370,6 +391,13 @@ func positiveDurationFromEnv(key string, fallback time.Duration) time.Duration {
 		return d
 	}
 	return fallback
+}
+
+func warmupTimeoutForTEI(teiTimeout time.Duration) time.Duration {
+	if teiTimeout > defaultWarmupTimeout {
+		return teiTimeout
+	}
+	return defaultWarmupTimeout
 }
 
 // newHTTPServer builds the public HTTP server with bounded read, write, and
@@ -513,8 +541,16 @@ type queueRoutesConfig struct {
 	lifecycleState    *lifecycle.State
 	userRateLimit     gin.HandlerFunc
 	teiSubBatchSizeFn func() int
+	shutdownTimeout   time.Duration
 	metrics           *observability.Metrics
 	logger            *slog.Logger
+}
+
+func resolveQueueShutdownTimeout(d time.Duration) time.Duration {
+	if d <= 0 {
+		return defaultTEITimeout
+	}
+	return d
 }
 
 func queueConfigLimitsFromEnv() (queueLimits, error) {
@@ -567,12 +603,15 @@ func mountQueueRoutes(r *gin.Engine, cfg queueRoutesConfig) func() {
 		Cache:             cfg.cache,
 		Observers:         workerObservers,
 	})
+	shutdownTimeout := resolveQueueShutdownTimeout(cfg.shutdownTimeout)
 	return func() {
 		queueCancel()
+		timer := time.NewTimer(shutdownTimeout)
+		defer timer.Stop()
 		select {
 		case <-queueDone:
-		case <-time.After(2 * time.Second):
-			cfg.logger.Warn("queue worker did not stop within 2s")
+		case <-timer.C:
+			cfg.logger.Warn("queue worker did not stop within shutdown timeout", "timeout", shutdownTimeout.String())
 		}
 		closeResource("queue result store", resultStore, cfg.logger)
 	}
@@ -580,6 +619,7 @@ func mountQueueRoutes(r *gin.Engine, cfg queueRoutesConfig) func() {
 
 type batchRoutesConfig struct {
 	manager   *batch.Manager
+	config    batch.Config
 	ioTimeout time.Duration
 	metrics   *observability.Metrics
 	logger    *slog.Logger
@@ -640,6 +680,7 @@ func initBatchRoutesConfig(
 	mgr.SetReadyChecker(lifecycleState.IsReady)
 	return true, batchRoutesConfig{
 		manager:   mgr,
+		config:    cfg,
 		ioTimeout: ioTimeout,
 		metrics:   metrics,
 		logger:    logger,
@@ -652,6 +693,10 @@ func mountBatchRoutes(r *gin.Engine, cfg batchRoutesConfig) func() {
 	}
 	if cfg.metrics != nil {
 		cfg.metrics.SetBatchActiveJobsObserver(cfg.manager.ActiveBatchCount)
+		store := cfg.manager.Store()
+		cfg.metrics.SetBatchStorageObserver(func() (int64, int64) {
+			return store.UsedStorageBytes(), store.MaxStorageBytes()
+		})
 	}
 	h := handlers.NewBatchFilesHandler(cfg.manager, cfg.ioTimeout, cfg.logger)
 	r.POST("/v1/files", h.UploadFile)
@@ -717,19 +762,23 @@ func mountServiceRoutes(r *gin.Engine, cfg serviceRoutesConfig) func() {
 	r.GET("/live", handlers.NewLiveHandler())
 	r.GET("/ready", handlers.NewReadyHandler(cfg.lifecycleState))
 	r.GET("/version", handlers.NewVersionHandler(cfg.buildInfo))
-	r.GET("/info", handlers.NewInfoHandler(cfg.buildInfo, cfg.runtimeHealth, cfg.lifecycleState))
+	r.GET("/info", handlers.NewInfoHandler(cfg.buildInfo, cfg.runtimeHealth, cfg.lifecycleState, cfg.runtimeProvider))
 	r.GET("/help", handlers.NewHelpHandler(handlers.HelpOptions{
-		BuildInfo:           cfg.buildInfo,
-		Runtime:             cfg.runtimeHealth,
-		RuntimeProvider:     cfg.runtimeProvider,
-		State:               cfg.lifecycleState,
-		QueueEnabled:        cfg.queueEnabled,
-		BatchEnabled:        cfg.batchEnabled,
-		CoalescingEnabled:   cfg.coalescingEnabled,
-		RateLimitingEnabled: cfg.rateLimitingEnabled,
-		TracesEnabled:       cfg.traces.Enabled(),
-		MaxInFlightCapacity: cfg.maxInFlightCapacity,
-		ValkeyConfigured:    cfg.valkeyConfigured,
+		BuildInfo:              cfg.buildInfo,
+		Runtime:                cfg.runtimeHealth,
+		RuntimeProvider:        cfg.runtimeProvider,
+		State:                  cfg.lifecycleState,
+		QueueEnabled:           cfg.queueEnabled,
+		BatchEnabled:           cfg.batchEnabled,
+		CoalescingEnabled:      cfg.coalescingEnabled,
+		RateLimitingEnabled:    cfg.rateLimitingEnabled,
+		TracesEnabled:          cfg.traces.Enabled(),
+		MaxInFlightCapacity:    cfg.maxInFlightCapacity,
+		ValkeyConfigured:       cfg.valkeyConfigured,
+		BatchMaxFileBytes:      cfg.batchConfig.config.MaxFileBytes,
+		BatchMaxStorageBytes:   cfg.batchConfig.config.MaxStorageBytes,
+		BatchMaxRequests:       cfg.batchConfig.config.MaxRequestsPerBatch,
+		BatchLocalAutoMaxTexts: cfg.batchConfig.config.LocalAutoMaxTexts,
 	}))
 	r.GET("/openapi.json", handlers.NewOpenAPIHandler())
 	r.GET("/docs", handlers.NewDocsHandler())
@@ -804,7 +853,7 @@ func run() error {
 	defer closeResource("local cache", localCache, logger)
 
 	// L2: Valkey binary cache with pool timeouts
-	valkeyOptions, err := cache.ValkeyCacheOptionsFromEnv("embed:cache:", valkeyPoolSize)
+	valkeyOptions, err := cache.ValkeyCacheOptionsFromEnv("embed:cache:", valkeyPoolSize, modelID)
 	if err != nil {
 		logger.Error("valkey cache config invalid", "error", err)
 		return err
@@ -829,6 +878,7 @@ func run() error {
 	logger.Info("cache configured", "l1_max_entries", l1MaxEntries, "l1_ttl", l1TTL.String(), "l2_namespace", valkeyOptions.Namespace.String())
 
 	teiTimeout := positiveDurationFromEnv("FD_TEI_TIMEOUT", defaultTEITimeout)
+	teiMaxConcurrency := teiMaxConcurrencyFromEnv()
 	configuredSubBatch := teiSubBatchSizeFromEnv()
 	httpClient := &http.Client{
 		Timeout: teiTimeout,
@@ -859,7 +909,11 @@ func run() error {
 	// When FD_COALESCE_ENABLED=true, wrap the TEI client in CoalescingEmbedder
 	// so concurrent /v1/embeddings requests under burst share a single TEI
 	// call within FD_COALESCE_WINDOW_MS. Default 0 = disabled (pass-through).
-	embeddingClient := embed.Embedder(teiClient)
+	// The concurrency limiter sits below the coalescer so coalesced batches,
+	// direct pass-through calls, warmup, queue, and batch workers share one
+	// in-flight cap. CPU Candle inference is serialized by default; callers
+	// beyond the cap wait at the limiter instead of contending inside TEI.
+	embeddingClient := embed.Embedder(embed.NewConcurrencyLimitedEmbedder(teiClient, teiMaxConcurrency))
 	coalescingEnabled := envutil.BoolOrDefault("FD_COALESCE_ENABLED", false)
 	if coalescingEnabled {
 		coWindow := envutil.MillisDurationOrDefault("FD_COALESCE_WINDOW_MS", 5*time.Millisecond)
@@ -877,7 +931,7 @@ func run() error {
 	}
 	l2SizeRefresher := cache.NewValkeySizeRefresher(valkeyCache.Size, logger.With("component", "valkey_size_refresher"))
 	defer l2SizeRefresher.Stop()
-	logger.Info("tei client configured", "url", teiURL, "model", modelID)
+	logger.Info("tei client configured", "url", teiURL, "model", modelID, "upstream_timeout", teiTimeout.String(), "max_concurrency", teiMaxConcurrency)
 
 	if os.Getenv("GIN_MODE") == "release" {
 		gin.SetMode(gin.ReleaseMode)
@@ -939,6 +993,8 @@ func run() error {
 	})
 	metrics.SetValkeyCacheSizeObserver(l2SizeRefresher.CachedSize)
 	tiered.SetLookupDurationObserver(metrics.ObserveCacheLookupDuration)
+	tiered.SetL2CooldownObserver(metrics.ObserveCacheL2Cooldown)
+	metrics.SetL2CooldownStateObserver(tiered.L2CooldownState)
 	// L1 capacity evictions (FD_CACHE_MAX_SIZE or FD_CACHE_MAX_BYTES overflow)
 	// feed fd_cache_evictions_total; expired-entry cleanup is a separate event.
 	localCache.SetEvictionObserver(metrics.ObserveCacheEvictions)
@@ -960,7 +1016,7 @@ func run() error {
 	}
 	warmupCtx, warmupCancel := context.WithCancel(context.Background())
 	defer warmupCancel()
-	warmupCtrl := lifecycle.NewWarmupController(warmupCtx, lifecycleState, embeddingClient, defaultWarmupTimeout, logger)
+	warmupCtrl := lifecycle.NewWarmupController(warmupCtx, lifecycleState, embeddingClient, warmupTimeoutForTEI(teiTimeout), logger)
 	warmupCtrl.SetOnWarmupDone(func(ctx context.Context) {
 		teiCaps.Refresh(ctx)
 	})
@@ -981,6 +1037,7 @@ func run() error {
 			lifecycleState:    lifecycleState,
 			userRateLimit:     userRateLimit,
 			teiSubBatchSizeFn: teiCaps.EffectiveSubBatchSize,
+			shutdownTimeout:   teiTimeout,
 			metrics:           metrics,
 			logger:            logger,
 		}

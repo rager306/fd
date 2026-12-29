@@ -33,6 +33,8 @@ type RuntimeHealth struct {
 	MaxBatchTokens         int    `json:"max_batch_tokens,omitempty"`
 	RecommendedBatchSize   int    `json:"recommended_batch_size,omitempty"`
 	UpstreamTimeoutSeconds int    `json:"upstream_timeout_seconds,omitempty"`
+	MaxInputLengthTokens   int    `json:"max_input_length_tokens,omitempty"`
+	Device                 string `json:"device,omitempty"`
 }
 
 // HealthError describes the latest lifecycle error visible in /health.
@@ -125,12 +127,27 @@ func NewHealthHandlerWithOptions(runtime *RuntimeHealth, state *lifecycle.State,
 }
 
 func writeHealth(c *gin.Context, runtime *RuntimeHealth, state *lifecycle.State, opts HealthOptions) {
+	// Dependency probes may lazily discover runtime capabilities (for example
+	// TEI /info), so run them before resolving the runtime provider.
+	var dependencies *HealthDependencies
+	if opts.Dependencies != nil {
+		dependencies = opts.Dependencies.Check(c.Request.Context(), opts.DependencyTimeout)
+	}
+	resolvedRuntime := runtime
+	if opts.RuntimeProvider != nil {
+		resolvedRuntime = opts.RuntimeProvider()
+	}
+	device := defaultModelDevice
+	if resolvedRuntime != nil && resolvedRuntime.Device != "" {
+		device = resolvedRuntime.Device
+	}
 	status, httpStatus := healthStatus(state)
 	response := DeepHealthResponse{
 		Status:           status,
 		Time:             time.Now().Format(time.RFC3339),
-		Device:           defaultModelDevice,
-		Runtime:          runtime,
+		Device:           device,
+		Runtime:          resolvedRuntime,
+		Dependencies:     dependencies,
 		InFlightRequests: 0,
 	}
 	if state != nil {
@@ -152,12 +169,6 @@ func writeHealth(c *gin.Context, runtime *RuntimeHealth, state *lifecycle.State,
 	if opts.InFlightCapacity != nil {
 		capacity := *opts.InFlightCapacity
 		response.InFlightCapacity = &capacity
-	}
-	if opts.Dependencies != nil {
-		response.Dependencies = opts.Dependencies.Check(c.Request.Context(), opts.DependencyTimeout)
-	}
-	if opts.RuntimeProvider != nil {
-		response.Runtime = opts.RuntimeProvider()
 	}
 	c.JSON(httpStatus, response)
 }

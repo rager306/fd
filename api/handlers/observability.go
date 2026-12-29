@@ -67,10 +67,22 @@ func NewVersionHandler(info buildinfo.Info) gin.HandlerFunc {
 }
 
 // NewInfoHandler returns model metadata and lifecycle loading state.
-func NewInfoHandler(info buildinfo.Info, runtime *RuntimeHealth, state *lifecycle.State) gin.HandlerFunc {
+// Optional runtimeProviders resolve live runtime capabilities per request;
+// the first non-nil result wins, falling back to runtime.
+func NewInfoHandler(info buildinfo.Info, runtime *RuntimeHealth, state *lifecycle.State, runtimeProviders ...func() *RuntimeHealth) gin.HandlerFunc {
 	info = buildinfo.New(info)
 	return func(c *gin.Context) {
-		model := modelInfo(runtime, state, info.Model)
+		activeRuntime := runtime
+		for _, provider := range runtimeProviders {
+			if provider == nil {
+				continue
+			}
+			if live := provider(); live != nil {
+				activeRuntime = live
+				break
+			}
+		}
+		model := modelInfo(activeRuntime, state, info.Model)
 		c.JSON(http.StatusOK, InfoResponse{
 			Service: info.Service,
 			Version: info.Version,
@@ -81,8 +93,27 @@ func NewInfoHandler(info buildinfo.Info, runtime *RuntimeHealth, state *lifecycl
 
 func modelInfo(runtime *RuntimeHealth, state *lifecycle.State, fallbackModel string) ModelInfo {
 	modelID := fallbackModel
-	if runtime != nil && runtime.Model != "" {
-		modelID = runtime.Model
+	maxInputLength := defaultModelMaxInputLengthTokens
+	maxBatchSize := defaultModelMaxBatchSize
+	device := defaultModelDevice
+	if runtime != nil {
+		if runtime.Model != "" {
+			modelID = runtime.Model
+		}
+		if runtime.MaxInputLengthTokens > 0 {
+			maxInputLength = runtime.MaxInputLengthTokens
+		}
+		switch {
+		case runtime.MaxClientBatchSize > 0:
+			maxBatchSize = runtime.MaxClientBatchSize
+		case runtime.RecommendedBatchSize > 0:
+			maxBatchSize = runtime.RecommendedBatchSize
+		case runtime.MaxBatchRequests > 0:
+			maxBatchSize = runtime.MaxBatchRequests
+		}
+		if runtime.Device != "" {
+			device = runtime.Device
+		}
 	}
 	warmupDone := false
 	loaded := false
@@ -93,10 +124,10 @@ func modelInfo(runtime *RuntimeHealth, state *lifecycle.State, fallbackModel str
 	return ModelInfo{
 		ID:                   modelID,
 		Dimensions:           []int{512, 1024},
-		MaxInputLengthTokens: defaultModelMaxInputLengthTokens,
-		MaxBatchSize:         defaultModelMaxBatchSize,
+		MaxInputLengthTokens: maxInputLength,
+		MaxBatchSize:         maxBatchSize,
 		Loaded:               loaded,
 		WarmupDone:           warmupDone,
-		Device:               defaultModelDevice,
+		Device:               device,
 	}
 }

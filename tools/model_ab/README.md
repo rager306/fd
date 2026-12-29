@@ -129,11 +129,12 @@ by default; inputs above the model or batch limit are truncated on both sides.
 
 Choose the baseline:
 
-- `http://localhost:30080` is production TEI. Use it for both quality and
-  latency comparisons.
-- `http://localhost:8000` is the fd API. It is fine for quality, but its Redis
-  cache distorts latency: a document cached by an earlier run returns without
-  inference.
+- Production TEI is internal-only and has no host port by default. Use
+  `http://localhost:8000` (the fd API) for quality comparisons only: its cache
+  distorts latency because a document cached by an earlier run returns without
+  inference. For direct `http://localhost:30080` TEI latency comparisons, start
+  the opt-in debug overlay first:
+  `docker compose -f docker-compose.yaml -f docker-compose.override.yaml -f docker-compose.debug.yaml up -d tei`.
 - For a 768-dim candidate, use TEI on both sides. Do not pass `--dimensions`
   unless both models support MRL truncation to that width.
 

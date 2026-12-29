@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"fd-api/batch"
 	"fd-api/buildinfo"
 	"fd-api/lifecycle"
 
@@ -80,6 +81,9 @@ func assertHelpRuntimeAndFeatures(t *testing.T, resp HelpResponse) {
 	if resp.Runtime.CacheNamespace != "v2:test" || resp.Runtime.Model != helpDefaultModelID {
 		t.Fatalf("unexpected runtime metadata: %+v", resp.Runtime)
 	}
+	if resp.Runtime.MaxInputTokens != defaultModelMaxInputLengthTokens {
+		t.Fatalf("runtime.max_input_tokens = %d, want %d", resp.Runtime.MaxInputTokens, defaultModelMaxInputLengthTokens)
+	}
 	wantFeatures := HelpFeatures{
 		QueueEnabled:        true,
 		BatchEnabled:        true,
@@ -108,9 +112,162 @@ func assertHelpLimits(t *testing.T, got HelpLimits) {
 		LegacyBatchMaxInputs:     maxLegacyBatchInputs,
 		BatchMaxCharsPerInput:    maxBatchInputChars,
 		CacheDeleteMaxInputs:     MaxEmbeddingsBatchSize,
+		BatchMaxFileBytes:        batch.DefaultMaxFileBytes,
+		BatchMaxStorageBytes:     batch.DefaultMaxStorageBytes,
+		BatchMaxRequests:         batch.DefaultMaxRequestsPerBatch,
+		BatchLocalAutoMaxTexts:   batch.DefaultLocalAutoMaxTexts,
 	}
 	if got != want {
 		t.Fatalf("limits = %+v, want %+v", got, want)
+	}
+}
+
+func TestHelpHandlerReportsLiveInputTokensAndCustomBatchLimits(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	state := lifecycle.NewState()
+	state.MarkWarmupDone()
+	r := gin.New()
+	r.GET("/help", NewHelpHandler(HelpOptions{
+		BuildInfo: buildinfo.Info{Version: "2.1.0", Model: "deepvk/USER-bge-m3"},
+		Runtime: &RuntimeHealth{
+			Backend:              "tei",
+			Model:                "deepvk/USER-bge-m3",
+			Dimensions:           1024,
+			MaxInputLengthTokens: 4096,
+		},
+		State:                  state,
+		BatchEnabled:           true,
+		BatchMaxFileBytes:      111222333,
+		BatchMaxStorageBytes:   444555666,
+		BatchMaxRequests:       777888,
+		BatchLocalAutoMaxTexts: 19,
+	}))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/help", http.NoBody))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+
+	var resp HelpResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal HelpResponse: %v", err)
+	}
+	if resp.Runtime.MaxInputTokens != 4096 {
+		t.Fatalf("runtime.max_input_tokens = %d, want 4096", resp.Runtime.MaxInputTokens)
+	}
+	if resp.Limits.BatchMaxFileBytes != 111222333 ||
+		resp.Limits.BatchMaxStorageBytes != 444555666 ||
+		resp.Limits.BatchMaxRequests != 777888 ||
+		resp.Limits.BatchLocalAutoMaxTexts != 19 {
+		t.Fatalf("batch limits = %+v, want custom values", resp.Limits)
+	}
+
+	var raw map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("unmarshal raw HelpResponse: %v", err)
+	}
+	runtimeMap, ok := raw["runtime"].(map[string]any)
+	if !ok {
+		t.Fatalf("runtime object missing: %#v", raw["runtime"])
+	}
+	if got := runtimeMap["max_input_tokens"]; got != float64(4096) {
+		t.Fatalf("runtime.max_input_tokens = %#v, want 4096", got)
+	}
+	limitsMap, ok := raw["limits"].(map[string]any)
+	if !ok {
+		t.Fatalf("limits object missing: %#v", raw["limits"])
+	}
+	for key, want := range map[string]float64{
+		"batch_max_file_bytes":       111222333,
+		"batch_max_storage_bytes":    444555666,
+		"batch_max_requests":         777888,
+		"batch_local_auto_max_texts": 19,
+	} {
+		if got := limitsMap[key]; got != want {
+			t.Fatalf("limits.%s = %#v, want %v", key, got, want)
+		}
+	}
+}
+
+func TestHelpHandlerBatchDisabledOmitsBatchLimits(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/help", NewHelpHandler(HelpOptions{
+		BuildInfo:              buildinfo.Info{Version: "2.1.0", Model: "deepvk/USER-bge-m3"},
+		BatchEnabled:           false,
+		BatchMaxFileBytes:      111222333,
+		BatchMaxStorageBytes:   444555666,
+		BatchMaxRequests:       777888,
+		BatchLocalAutoMaxTexts: 19,
+	}))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/help", http.NoBody))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+
+	var resp HelpResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal HelpResponse: %v", err)
+	}
+	if resp.Features.BatchEnabled {
+		t.Fatal("batch_enabled should be false")
+	}
+	if resp.Limits.BatchMaxFileBytes != 0 || resp.Limits.BatchMaxStorageBytes != 0 || resp.Limits.BatchMaxRequests != 0 || resp.Limits.BatchLocalAutoMaxTexts != 0 {
+		t.Fatalf("disabled batch limits = %+v, want all zero", resp.Limits)
+	}
+
+	var raw map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("unmarshal raw HelpResponse: %v", err)
+	}
+	limitsMap, ok := raw["limits"].(map[string]any)
+	if !ok {
+		t.Fatalf("limits object missing: %#v", raw["limits"])
+	}
+	for _, key := range []string{"batch_max_file_bytes", "batch_max_storage_bytes", "batch_max_requests", "batch_local_auto_max_texts"} {
+		if _, exists := limitsMap[key]; exists {
+			t.Fatalf("limits.%s present when batch disabled: %#v", key, limitsMap[key])
+		}
+	}
+}
+
+func TestHelpHandlerTextIncludesBatchLimitsWhenEnabled(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/help", NewHelpHandler(HelpOptions{
+		BuildInfo:              buildinfo.Info{Version: "2.1.0", Model: "deepvk/USER-bge-m3"},
+		Runtime:                &RuntimeHealth{Backend: "tei", Model: "deepvk/USER-bge-m3", MaxInputLengthTokens: 4096},
+		BatchEnabled:           true,
+		BatchMaxFileBytes:      111222333,
+		BatchMaxStorageBytes:   444555666,
+		BatchMaxRequests:       777888,
+		BatchLocalAutoMaxTexts: 19,
+	}))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/help?format=text", http.NoBody))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	limitsStart := strings.Index(body, "LIMITS")
+	endpointsStart := strings.Index(body, "ENDPOINTS")
+	if limitsStart < 0 || endpointsStart < 0 || endpointsStart <= limitsStart {
+		t.Fatalf("text help missing LIMITS/ENDPOINTS sections: %s", body)
+	}
+	limitsSection := strings.ToLower(body[limitsStart:endpointsStart])
+	for _, needle := range []string{"batch", "111222333", "444555666", "777888", "19"} {
+		if !strings.Contains(limitsSection, needle) {
+			t.Fatalf("LIMITS text missing %q: %s", needle, limitsSection)
+		}
+	}
+	for _, label := range []string{"file", "storage", "request", "local"} {
+		if !strings.Contains(limitsSection, label) {
+			t.Fatalf("LIMITS text missing batch label %q: %s", label, limitsSection)
+		}
+	}
+	if !strings.Contains(body, "max_input:") || !strings.Contains(body, "4096 tokens") {
+		t.Fatalf("text help missing live max_input tokens: %s", body)
 	}
 }
 

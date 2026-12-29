@@ -277,3 +277,36 @@ func TestV1BatchHandlerTimeoutReturns504AndRespectsSubBatchProvider(t *testing.T
 	assert.Equal(t, "5", w.Header().Get("Retry-After"))
 	assert.Equal(t, []int{4, 2}, chunks)
 }
+
+func TestV1BatchInputLengthCountsRunes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("accepts_2048_cyrillic_runes", func(t *testing.T) {
+		embedder := &mockEmbedder{embedFunc: func(_ context.Context, texts []string) ([][]float32, error) {
+			return [][]float32{deterministicTestVector(texts[0])}, nil
+		}}
+		router := gin.New()
+		router.POST(testV1BatchPath, NewV1BatchHandler(embedder, &mockEmbeddingCache{}, testLogger()).CreateBatch)
+
+		body, err := json.Marshal(gin.H{"batches": [][]string{{strings.Repeat("я", maxBatchInputChars)}}})
+		require.NoError(t, err)
+		w := postJSON(router, testV1BatchPath, string(body))
+		require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+		assert.Equal(t, 1, embedder.calls)
+	})
+
+	t.Run("rejects_2049_cyrillic_runes", func(t *testing.T) {
+		embedder := &mockEmbedder{embedFunc: func(context.Context, []string) ([][]float32, error) {
+			t.Fatal("embedder should not be called for invalid input")
+			return nil, nil
+		}}
+		router := gin.New()
+		router.POST(testV1BatchPath, NewV1BatchHandler(embedder, &mockEmbeddingCache{}, testLogger()).CreateBatch)
+
+		body, err := json.Marshal(gin.H{"batches": [][]string{{"ok"}, {"a", strings.Repeat("я", maxBatchInputChars+1)}}})
+		require.NoError(t, err)
+		w := postJSON(router, testV1BatchPath, string(body))
+		assertV1BatchError(t, w, CodeInputTooLong, http.StatusRequestEntityTooLarge, "batches[1][1]")
+		assert.Equal(t, 0, embedder.calls)
+	})
+}

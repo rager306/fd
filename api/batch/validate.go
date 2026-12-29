@@ -2,6 +2,7 @@ package batch
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,6 +57,9 @@ type ParsedBatch struct {
 	UniqueTexts     map[string]string
 	TotalTexts      int
 	EstimatedTokens int
+	// ValidationErrorCount is the total number of validation errors observed,
+	// including entries omitted after the 50-item valErrs display cap.
+	ValidationErrorCount int
 }
 
 // ParseInputFile streams and validates an OpenAI Batch JSONL input file using
@@ -71,6 +75,7 @@ func ParseInputFile(r io.Reader, maxRequests int) (*ParsedBatch, []ItemError, er
 	seenIDs := make(map[string]struct{})
 	var valErrs []ItemError
 	addErr := func(code, param, msg string, line int) {
+		parsed.ValidationErrorCount++
 		if len(valErrs) < maxValidationErrors {
 			valErrs = append(valErrs, ItemError{
 				Code:    code,
@@ -316,6 +321,7 @@ func (s *lazyTempStream) cleanup() {
 // When strict is true, any missing vector aborts immediately with errMissingVector
 // without committing files so the caller can recover cache evictions safely.
 func MaterializeOutputBatched(
+	ctx context.Context,
 	store *Store,
 	batchID string,
 	parsed *ParsedBatch,
@@ -324,88 +330,139 @@ func MaterializeOutputBatched(
 	ttl time.Duration,
 	strict bool,
 ) (outFile, errFile *FileObject, completed, failed int, err error) {
-	var budget *quotaBudget
-	if store.MaxStorageBytes() > 0 {
-		rem := store.RemainingStorageForBatch(batchID)
-		if rem <= 0 {
-			return nil, nil, 0, 0, fmt.Errorf("%w: no remaining quota for materialized output", ErrStorageQuotaExceeded)
-		}
-		budget = &quotaBudget{limit: rem}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, 0, 0, err
 	}
-	outStream := &lazyTempStream{store: store, batchID: batchID, prefix: "batch-out", budget: budget}
-	errStream := &lazyTempStream{store: store, batchID: batchID, prefix: "batch-err", budget: budget}
+	budget, err := newMaterializeQuotaBudget(store, batchID)
+	if err != nil {
+		return nil, nil, 0, 0, err
+	}
+	outStream := &lazyTempStream{store: store, batchID: batchID, prefix: "batch-out", budget: &budget}
+	errStream := &lazyTempStream{store: store, batchID: batchID, prefix: "batch-err", budget: &budget}
 	defer outStream.cleanup()
 	defer errStream.cleanup()
 
 	for start := 0; start < len(parsed.Requests); {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, 0, 0, err
+		}
 		end, windowDigests := nextMaterializeWindow(parsed.Requests, start)
 		vecs := resolveMany(windowDigests)
+		if err := ctx.Err(); err != nil {
+			return nil, nil, 0, 0, err
+		}
 		resolveOne := func(digest string) ([]float32, bool) {
 			v, ok := vecs[digest]
 			return v, ok
 		}
-
 		for idx := start; idx < end; idx++ {
-			req := parsed.Requests[idx]
-			reqID := fmt.Sprintf("%s_%d", batchID, idx)
-			items, ok := buildLineEmbeddingItems(req, resolveOne)
-			if !ok {
-				if strict {
-					return nil, nil, 0, 0, errMissingVector
-				}
-				rec := outputRecord{
-					ID:       "batch_req_" + reqID,
-					CustomID: req.CustomID,
-					Error: &ItemError{
-						Code:    "missing_embedding",
-						Message: "embedding could not be computed for one or more inputs",
-						Line:    req.LineNumber,
-					},
-				}
-				if err := errStream.write(rec); err != nil {
-					return nil, nil, 0, 0, fmt.Errorf("write error record: %w", err)
-				}
-				failed++
-				continue
+			if err := ctx.Err(); err != nil {
+				return nil, nil, 0, 0, err
 			}
-			rec := outputRecord{
-				ID:       "batch_req_" + reqID,
-				CustomID: req.CustomID,
-				Response: &outputResponse{
-					StatusCode: http.StatusOK,
-					RequestID:  reqID,
-					Body: embed.EmbeddingsResponse{
-						Object: embed.ObjectList,
-						Model:  modelID,
-						Data:   items,
-						Usage: embed.Usage{
-							PromptTokens: req.PromptTokens,
-							TotalTokens:  req.PromptTokens,
-						},
-					},
-				},
+			cDelta, fDelta, err := writeMaterializedRequest(batchID, modelID, idx, parsed.Requests[idx], resolveOne, outStream, errStream, strict)
+			if err != nil {
+				return nil, nil, 0, 0, err
 			}
-			if err := outStream.write(rec); err != nil {
-				return nil, nil, 0, 0, fmt.Errorf("write output record: %w", err)
-			}
-			completed++
+			completed += cDelta
+			failed += fDelta
 		}
 		start = end
 	}
 
+	outFile, errFile, err = commitMaterializeStreams(ctx, batchID, ttl, outStream, errStream)
+	if err != nil {
+		return outFile, nil, completed, failed, err
+	}
+	return outFile, errFile, completed, failed, nil
+}
+
+func newMaterializeQuotaBudget(store *Store, batchID string) (quotaBudget, error) {
+	if store.MaxStorageBytes() <= 0 {
+		return quotaBudget{}, nil
+	}
+	rem := store.RemainingStorageForBatch(batchID)
+	if rem <= 0 {
+		return quotaBudget{}, fmt.Errorf("%w: no remaining quota for materialized output", ErrStorageQuotaExceeded)
+	}
+	return quotaBudget{limit: rem}, nil
+}
+
+func writeMaterializedRequest(
+	batchID, modelID string,
+	idx int,
+	req ParsedRequest,
+	resolveOne func(string) ([]float32, bool),
+	outStream, errStream *lazyTempStream,
+	strict bool,
+) (completedDelta, failedDelta int, err error) {
+	reqID := fmt.Sprintf("%s_%d", batchID, idx)
+	items, ok := buildLineEmbeddingItems(req, resolveOne)
+	if !ok {
+		if strict {
+			return 0, 0, errMissingVector
+		}
+		rec := outputRecord{
+			ID:       "batch_req_" + reqID,
+			CustomID: req.CustomID,
+			Error: &ItemError{
+				Code:    "missing_embedding",
+				Message: "embedding could not be computed for one or more inputs",
+				Line:    req.LineNumber,
+			},
+		}
+		if err := errStream.write(rec); err != nil {
+			return 0, 0, fmt.Errorf("write error record: %w", err)
+		}
+		return 0, 1, nil
+	}
+	rec := outputRecord{
+		ID:       "batch_req_" + reqID,
+		CustomID: req.CustomID,
+		Response: &outputResponse{
+			StatusCode: http.StatusOK,
+			RequestID:  reqID,
+			Body: embed.EmbeddingsResponse{
+				Object: embed.ObjectList,
+				Model:  modelID,
+				Data:   items,
+				Usage: embed.Usage{
+					PromptTokens: req.PromptTokens,
+					TotalTokens:  req.PromptTokens,
+				},
+			},
+		},
+	}
+	if err := outStream.write(rec); err != nil {
+		return 0, 0, fmt.Errorf("write output record: %w", err)
+	}
+	return 1, 0, nil
+}
+
+func commitMaterializeStreams(
+	ctx context.Context,
+	batchID string,
+	ttl time.Duration,
+	outStream, errStream *lazyTempStream,
+) (outFile, errFile *FileObject, err error) {
 	if outStream.hasData() {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		outFile, err = outStream.commit(batchID+"_output.jsonl", FilePurposeBatchOutput, ttl)
 		if err != nil {
-			return nil, nil, 0, 0, err
+			return nil, nil, err
 		}
 	}
 	if errStream.hasData() {
+		if err := ctx.Err(); err != nil {
+			return outFile, nil, err
+		}
 		errFile, err = errStream.commit(batchID+"_errors.jsonl", FilePurposeBatchError, ttl)
 		if err != nil {
-			return outFile, nil, completed, failed, err
+			return outFile, nil, err
 		}
 	}
-	return outFile, errFile, completed, failed, nil
+	return outFile, errFile, nil
 }
 
 func nextMaterializeWindow(requests []ParsedRequest, start int) (end int, uniqueDigests []string) {

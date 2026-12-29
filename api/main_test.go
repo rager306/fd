@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fd-api/batch"
 	"fd-api/buildinfo"
 	"fd-api/cache"
 	"fd-api/embed"
@@ -28,6 +29,55 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+func TestMountBatchRoutesWiresBatchStorageObserver(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dir := t.TempDir()
+	const quota int64 = 4096
+	store, err := batch.NewStoreWithQuota(dir, time.Hour, quota)
+	if err != nil {
+		t.Fatalf("NewStoreWithQuota: %v", err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr := batch.NewManager(batch.Config{
+		StorageDir:      dir,
+		Retention:       time.Hour,
+		MaxStorageBytes: quota,
+	}, store, nil, nil, nil, nil, logger, batch.MetricsHooks{})
+	metrics := observability.NewMetrics()
+	r := gin.New()
+	r.GET("/metrics", metrics.Handler())
+	stop := mountBatchRoutes(r, batchRoutesConfig{
+		manager: mgr,
+		config:  mgr.Config(),
+		metrics: metrics,
+		logger:  logger,
+	})
+	defer stop()
+
+	if _, err := mgr.UploadFile("input.jsonl", batch.FilePurposeBatch, strings.NewReader("{\"custom_id\":\"r1\",\"input\":\"hi\"}\n")); err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+	used := store.UsedStorageBytes()
+	if used == 0 {
+		t.Fatal("store UsedStorageBytes = 0 after upload, test setup did not charge storage")
+	}
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", http.NoBody))
+	if w.Code != http.StatusOK {
+		t.Fatalf("metrics status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		fmt.Sprintf("fd_batch_storage_used_bytes %d", used),
+		fmt.Sprintf("fd_batch_storage_quota_bytes %d", quota),
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics output missing %q:\n%s", want, body)
+		}
+	}
+}
 
 func TestRouterDoesNotTrustForwardedForByDefault(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -115,19 +165,16 @@ func TestNewHTTPServerTimeoutsExceedHandlerBudget(t *testing.T) {
 	t.Setenv("FD_HTTP_READ_TIMEOUT", "")
 	t.Setenv("FD_HTTP_WRITE_TIMEOUT", "")
 
-	const (
-		embeddingsHandlerBudget = 30 * time.Second
-		batchHandlerBudget      = 120 * time.Second
-	)
+	const handlerBudget = 120 * time.Second
 	srv := newHTTPServer("127.0.0.1:8000", http.NewServeMux())
-	if srv.ReadTimeout <= embeddingsHandlerBudget {
-		t.Fatalf("ReadTimeout = %s, want > embeddings handler budget %s", srv.ReadTimeout, embeddingsHandlerBudget)
+	if srv.ReadTimeout != defaultHTTPReadTimeout {
+		t.Fatalf("ReadTimeout = %s, want default %s", srv.ReadTimeout, defaultHTTPReadTimeout)
 	}
-	// Go starts the write deadline after the headers are read, so it must cover a
-	// full body read on top of the 120s batch handler budget; otherwise a slow
-	// batch or body read eats the handler's time.
-	if srv.WriteTimeout < srv.ReadTimeout+batchHandlerBudget {
-		t.Fatalf("WriteTimeout = %s, want >= ReadTimeout %s + batch handler budget %s", srv.WriteTimeout, srv.ReadTimeout, batchHandlerBudget)
+	// Go starts the write deadline after the headers are read, so it must cover
+	// a full body read on top of the handler budget; otherwise a slow body read
+	// eats into the handler's time.
+	if srv.WriteTimeout < srv.ReadTimeout+handlerBudget {
+		t.Fatalf("WriteTimeout = %s, want >= ReadTimeout %s + handler budget %s", srv.WriteTimeout, srv.ReadTimeout, handlerBudget)
 	}
 }
 
@@ -290,6 +337,55 @@ func TestEmbeddingRuntimeConfigHealthReturnsSafeTEIMetadata(t *testing.T) {
 	}
 	if health.CacheNamespace != testMainNamespace {
 		t.Fatalf("cache_namespace = %q", health.CacheNamespace)
+	}
+}
+
+func TestWarmupTimeoutForTEI(t *testing.T) {
+	cases := []struct {
+		name       string
+		teiTimeout time.Duration
+		want       time.Duration
+	}{
+		{name: "zero uses floor", teiTimeout: 0, want: defaultWarmupTimeout},
+		{name: "equal to floor stays floor", teiTimeout: 5 * time.Second, want: 5 * time.Second},
+		{name: "default TEI timeout honored", teiTimeout: defaultTEITimeout, want: 120 * time.Second},
+		{name: "custom TEI timeout honored", teiTimeout: 45 * time.Second, want: 45 * time.Second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := warmupTimeoutForTEI(tc.teiTimeout); got != tc.want {
+				t.Fatalf("warmupTimeoutForTEI(%s) = %s, want %s", tc.teiTimeout, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDefaultTEITimeoutIs120s(t *testing.T) {
+	if defaultTEITimeout != 120*time.Second {
+		t.Fatalf("defaultTEITimeout = %s, want 120s", defaultTEITimeout)
+	}
+}
+
+func TestTEIMaxConcurrencyFromEnv(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want int
+	}{
+		{name: "unset falls back to one", raw: "", want: 1},
+		{name: "configured two", raw: "2", want: 2},
+		{name: "zero falls back", raw: "0", want: 1},
+		{name: "negative falls back", raw: "-4", want: 1},
+		{name: "malformed falls back", raw: "many", want: 1},
+		{name: "above ceiling clamps", raw: "999", want: 32},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FD_TEI_MAX_CONCURRENCY", tc.raw)
+			if got := teiMaxConcurrencyFromEnv(); got != tc.want {
+				t.Fatalf("teiMaxConcurrencyFromEnv(%q) = %d, want %d", tc.raw, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -554,7 +650,7 @@ func TestNewHealthHandlerDrainsTEIBodyAndReusesKeepAliveConn(t *testing.T) {
 	}
 }
 
-func TestEmbeddingsHandlerKeeps30sDeadlineIndependentOfWriteTimeout(t *testing.T) {
+func TestEmbeddingsHandlerKeeps120sDeadlineIndependentOfWriteTimeout(t *testing.T) {
 	t.Setenv("FD_HTTP_READ_TIMEOUT", "")
 	t.Setenv("FD_HTTP_WRITE_TIMEOUT", "")
 
@@ -608,8 +704,8 @@ func TestEmbeddingsHandlerKeeps30sDeadlineIndependentOfWriteTimeout(t *testing.T
 	if !obs.hasDeadline {
 		t.Fatal("/v1/embeddings embedder context missing deadline")
 	}
-	if obs.remaining > 30*time.Second+500*time.Millisecond || obs.remaining < 25*time.Second {
-		t.Fatalf("/v1/embeddings remaining deadline = %s, want ~30s independent of 165s WriteTimeout", obs.remaining)
+	if obs.remaining > 120*time.Second+500*time.Millisecond || obs.remaining < 115*time.Second {
+		t.Fatalf("/v1/embeddings remaining deadline = %s, want ~120s independent of 165s WriteTimeout", obs.remaining)
 	}
 }
 
@@ -900,6 +996,8 @@ func TestTEICapabilitiesAutoDiscovery(t *testing.T) {
 			MaxBatchRequests:   4,
 			MaxClientBatchSize: 32,
 			MaxBatchTokens:     8192,
+			MaxInputLength:     2048,
+			Device:             " cuda ",
 		}, nil
 	}, nil)
 
@@ -918,7 +1016,7 @@ func TestTEICapabilitiesAutoDiscovery(t *testing.T) {
 
 	base := &handlers.RuntimeHealth{Backend: "tei", Model: testMainModelID, Dimensions: 1024, ProductionDefault: true}
 	rt := caps.RuntimeHealth(base)
-	if base.MaxBatchRequests != 0 {
+	if base.MaxBatchRequests != 0 || base.MaxInputLengthTokens != 0 || base.Device != "" {
 		t.Fatal("RuntimeHealth must not mutate base struct")
 	}
 	want := handlers.RuntimeHealth{
@@ -929,6 +1027,8 @@ func TestTEICapabilitiesAutoDiscovery(t *testing.T) {
 		MaxBatchRequests:       4,
 		MaxClientBatchSize:     32,
 		MaxBatchTokens:         8192,
+		MaxInputLengthTokens:   2048,
+		Device:                 "cuda",
 		RecommendedBatchSize:   4,
 		UpstreamTimeoutSeconds: 30,
 	}
@@ -959,8 +1059,12 @@ func TestTEICapabilitiesOverrideAndEnvClamping(t *testing.T) {
 	if got := caps.EffectiveSubBatchSize(); got != 8 {
 		t.Fatalf("explicit override EffectiveSubBatchSize = %d, want 8", got)
 	}
-	rt := caps.RuntimeHealth(&handlers.RuntimeHealth{Backend: "tei"})
-	if rt.RecommendedBatchSize != 8 || rt.UpstreamTimeoutSeconds != 45 || rt.MaxClientBatchSize != 16 {
+	base := &handlers.RuntimeHealth{Backend: "tei", MaxInputLengthTokens: 4096, Device: "cpu"}
+	rt := caps.RuntimeHealth(base)
+	if base.MaxInputLengthTokens != 4096 || base.Device != "cpu" {
+		t.Fatal("RuntimeHealth must not mutate base struct")
+	}
+	if rt.RecommendedBatchSize != 8 || rt.UpstreamTimeoutSeconds != 45 || rt.MaxClientBatchSize != 16 || rt.MaxInputLengthTokens != 4096 || rt.Device != "cpu" {
 		t.Fatalf("unexpected RuntimeHealth with override: %+v", rt)
 	}
 }
@@ -972,7 +1076,7 @@ func TestHealthProbeLazilyDiscoversTEIInfo(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		case "/info":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"max_batch_requests":4,"max_client_batch_size":32,"max_batch_tokens":8192}`))
+			_, _ = w.Write([]byte(`{"max_batch_requests":4,"max_client_batch_size":32,"max_batch_tokens":8192,"max_input_length":2048,"device":"cuda"}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -1007,7 +1111,10 @@ func TestHealthProbeLazilyDiscoversTEIInfo(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal health: %v", err)
 	}
-	if resp.Runtime == nil || resp.Runtime.MaxBatchRequests != 4 || resp.Runtime.RecommendedBatchSize != 4 || resp.Runtime.MaxBatchTokens != 8192 {
+	if resp.Device != "cuda" {
+		t.Fatalf("top-level device = %q, want cuda", resp.Device)
+	}
+	if resp.Runtime == nil || resp.Runtime.MaxBatchRequests != 4 || resp.Runtime.RecommendedBatchSize != 4 || resp.Runtime.MaxBatchTokens != 8192 || resp.Runtime.MaxInputLengthTokens != 2048 || resp.Runtime.Device != "cuda" {
 		t.Fatalf("expected lazily discovered runtime capabilities in /health, got %+v", resp.Runtime)
 	}
 }
@@ -1077,5 +1184,155 @@ func TestNewHTTPServerWithTEITimeoutExpandsDefaultWriteDeadline(t *testing.T) {
 	srvLongTEI := newHTTPServerWithTEITimeout(":8000", http.NewServeMux(), 180*time.Second, nil)
 	if srvLongTEI.WriteTimeout != 225*time.Second {
 		t.Fatalf("WriteTimeout with 180s TEI timeout = %s, want 225s (35s+180s+10s)", srvLongTEI.WriteTimeout)
+	}
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type shutdownTestEmbedder struct {
+	started chan struct{}
+	release chan struct{}
+	done    chan struct{}
+	block   bool
+	ignore  bool
+}
+
+func (e *shutdownTestEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	if e.started != nil {
+		select {
+		case <-e.started:
+		default:
+			close(e.started)
+		}
+	}
+	if e.done != nil {
+		defer close(e.done)
+	}
+	if e.block {
+		if e.ignore {
+			<-e.release
+		} else {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-e.release:
+			}
+		}
+	}
+	out := make([][]float32, len(texts))
+	for i := range texts {
+		out[i] = []float32{1}
+	}
+	return out, nil
+}
+
+func newTestQueueEngine(t *testing.T, emb embed.Embedder, shutdownTimeout time.Duration, logBuf io.Writer) (engine *gin.Engine, stop func()) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	state := lifecycle.NewState()
+	state.MarkWarmupDone()
+	logger := slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	stop = mountQueueRoutes(r, queueRoutesConfig{
+		queueLimits: queueLimits{
+			queueCap:         8,
+			resultMaxBytes:   1 << 20,
+			resultMaxEntries: 16,
+			batchMaxSize:     4,
+			batchWindow:      5 * time.Millisecond,
+		},
+		modelID:         "test-model",
+		embeddingClient: emb,
+		lifecycleState:  state,
+		userRateLimit:   func(c *gin.Context) { c.Next() },
+		shutdownTimeout: shutdownTimeout,
+		logger:          logger,
+	})
+	return r, stop
+}
+
+func submitQueueTestRequest(t *testing.T, r *gin.Engine) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/v1/queue", strings.NewReader(`{"input":"hello"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("POST /v1/queue status = %d body=%s, want 202", w.Code, w.Body.String())
+	}
+}
+
+func TestResolveQueueShutdownTimeout(t *testing.T) {
+	if got := resolveQueueShutdownTimeout(0); got != defaultTEITimeout {
+		t.Fatalf("resolveQueueShutdownTimeout(0) = %s, want %s", got, defaultTEITimeout)
+	}
+	if got := resolveQueueShutdownTimeout(-time.Second); got != defaultTEITimeout {
+		t.Fatalf("resolveQueueShutdownTimeout(-1s) = %s, want %s", got, defaultTEITimeout)
+	}
+	if got := resolveQueueShutdownTimeout(45 * time.Second); got != 45*time.Second {
+		t.Fatalf("resolveQueueShutdownTimeout(45s) = %s, want 45s", got)
+	}
+}
+
+func TestMountQueueRoutesShutdownWaitsAndLogsConfiguredTimeout(t *testing.T) {
+	emb := &shutdownTestEmbedder{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		done:    make(chan struct{}),
+		block:   true,
+		ignore:  true,
+	}
+	var logBuf syncLogBuffer
+	r, stop := newTestQueueEngine(t, emb, 60*time.Millisecond, &logBuf)
+	submitQueueTestRequest(t, r)
+
+	<-emb.started
+	start := time.Now()
+	stop()
+	elapsed := time.Since(start)
+	close(emb.release)
+	<-emb.done
+
+	if elapsed < 50*time.Millisecond {
+		t.Fatalf("stop returned after %s, expected to wait for ~60ms shutdownTimeout", elapsed)
+	}
+	if !strings.Contains(logBuf.String(), "60ms") {
+		t.Fatalf("expected timeout warning to include configured timeout 60ms, got log: %s", logBuf.String())
+	}
+}
+
+func TestMountQueueRoutesShutdownDrainsWithinTimeout(t *testing.T) {
+	emb := &shutdownTestEmbedder{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		done:    make(chan struct{}),
+		block:   true,
+		ignore:  false,
+	}
+	var logBuf syncLogBuffer
+	r, stop := newTestQueueEngine(t, emb, 500*time.Millisecond, &logBuf)
+	submitQueueTestRequest(t, r)
+
+	<-emb.started
+	stop()
+	<-emb.done
+
+	if strings.Contains(logBuf.String(), "did not stop within shutdown timeout") {
+		t.Fatalf("unexpected shutdown timeout warning: %s", logBuf.String())
 	}
 }

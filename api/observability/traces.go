@@ -2,12 +2,15 @@ package observability
 
 import (
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"fd-api/handlers"
+	"fd-api/internal/envutil"
+	"fd-api/internal/reqctx"
 
 	"github.com/gin-gonic/gin"
 )
@@ -21,13 +24,19 @@ const (
 
 // TraceEntry is one request trace exposed by GET /v1/traces.
 type TraceEntry struct {
-	Timestamp  time.Time `json:"timestamp"`
-	LatencyMS  int64     `json:"latency_ms"`
-	Status     int       `json:"status"`
-	ModelID    string    `json:"model_id"`
-	RequestID  string    `json:"request_id"`
-	Path       string    `json:"path"`
-	Dimensions int       `json:"dimensions"`
+	Timestamp     time.Time `json:"timestamp"`
+	LatencyMS     int64     `json:"latency_ms"`
+	Status        int       `json:"status"`
+	ModelID       string    `json:"model_id"`
+	RequestID     string    `json:"request_id"`
+	Path          string    `json:"path"`
+	Dimensions    int       `json:"dimensions"`
+	Route         string    `json:"route"`
+	Cache         string    `json:"cache"`
+	ErrorCode     string    `json:"error_code"`
+	InputCount    int       `json:"input_count"`
+	TEIAttempts   int       `json:"tei_attempts"`
+	TEIDurationMS int64     `json:"tei_duration_ms"`
 }
 
 // TraceStore keeps a concurrency-safe ring buffer of recent request traces.
@@ -55,7 +64,7 @@ func NewTraceStore(capacity int, enabled bool) *TraceStore {
 
 // NewTraceStoreFromEnv creates the default store. FD_TRACES_ENABLED defaults true.
 func NewTraceStoreFromEnv() *TraceStore {
-	return NewTraceStore(defaultTraceCapacity, tracesEnabledFromEnv())
+	return NewTraceStore(defaultTraceCapacity, envutil.BoolOrDefault("FD_TRACES_ENABLED", true))
 }
 
 // Enabled reports whether trace recording is active on this store.
@@ -71,16 +80,25 @@ func (s *TraceStore) Middleware(modelID string) gin.HandlerFunc {
 			c.Next()
 			return
 		}
+		stats := reqctx.NewRequestStats()
+		c.Request = c.Request.WithContext(reqctx.WithRequestStats(c.Request.Context(), stats))
 		started := time.Now()
 		c.Next()
+		inputCount, teiAttempts, teiDuration := stats.Snapshot()
 		s.Add(TraceEntry{
-			Timestamp:  time.Now().UTC(),
-			LatencyMS:  time.Since(started).Milliseconds(),
-			Status:     c.Writer.Status(),
-			ModelID:    firstNonEmpty(c.Writer.Header().Get("X-Model-Id"), modelID),
-			RequestID:  c.Writer.Header().Get("X-Request-Id"),
-			Path:       c.Request.URL.Path,
-			Dimensions: parseDimensionHeader(c.Writer.Header().Get("X-Dimensions")),
+			Timestamp:     time.Now().UTC(),
+			LatencyMS:     time.Since(started).Milliseconds(),
+			Status:        c.Writer.Status(),
+			ModelID:       firstNonEmpty(c.Writer.Header().Get("X-Model-Id"), modelID),
+			RequestID:     c.Writer.Header().Get("X-Request-Id"),
+			Path:          c.Request.URL.Path,
+			Dimensions:    parseDimensionHeader(c.Writer.Header().Get("X-Dimensions")),
+			Route:         c.FullPath(),
+			Cache:         c.Writer.Header().Get(handlers.HeaderCache),
+			ErrorCode:     c.GetString(handlers.ContextKeyErrorCode),
+			InputCount:    inputCount,
+			TEIAttempts:   teiAttempts,
+			TEIDurationMS: teiDuration.Milliseconds(),
 		})
 	}
 }
@@ -169,11 +187,6 @@ func truncateUTF8Clone(s string, maxBytes int) string {
 		i += size
 	}
 	return b.String()
-}
-
-func tracesEnabledFromEnv() bool {
-	value := strings.TrimSpace(os.Getenv("FD_TRACES_ENABLED"))
-	return value == "" || strings.EqualFold(value, "true")
 }
 
 func parseDimensionHeader(value string) int {

@@ -1,14 +1,15 @@
 package handlers
 
 import (
+	"bytes"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
-	"log/slog"
 )
 
 func TestRecoveryMiddlewareCatchesPanicWithEnvelope(t *testing.T) {
@@ -66,6 +67,31 @@ func TestRecoveryMiddlewarePassesThroughHappyPath(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "world") {
 		t.Errorf("body = %s, want contains 'world'", w.Body.String())
+	}
+}
+
+func TestRecoveryMiddlewareLogsRequestIDAttribute(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	w := httptest.NewRecorder()
+	r := gin.New()
+	r.Use(RecoveryMiddleware(logger))
+	r.GET("/panic", func(c *gin.Context) {
+		c.Header("X-Request-Id", "req-panic-7")
+		panic("boom")
+	})
+	req := httptest.NewRequest(http.MethodGet, "/panic", http.NoBody)
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), "request_id=req-panic-7") {
+		t.Fatalf("response body = %s, want request_id=req-panic-7", w.Body.String())
+	}
+	if !strings.Contains(logBuf.String(), "request_id=req-panic-7") {
+		t.Fatalf("panic log = %s, want request_id=req-panic-7", logBuf.String())
 	}
 }
 

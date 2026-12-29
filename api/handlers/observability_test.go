@@ -81,6 +81,133 @@ func TestInfoHandlerReportsModelLifecycleState(t *testing.T) {
 	}
 }
 
+func TestInfoHandlerReportsLiveRuntimeCapabilities(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	state := lifecycle.NewState()
+	state.MarkWarmupDone()
+	baseRuntime := func() *RuntimeHealth {
+		return &RuntimeHealth{Backend: testTEIBackend, Model: testModelID, Dimensions: 1024}
+	}
+	cases := []struct {
+		name         string
+		runtime      func() *RuntimeHealth
+		wantMaxInput int
+		wantMaxBatch int
+		wantDevice   string
+	}{
+		{
+			name: "non_default_live_metadata",
+			runtime: func() *RuntimeHealth {
+				rt := baseRuntime()
+				rt.MaxInputLengthTokens = 2048
+				rt.MaxClientBatchSize = 8
+				rt.Device = "cuda"
+				return rt
+			},
+			wantMaxInput: 2048,
+			wantMaxBatch: 8,
+			wantDevice:   "cuda",
+		},
+		{
+			name: "batch_size_from_recommended_when_client_size_unset",
+			runtime: func() *RuntimeHealth {
+				rt := baseRuntime()
+				rt.MaxBatchRequests = 4
+				rt.RecommendedBatchSize = 12
+				return rt
+			},
+			wantMaxInput: defaultModelMaxInputLengthTokens,
+			wantMaxBatch: 12,
+			wantDevice:   defaultModelDevice,
+		},
+		{
+			name: "batch_size_from_max_batch_requests",
+			runtime: func() *RuntimeHealth {
+				rt := baseRuntime()
+				rt.MaxBatchRequests = 4
+				return rt
+			},
+			wantMaxInput: defaultModelMaxInputLengthTokens,
+			wantMaxBatch: 4,
+			wantDevice:   defaultModelDevice,
+		},
+		{
+			name:         "defaults_when_runtime_unset",
+			runtime:      baseRuntime,
+			wantMaxInput: defaultModelMaxInputLengthTokens,
+			wantMaxBatch: defaultModelMaxBatchSize,
+			wantDevice:   defaultModelDevice,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := gin.New()
+			r.GET("/info", NewInfoHandler(buildinfo.Info{Version: testVersion200, Model: testModelID}, tc.runtime(), state))
+			model := onlyModel(t, serveInfo(t, r))
+			if model.ID != testModelID || len(model.Dimensions) != 2 || !model.Loaded || !model.WarmupDone {
+				t.Fatalf("unexpected model metadata: %+v", model)
+			}
+			if model.MaxInputLengthTokens != tc.wantMaxInput {
+				t.Fatalf("max_input_length_tokens = %d, want %d", model.MaxInputLengthTokens, tc.wantMaxInput)
+			}
+			if model.MaxBatchSize != tc.wantMaxBatch {
+				t.Fatalf("max_batch_size = %d, want %d", model.MaxBatchSize, tc.wantMaxBatch)
+			}
+			if model.Device != tc.wantDevice {
+				t.Fatalf("device = %q, want %q", model.Device, tc.wantDevice)
+			}
+		})
+	}
+}
+
+func TestInfoHandlerResolvesRuntimeProvidersPerRequest(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	state := lifecycle.NewState()
+	state.MarkWarmupDone()
+	base := &RuntimeHealth{
+		Backend:              testTEIBackend,
+		Model:                testModelID,
+		Dimensions:           1024,
+		MaxInputLengthTokens: 1024,
+		MaxClientBatchSize:   2,
+		Device:               "cpu",
+	}
+	providerCalls := 0
+	nilProvider := func() *RuntimeHealth { return nil }
+	liveProvider := func() *RuntimeHealth {
+		providerCalls++
+		if providerCalls == 2 {
+			return nil
+		}
+		return &RuntimeHealth{
+			Backend:              testTEIBackend,
+			Model:                testModelID,
+			Dimensions:           1024,
+			MaxInputLengthTokens: 4096,
+			MaxClientBatchSize:   16,
+			Device:               "cuda",
+		}
+	}
+	r := gin.New()
+	r.GET("/info", NewInfoHandler(buildinfo.Info{Version: testVersion200, Model: testModelID}, base, state, nilProvider, liveProvider))
+
+	live := onlyModel(t, serveInfo(t, r))
+	if live.MaxInputLengthTokens != 4096 || live.MaxBatchSize != 16 || live.Device != "cuda" {
+		t.Fatalf("live provider model = %+v, want max_input=4096 max_batch=16 device=cuda", live)
+	}
+	if providerCalls != 1 {
+		t.Fatalf("provider calls after first request = %d, want 1", providerCalls)
+	}
+
+	fallback := onlyModel(t, serveInfo(t, r))
+	if fallback.MaxInputLengthTokens != 1024 || fallback.MaxBatchSize != 2 || fallback.Device != "cpu" {
+		t.Fatalf("nil provider fallback model = %+v, want max_input=1024 max_batch=2 device=cpu", fallback)
+	}
+	if providerCalls != 2 {
+		t.Fatalf("provider calls after second request = %d, want 2", providerCalls)
+	}
+}
+
 func TestHealthcheckAliasUsesHealthResponse(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()

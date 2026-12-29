@@ -6,8 +6,10 @@ import (
 	"slices"
 	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"fd-api/embed"
+	"fd-api/internal/reqctx"
 
 	"github.com/gin-gonic/gin"
 	"log/slog"
@@ -65,6 +67,8 @@ func (h *V1BatchHandler) CreateBatch(c *gin.Context) {
 	if !validateV1BatchRequest(c, req.Batches) {
 		return
 	}
+	flatTexts := slices.Concat(req.Batches...)
+	reqctx.RecordInputCount(c.Request.Context(), len(flatTexts))
 
 	timeout := h.requestTimeout
 	if timeout <= 0 {
@@ -72,8 +76,6 @@ func (h *V1BatchHandler) CreateBatch(c *gin.Context) {
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
 	defer cancel()
-
-	flatTexts := slices.Concat(req.Batches...)
 	vectors, _, err := loadBatchEmbeddings(ctx, h.cache, h.embedder, flatTexts, canonicalEmbeddingDim, resolveSubBatchSize(h.subBatchSizeFn))
 	if err != nil {
 		writeEmbeddingBackendError(ctx, c, h.logger, "v1 batch embedding error", err, "batch_count", len(req.Batches), "input_count", len(flatTexts))
@@ -102,7 +104,7 @@ func validateV1BatchRequest(c *gin.Context, batches [][]string) bool {
 			return false
 		}
 		for j, text := range batch {
-			if len(text) > maxBatchInputChars {
+			if utf8.RuneCountInString(text) > maxBatchInputChars {
 				WriteError(c, CodeInputTooLong, "batches["+strconv.Itoa(i)+"]["+strconv.Itoa(j)+"]", "batches["+strconv.Itoa(i)+"]["+strconv.Itoa(j)+"] exceeds max length "+strconv.Itoa(maxBatchInputChars)+" chars")
 				return false
 			}

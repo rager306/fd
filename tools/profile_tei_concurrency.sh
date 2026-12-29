@@ -2,6 +2,9 @@
 set -euo pipefail
 
 OUT=${1:-benchmark-results/te-concurrency-profile-m042-s01.md}
+# Default stack does not host-expose TEI; start the opt-in debugging overlay
+# (docker compose -f docker-compose.yaml -f docker-compose.override.yaml -f docker-compose.debug.yaml up -d tei)
+# or override TEI_BASE.
 TEI_BASE=${TEI_BASE:-http://localhost:30080}
 MODEL=${MODEL:-deepvk/USER-bge-m3}
 CONTAINER=${TEI_CONTAINER:-fd_tei}

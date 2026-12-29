@@ -29,91 +29,16 @@ Daily-archive НЕ модифицирует fd. Документ `/root/fd-v2.md
 
 ---
 
-## 1. Текущее состояние fd (наблюдаемое, 2026-06-13)
+## 1. Текущее состояние fd (архивировано; baseline 2026-06-13)
 
-### 1.1 Работающие endpoints
-
-| Method | Path | Status | Behavior |
-|---|---|---|---|
-| GET | `/health` | 200 | `{"status":"ok","time":"2026-06-13T16:33:15Z"}` — shallow check, не проверяет model load |
-| POST | `/v1/embeddings` (OpenAI shape) | 200 | Возвращает embeddings, model `deepvk/USER-bge-m3`, dims 1024/512 |
-
-### 1.2 OpenAI shape (единственная рабочая)
-
-```http
-POST /v1/embeddings
-Content-Type: application/json
-
-{
-  "input": ["text 1", "text 2", ...],  // required, non-empty array of strings
-  "dimensions": 1024                    // optional, must be 1024 or 512
-}
-```
-
-Response (200):
-```json
-{
-  "object": "list",
-  "data": [
-    {"object": "embedding", "embedding": [0.003, ...], "index": 0, "dimensions": 1024}
-  ],
-  "model": "deepvk/USER-bge-m3",
-  "usage": {"prompt_tokens": 1, "total_tokens": 1}
-}
-```
-
-### 1.3 НЕ работающие/отсутствующие endpoints
-
-| Method | Path | Status | Issue |
-|---|---|---|---|
-| GET | `/version` | 404 | Нет version info |
-| GET | `/info` или `/v1/models` | 404 | Нет списка моделей |
-| GET | `/metrics` | 404 | Нет Prometheus metrics |
-| GET | `/v1/healthcheck` | 404 | Нет alias для /health |
-| GET | `/ready` | 404 | Нет Kubernetes readiness probe |
-| GET | `/live` | 404 | Нет Kubernetes liveness probe |
-| GET | `/docs` | 404 | Нет Swagger UI |
-| GET | `/openapi.json` | 404 | Нет OpenAPI schema |
-| POST | `/embed` (TEI shape) | 404 | Не поддерживает TEI shape |
-| POST | `/v1/batch` | 404 | Нет dedicated batch endpoint |
-
-### 1.4 Наблюдаемые баги (12 probe tests)
-
-| # | Сценарий | Response | Status | Severity |
-|---|---|---|---|---|
-| B1 | `{"input":[]}` | `{"error":"input is required"}` | 400 | OK (валидно) |
-| B2 | `{"input":["test"],"dimensions":99999}` | `{"error":"dimensions must be 1024 or 512"}` | 400 | OK |
-| B3 | `{"input":["test"],"dimensions":0}` | `{"error":"dimensions must be 1024 or 512"}` | 400 | OK |
-| **B4** | **1MB текст в input** | **TIMEOUT 10s (нет error response)** | — | **P0 silent hang** |
-| B5 | `{"input":[123]}` (non-string) | `{"error":"json: cannot unmarshal array into Go value of type string"}` | 400 | P1 — leaky Go-isms |
-| B6 | malformed JSON `{bad json` | `{"error":"invalid character 'b' looking for beginning of object key string"}` | 400 | P1 — leaky parser error |
-| **B7** | `{}` (missing input) | `{"error":"unexpected end of JSON input"}` | 400 | **P1 — misleading** |
-| **B8** | **10 inputs (warm model)** | **TIMEOUT 10s (должно быть < 1s)** | — | **P0 performance** |
-| **B9** | **100 inputs** | **500 Internal Server Error (silent)** | 500 | **P0 silent failure** |
-| B10 | GET `/v1/embeddings` | `404 page not found` | 404 | P1 — should be 405 |
-| B11 | Response headers | **empty** (no Server, no X-*, no Cache-*, no ETag) | — | P1 — no observability |
-| B12 | Successful response headers | **только `Date`, `Content-Length`** | 200 | P1 — no X-Request-Id, no X-Cache |
-
-### 1.5 Отсутствующие response headers (на всех responses)
-
-- `Server: fd/<version>` — server identification
-- `X-Request-Id` — caller-passed или server-generated
-- `X-Model-Id` — какая модель использовалась
-- `X-Dimensions` — actual dims
-- `X-Cache: HIT|MISS` — cache status (если есть cache)
-- `X-RateLimit-Limit/Remaining/Reset` — rate limit status
-- `Retry-After` — на 429/503
-- `Connection: keep-alive` — connection reuse
-- `ETag`, `Cache-Control` — response caching
-
-### 1.6 Отсутствующая OpenAPI schema
-
-Нет `/openapi.json`, нет `/docs`. Caller не может:
-- Узнать полный список endpoints
-- Узнать точный request/response shape
-- Узнать error response shape
-- Узнать headers
-- Узнать rate limits
+> **Archived / retired:** The original 2026-06-13 probe tables (§1.1–§1.6), which listed `/version`, `/info`, `/metrics`, `/v1/healthcheck`, `/ready`, `/live`, `/docs`, `/openapi.json`, and `/v1/batch` as `404` and reported missing headers/OpenAPI schema, have been retired because those endpoints, headers, and OpenAPI schema are now implemented.
+>
+> For the authoritative live endpoint catalog (all 27 paths / 31 operations), auth requirements, response headers, and runtime behavior, see:
+> - [docs/same-host-embedding-service-contract.md §1](./same-host-embedding-service-contract.md#1-endpoints)
+> - `GET /openapi.json` ([`api/openapi/openapi.json`](../api/openapi/openapi.json))
+> - `GET /help` (JSON or `?format=text`)
+>
+> Use `git log -p -- docs/fd-v2.md` if you need the original 2026-06-13 probe snapshot. Section 3 (`Error catalog`) below remains referenced by `api/handlers/errors.go` and `api/handlers/notfound.go`.
 
 ---
 
@@ -124,7 +49,7 @@ Response (200):
 **R-P0-1**: Input length validation
 - Лимит BGE-M3 равен **8192 токенам**, не символам. API middleware не должен оценивать токены через `len(text)` или коэффициент chars/token: это неверно для русского и multilingual corpus.
 - TEI отправляется с `truncate: true`, поэтому превышение токенового лимита обрезается backend-ом. Transport-level guards остаются отдельными char/byte лимитами: aggregate `/v1/embeddings` input >1,200,000 chars → `413 payload_too_large`; `/embeddings/batch` и `/v1/batch` input >2048 chars, а также `user` >256 bytes → `413 input_too_long`.
-- `GET /info` обязан возвращать `max_input_length_tokens=8192`. Transport-level body/aggregate guards остаются отдельными byte/char safety limits и не выдаются за model capability.
+- `GET /info` обязан возвращать `max_input_length_tokens` из live TEI `GET /info` (`max_input_length`), с fallback `8192`, когда TEI не сообщает значение; `max_batch_size` следует live client/recommended batch bound (fallback `32`), а `device` — live runtime metadata (fallback `cpu`). Transport-level body/aggregate guards остаются отдельными byte/char safety limits и не выдаются за model capability.
 
 **R-P0-2**: Batch size validation
 - Если `len(input) > MAX_BATCH_SIZE` (`128` на `/v1/embeddings` и `/embeddings/batch`; `/v1/batch` — до 100 групп по 32), вернуть **413**:
@@ -178,7 +103,7 @@ Response (200):
       "max_batch_size": 32,
       "loaded": true,
       "warmup_done": true,
-      "device": "cuda:0"
+      "device": "cpu"
     }
   ]
 }
@@ -306,7 +231,7 @@ fd_model_loaded 1
   "time": "2026-06-13T16:33:15Z",
   "model_loaded": true,
   "warmup_done": true,
-  "device": "cuda:0",
+  "device": "cpu",
   "last_inference_at": "2026-06-13T16:33:00Z",
   "in_flight_requests": 3
 }

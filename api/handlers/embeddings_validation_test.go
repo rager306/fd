@@ -2,7 +2,9 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -165,4 +167,105 @@ func TestHandleEmbeddingsBindErrorClassifiesFieldAndRootTypes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateEmbeddingsInputLengthsCountsRunes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	// "я" is 2 UTF-8 bytes, so MaxTotalInputChars Cyrillic runes exceed MaxTotalInputChars bytes.
+	exact := strings.Repeat("я", MaxTotalInputChars)
+	half := strings.Repeat("я", MaxTotalInputChars/2)
+
+	t.Run("accepts_aggregate_cyrillic_at_rune_limit", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		if !validateEmbeddingsInputLengths(c, []string{half, half}) {
+			t.Fatalf("expected %d Cyrillic runes (%d bytes) to be accepted; status=%d body=%s",
+				MaxTotalInputChars, len(half)*2, w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("rejects_aggregate_cyrillic_above_rune_limit", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		if validateEmbeddingsInputLengths(c, []string{exact, "я"}) {
+			t.Fatalf("expected %d Cyrillic runes to be rejected", MaxTotalInputChars+1)
+		}
+		assertValidationErrorEnvelope(t, w, http.StatusRequestEntityTooLarge, CodePayloadTooLarge, "input")
+		wantCount := fmt.Sprintf("%d chars", MaxTotalInputChars+1)
+		if !strings.Contains(w.Body.String(), wantCount) {
+			t.Fatalf("error message should report rune count %q, got %s", wantCount, w.Body.String())
+		}
+	})
+
+	t.Run("handler_accepts_cyrillic_over_byte_limit", func(t *testing.T) {
+		r := gin.New()
+		r.POST("/v1/embeddings", func(c *gin.Context) {
+			if _, ok := BindAndValidateEmbeddingsRequest(c); !ok {
+				return
+			}
+			c.Status(http.StatusOK)
+		})
+		body := `{"input":"` + exact + `"}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("HTTP = %d, want 200; body=%s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("user_limit_remains_bytes", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		user := strings.Repeat("я", MaxUserIDChars/2+1) // > MaxUserIDChars bytes, < MaxUserIDChars runes
+		if validateEmbeddingsUser(c, &user) {
+			t.Fatalf("expected user with %d bytes (%d Cyrillic runes) to be rejected", len(user), MaxUserIDChars/2+1)
+		}
+		assertValidationErrorEnvelope(t, w, http.StatusRequestEntityTooLarge, CodeInputTooLong, "user")
+	})
+}
+
+func TestLegacyBatchInputLengthCountsRunes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("accepts_2048_cyrillic_runes", func(t *testing.T) {
+		embedder := &mockEmbedder{embedFunc: func(_ context.Context, texts []string) ([][]float32, error) {
+			return [][]float32{deterministicTestVector(texts[0])}, nil
+		}}
+		r := gin.New()
+		r.POST("/embeddings/batch", NewBatchHandler(embedder, &mockEmbeddingCache{}, "test-model", testLogger()).CreateBatchEmbeddings)
+
+		body, err := json.Marshal(gin.H{"inputs": []string{strings.Repeat("я", maxBatchInputChars)}})
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
+		}
+		w := postJSON(r, "/embeddings/batch", string(body))
+		if w.Code != http.StatusOK {
+			t.Fatalf("HTTP = %d, want 200; body=%s", w.Code, w.Body.String())
+		}
+		if embedder.calls != 1 {
+			t.Fatalf("embedder calls = %d, want 1", embedder.calls)
+		}
+	})
+
+	t.Run("rejects_2049_cyrillic_runes", func(t *testing.T) {
+		embedder := &mockEmbedder{embedFunc: func(context.Context, []string) ([][]float32, error) {
+			t.Fatal("embedder should not be called for invalid input")
+			return nil, nil
+		}}
+		r := gin.New()
+		r.POST("/embeddings/batch", NewBatchHandler(embedder, &mockEmbeddingCache{}, "test-model", testLogger()).CreateBatchEmbeddings)
+
+		body, err := json.Marshal(gin.H{"inputs": []string{"ok", strings.Repeat("я", maxBatchInputChars+1)}})
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
+		}
+		w := postJSON(r, "/embeddings/batch", string(body))
+		assertValidationErrorEnvelope(t, w, http.StatusRequestEntityTooLarge, CodeInputTooLong, "inputs[1]")
+		if embedder.calls != 0 {
+			t.Fatalf("embedder calls = %d, want 0", embedder.calls)
+		}
+	})
 }

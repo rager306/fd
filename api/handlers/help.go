@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"fd-api/batch"
 	"fd-api/buildinfo"
 	"fd-api/embed"
 	"fd-api/internal/embedkit"
@@ -36,17 +37,21 @@ const (
 // HelpOptions configures live runtime metadata and feature flags reported by
 // GET /help. Never pass secrets or internal backend URLs into this struct.
 type HelpOptions struct {
-	BuildInfo           buildinfo.Info
-	Runtime             *RuntimeHealth
-	RuntimeProvider     func() *RuntimeHealth
-	State               *lifecycle.State
-	QueueEnabled        bool
-	BatchEnabled        bool
-	CoalescingEnabled   bool
-	RateLimitingEnabled bool
-	TracesEnabled       bool
-	MaxInFlightCapacity int64
-	ValkeyConfigured    bool
+	BuildInfo              buildinfo.Info
+	Runtime                *RuntimeHealth
+	RuntimeProvider        func() *RuntimeHealth
+	State                  *lifecycle.State
+	QueueEnabled           bool
+	BatchEnabled           bool
+	CoalescingEnabled      bool
+	RateLimitingEnabled    bool
+	TracesEnabled          bool
+	MaxInFlightCapacity    int64
+	ValkeyConfigured       bool
+	BatchMaxFileBytes      int64
+	BatchMaxStorageBytes   int64
+	BatchMaxRequests       int
+	BatchLocalAutoMaxTexts int
 }
 
 // HelpDocs lists machine- and human-readable documentation endpoints.
@@ -110,6 +115,10 @@ type HelpLimits struct {
 	LegacyBatchMaxInputs     int   `json:"legacy_batch_max_inputs"`
 	BatchMaxCharsPerInput    int   `json:"batch_max_chars_per_input"`
 	CacheDeleteMaxInputs     int   `json:"cache_delete_max_inputs"`
+	BatchMaxFileBytes        int64 `json:"batch_max_file_bytes,omitempty"`
+	BatchMaxStorageBytes     int64 `json:"batch_max_storage_bytes,omitempty"`
+	BatchMaxRequests         int   `json:"batch_max_requests,omitempty"`
+	BatchLocalAutoMaxTexts   int   `json:"batch_local_auto_max_texts,omitempty"`
 }
 
 // HelpEndpoint describes one HTTP operation exposed by the service.
@@ -193,6 +202,7 @@ func buildHelpResponse(info buildinfo.Info, opts HelpOptions) HelpResponse {
 	maxClientBatchSize := 0
 	recommendedBatchSize := 0
 	upstreamTimeoutSec := 0
+	maxInputTokens := defaultModelMaxInputLengthTokens
 	teiChunkSize := embedkit.MaxChunkSize
 	if rt != nil {
 		if rt.Backend != "" {
@@ -206,6 +216,9 @@ func buildHelpResponse(info buildinfo.Info, opts HelpOptions) HelpResponse {
 		maxClientBatchSize = rt.MaxClientBatchSize
 		recommendedBatchSize = rt.RecommendedBatchSize
 		upstreamTimeoutSec = rt.UpstreamTimeoutSeconds
+		if rt.MaxInputLengthTokens > 0 {
+			maxInputTokens = rt.MaxInputLengthTokens
+		}
 		teiChunkSize = embedkit.NormalizeChunkSize(recommendedBatchSize, embedkit.MaxChunkSize)
 	}
 	if modelID == "" {
@@ -219,6 +232,37 @@ func buildHelpResponse(info buildinfo.Info, opts HelpOptions) HelpResponse {
 		ready = opts.State.IsReady()
 		warmupDone = opts.State.IsWarmupDone()
 		shuttingDown = opts.State.IsShuttingDown()
+	}
+
+	limits := HelpLimits{
+		MaxRequestBodyBytes:      MaxRequestBodyBytes,
+		EmbeddingsMaxInputs:      MaxEmbeddingsBatchSize,
+		EmbeddingsMaxTotalChars:  MaxTotalInputChars,
+		EmbeddingsMaxUserBytes:   MaxUserIDChars,
+		EmbeddingsTEIChunkSize:   teiChunkSize,
+		V1BatchMaxGroups:         maxV1BatchGroups,
+		V1BatchMaxInputsPerGroup: maxV1BatchInputs,
+		LegacyBatchMaxInputs:     maxLegacyBatchInputs,
+		BatchMaxCharsPerInput:    maxBatchInputChars,
+		CacheDeleteMaxInputs:     MaxEmbeddingsBatchSize,
+	}
+	if opts.BatchEnabled {
+		limits.BatchMaxFileBytes = opts.BatchMaxFileBytes
+		if limits.BatchMaxFileBytes <= 0 {
+			limits.BatchMaxFileBytes = batch.DefaultMaxFileBytes
+		}
+		limits.BatchMaxStorageBytes = opts.BatchMaxStorageBytes
+		if limits.BatchMaxStorageBytes <= 0 {
+			limits.BatchMaxStorageBytes = batch.DefaultMaxStorageBytes
+		}
+		limits.BatchMaxRequests = opts.BatchMaxRequests
+		if limits.BatchMaxRequests <= 0 {
+			limits.BatchMaxRequests = batch.DefaultMaxRequestsPerBatch
+		}
+		limits.BatchLocalAutoMaxTexts = opts.BatchLocalAutoMaxTexts
+		if limits.BatchLocalAutoMaxTexts <= 0 {
+			limits.BatchLocalAutoMaxTexts = batch.DefaultLocalAutoMaxTexts
+		}
 	}
 
 	return HelpResponse{
@@ -238,7 +282,7 @@ func buildHelpResponse(info buildinfo.Info, opts HelpOptions) HelpResponse {
 			DefaultDimensions:      canonicalEmbeddingDim,
 			EncodingFormats:        []string{embed.EncodingFormatFloat, embed.EncodingFormatBase64},
 			DefaultEncodingFormat:  embed.EncodingFormatFloat,
-			MaxInputTokens:         defaultModelMaxInputLengthTokens,
+			MaxInputTokens:         maxInputTokens,
 			CacheNamespace:         cacheNamespace,
 			MaxBatchRequests:       maxBatchRequests,
 			MaxClientBatchSize:     maxClientBatchSize,
@@ -265,18 +309,7 @@ func buildHelpResponse(info buildinfo.Info, opts HelpOptions) HelpResponse {
 			L1CacheEnabled:      true,
 			L2ValkeyConfigured:  opts.ValkeyConfigured,
 		},
-		Limits: HelpLimits{
-			MaxRequestBodyBytes:      MaxRequestBodyBytes,
-			EmbeddingsMaxInputs:      MaxEmbeddingsBatchSize,
-			EmbeddingsMaxTotalChars:  MaxTotalInputChars,
-			EmbeddingsMaxUserBytes:   MaxUserIDChars,
-			EmbeddingsTEIChunkSize:   teiChunkSize,
-			V1BatchMaxGroups:         maxV1BatchGroups,
-			V1BatchMaxInputsPerGroup: maxV1BatchInputs,
-			LegacyBatchMaxInputs:     maxLegacyBatchInputs,
-			BatchMaxCharsPerInput:    maxBatchInputChars,
-			CacheDeleteMaxInputs:     MaxEmbeddingsBatchSize,
-		},
+		Limits:     limits,
 		Endpoints:  helpEndpoints(opts.QueueEnabled, opts.BatchEnabled),
 		Headers:    helpHeaders(),
 		Errors:     helpErrors(),
@@ -399,7 +432,7 @@ func helpEndpoints(queueEnabled, batchEnabled bool) []HelpEndpoint {
 			Path:     "/v1/batches",
 			Auth:     helpAuthBearer,
 			Enabled:  batchEnabled,
-			Summary:  "List persistent batch jobs ordered newest-first (optional ?limit=N)",
+			Summary:  "List persistent batch jobs ordered newest-first (optional ?limit=1..100, default 20; returns effective limit)",
 			Notes:    batchNote,
 		},
 		{
@@ -757,6 +790,14 @@ func renderHelpText(resp HelpResponse) string {
 		resp.Limits.LegacyBatchMaxInputs,
 		resp.Limits.BatchMaxCharsPerInput,
 	)
+	if resp.Limits.BatchMaxFileBytes > 0 || resp.Limits.BatchMaxStorageBytes > 0 || resp.Limits.BatchMaxRequests > 0 || resp.Limits.BatchLocalAutoMaxTexts > 0 {
+		fmt.Fprintf(&b, "  batch api:       file <= %d bytes, storage <= %d bytes, requests <= %d, local_auto <= %d texts\n",
+			resp.Limits.BatchMaxFileBytes,
+			resp.Limits.BatchMaxStorageBytes,
+			resp.Limits.BatchMaxRequests,
+			resp.Limits.BatchLocalAutoMaxTexts,
+		)
+	}
 	fmt.Fprintf(&b, "  cache delete:    up to %d inputs\n", resp.Limits.CacheDeleteMaxInputs)
 
 	fmt.Fprintf(&b, "\nENDPOINTS\n")

@@ -3,9 +3,7 @@ package middleware
 import (
 	"container/list"
 	"math"
-	"os"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -203,5 +201,5 @@ func userFromValidatedRequest(c *gin.Context) string {
 
 // RateLimitEnabledFromEnv reports whether FD_RATE_LIMIT_ENABLED is active.
 func RateLimitEnabledFromEnv() bool {
-	return strings.EqualFold(os.Getenv("FD_RATE_LIMIT_ENABLED"), "true")
+	return envutil.BoolOrDefault("FD_RATE_LIMIT_ENABLED", false)
 }

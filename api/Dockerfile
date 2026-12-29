@@ -1,4 +1,6 @@
 # Stage 1: Build static binary
+# Aligned policy: api/go.mod, CI (via go-version-file), and container builders
+# all track Go 1.27.5; `make toolchain-check` enforces parity.
 FROM golang:1.27.5-alpine AS builder
 RUN apk add --no-cache git ca-certificates
 WORKDIR /app

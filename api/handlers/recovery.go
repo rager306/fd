@@ -23,18 +23,19 @@ func RecoveryMiddleware(logger *slog.Logger) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		defer func() {
 			if rec := recover(); rec != nil {
-				stack := debug.Stack()
-				logger.Error("panic recovered",
-					"panic", fmt.Sprintf("%v", rec),
-					"path", c.Request.URL.Path,
-					"method", c.Request.Method,
-					"stack", string(stack),
-				)
 				// Build a stable request_id reference for the response
 				// message. If headers middleware (S03) is wired, it will
 				// have already set X-Request-Id; we re-use that value so
 				// the body's request_id matches the response header.
 				requestID := c.Writer.Header().Get("X-Request-Id")
+				stack := debug.Stack()
+				logger.Error("panic recovered",
+					"panic", fmt.Sprintf("%v", rec),
+					"path", c.Request.URL.Path,
+					"method", c.Request.Method,
+					"request_id", requestID,
+					"stack", string(stack),
+				)
 				msg := "internal server error"
 				if requestID != "" {
 					msg = "internal server error; request_id=" + requestID

@@ -17,7 +17,7 @@ const (
 	HeaderCache                 = "X-Cache"
 	cacheHit                    = "HIT"
 	cacheMiss                   = "MISS"
-	defaultEmbeddingsReqTimeout = 30 * time.Second
+	defaultEmbeddingsReqTimeout = 120 * time.Second
 )
 
 // EmbeddingCache is the cache surface used by the embeddings and batch handlers.
@@ -64,7 +64,7 @@ func (h *EmbeddingsHandler) SetCacheNamespace(namespace string) {
 }
 
 // SetRequestTimeout configures the per-request context deadline for /v1/embeddings.
-// Non-positive values keep the default 30s timeout. Must be called at startup.
+// Non-positive values keep the default 120s timeout. Must be called at startup.
 func (h *EmbeddingsHandler) SetRequestTimeout(timeout time.Duration) {
 	if timeout > 0 {
 		h.requestTimeout = timeout

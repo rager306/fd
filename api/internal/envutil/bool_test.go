@@ -2,6 +2,28 @@ package envutil
 
 import "testing"
 
+func TestParseBoolTokens(t *testing.T) {
+	truthy := []string{"1", "true", "TRUE", "yes", "Yes", "on", "y", "t", "  On  "}
+	for _, value := range truthy {
+		got, err := ParseBool(value)
+		if err != nil || !got {
+			t.Fatalf("ParseBool(%q) = %v, %v; want true, nil", value, got, err)
+		}
+	}
+	falsy := []string{"0", "false", "FALSE", "no", "off", "n", "f", "  Off  "}
+	for _, value := range falsy {
+		got, err := ParseBool(value)
+		if err != nil || got {
+			t.Fatalf("ParseBool(%q) = %v, %v; want false, nil", value, got, err)
+		}
+	}
+	for _, value := range []string{"", "perhaps", "2"} {
+		if got, err := ParseBool(value); err == nil {
+			t.Fatalf("ParseBool(%q) = %v, nil; want error", value, got)
+		}
+	}
+}
+
 func TestBoolOrDefaultFallbackWhenUnset(t *testing.T) {
 	// Use a key we are confident is not set in any test runner.
 	const key = "FD_TEST_BOOL_UNSET_KEY"

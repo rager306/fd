@@ -10,6 +10,61 @@ This document is the canonical consumer contract for local services calling `fd`
 
 ## 1. Endpoints
 
+All live HTTP routes (27 paths / 31 operations) match `GET /openapi.json` and `GET /help`:
+
+| Group | Method | Path | Auth | Gate / notes |
+|---|---|---|---|---|
+| Probes | `GET` | `/live` | public | Liveness probe (process alive, no dependency touch) |
+| Probes | `GET` | `/ready` | public | Readiness probe (`200` after warmup, `503` before/during shutdown) |
+| Probes | `GET` | `/health` | public | Deep check of TEI, Valkey, and runtime metadata |
+| Probes | `GET` | `/v1/healthcheck` | public | Alias for `GET /health` |
+| Docs | `GET` | `/openapi.json` | public | OpenAPI 3.1 schema |
+| Docs | `GET` | `/docs` | public | Swagger UI |
+| Docs | `GET` | `/help` | public | Live self-describing guide (JSON or `?format=text`) |
+| Observability | `GET` | `/version` | bearer | Build version, hash, and date |
+| Observability | `GET` | `/info` | bearer | Model metadata and limits |
+| Observability | `GET` | `/metrics` | bearer | Prometheus text exposition format |
+| Observability | `GET` | `/v1/traces` | bearer | Recent non-probe request traces |
+| Observability | `GET` | `/warmup` | bearer | Current warmup status |
+| Observability | `POST` | `/warmup` | bearer | Trigger warmup on demand |
+| Inference | `POST` | `/v1/embeddings` | bearer | OpenAI-compatible embeddings (per-user + per-IP rate limit) |
+| Inference | `POST` | `/v1/batch` | bearer | Multi-group synchronous batch embeddings (per-IP rate limit) |
+| Inference | `POST` | `/embeddings/batch` | bearer | Legacy synchronous batch embeddings (per-IP rate limit) |
+| Cache | `POST` | `/v1/cache/delete` | bearer | Delete canonical L1/L2 entries for provided texts |
+| Cache | `POST` | `/v1/cache/flush` | bearer | Clear L1 and unlink namespace keys in Valkey |
+| Async queue | `POST` | `/v1/queue` | bearer | `FD_QUEUE_ENABLED=true`; enqueue embedding request (`202`) |
+| Async queue | `GET` | `/v1/queue/{id}` | bearer | `FD_QUEUE_ENABLED=true`; poll result (ungated during shutdown) |
+| Batch API | `POST` | `/v1/files` | bearer | `FD_BATCH_ENABLED=true`; upload JSONL (`multipart` or raw/gzip) |
+| Batch API | `GET` | `/v1/files` | bearer | `FD_BATCH_ENABLED=true`; list uploaded/output files |
+| Batch API | `GET` | `/v1/files/{id}` | bearer | `FD_BATCH_ENABLED=true`; get file metadata |
+| Batch API | `GET` | `/v1/files/{id}/content` | bearer | `FD_BATCH_ENABLED=true`; stream file content |
+| Batch API | `DELETE` | `/v1/files/{id}` | bearer | `FD_BATCH_ENABLED=true`; delete file (`409` if referenced by active batch) |
+| Batch API | `POST` | `/v1/batches` | bearer | `FD_BATCH_ENABLED=true`; create persistent batch job |
+| Batch API | `GET` | `/v1/batches` | bearer | `FD_BATCH_ENABLED=true`; list persistent batch jobs |
+| Batch API | `GET` | `/v1/batches/{id}` | bearer | `FD_BATCH_ENABLED=true`; get batch job status |
+| Batch API | `POST` | `/v1/batches/{id}/cancel` | bearer | `FD_BATCH_ENABLED=true`; cancel non-terminal batch (`409` if terminal) |
+| Batch API | `GET` | `/v1/batches/{id}/misses` | bearer | `FD_BATCH_ENABLED=true`; stream canary + uncached unique misses (NDJSON) |
+| Batch API | `POST` | `/v1/batches/{id}/ingest` | bearer | `FD_BATCH_ENABLED=true`; ingest external GPU vectors with parity gate |
+
+### Probes, Observability, and Warmup
+
+- **Probes (public):** `GET /live` checks only process liveness; `GET /ready` returns `200` once warmup completes (`503 model_not_loaded` during startup, `503 shutting_down` during drain); `GET /health` and `GET /v1/healthcheck` return deep dependency status and runtime metadata.
+- **Observability (bearer):** `GET /version` reports build metadata; `GET /info` reports model dimensions, readiness, and live runtime/TEI input, batch, and device capabilities with documented fallbacks; `GET /metrics` serves Prometheus counters/histograms; `GET /v1/traces` returns recent non-probe request traces.
+- **Warmup (bearer):** `GET /warmup` reports current warmup state and `POST /warmup` triggers an on-demand warmup check against TEI.
+
+### Inference and Synchronous Batch
+
+- **`POST /v1/embeddings`:** OpenAI-compatible embeddings endpoint accepting string or string-array `input` (up to 128 texts), optional `dimensions` (`512` or `1024`), `encoding_format`, and `user`. Subject to readiness/shutdown gating, `FD_MAX_IN_FLIGHT`, and per-user (`FD_USER_RATE_LIMIT_RPM`) plus per-IP rate limiting.
+- **`POST /v1/batch`:** Synchronous multi-group batch embeddings (up to 100 groups, 32 texts per group; no `user` field, per-IP rate limit). Returns `encoding_format=base64` (default) or `encoding_format=float` (string-encoded JSON arrays; see Section 8).
+- **`POST /embeddings/batch`:** Legacy synchronous batch embeddings (up to 128 texts; no `user` field, per-IP rate limit). See Section 8 for encoding caveats.
+
+### Cache Management
+
+- **`POST /v1/cache/delete`:** Deletes the canonical L1 entry plus both `:d1024` and legacy `:d512` Valkey keys for each supplied text regardless of the requested `dimensions`.
+- **`POST /v1/cache/flush`:** Clears L1 and removes namespace keys from Valkey with non-blocking `UNLINK` batches (never `FLUSHDB`).
+
+---
+
 ### `GET /health`
 
 Returns a JSON object with a `status` field and optional `runtime` metadata block.
@@ -25,12 +80,12 @@ Returns a JSON object with a `status` field and optional `runtime` metadata bloc
     "model": "deepvk/USER-bge-m3",
     "dimensions": 1024,
     "production_default": true,
-    "cache_namespace": "embed:cache:v2:",
+    "cache_namespace": "v2:m<12-hex-sha256>",
     "max_batch_requests": 4,
     "max_client_batch_size": 32,
     "max_batch_tokens": 8192,
     "recommended_batch_size": 4,
-    "upstream_timeout_seconds": 30
+    "upstream_timeout_seconds": 120
   }
 }
 ```
@@ -54,7 +109,7 @@ Public, self-describing API guide reflecting the running instance's live readine
 When `FD_BATCH_ENABLED=true` (opt-in; default `false`), `fd` exposes an OpenAI-compatible persistent batch plane backed by atomic disk Claim-Check storage (`FD_BATCH_STORAGE_DIR`, default `/var/lib/fd/batches`) and a vendor-agnostic external GPU burst interface:
 
 - **Files:** `POST /v1/files` (OpenAI `multipart/form-data` or raw/gzip JSONL stream up to `FD_BATCH_MAX_FILE_BYTES`, default `200 MiB`, bounded globally by `FD_BATCH_MAX_STORAGE_BYTES`, default `2 GiB`), `GET /v1/files`, `GET /v1/files/{id}`, `GET /v1/files/{id}/content` (streaming download), and `DELETE /v1/files/{id}` (returns `409 conflict` while referenced by a non-terminal batch).
-- **Batches:** `POST /v1/batches` (validates up to `FD_BATCH_MAX_REQUESTS`, default `50,000` JSONL requests targeting `/v1/embeddings`, deduplicates texts against L1/Valkey L2, populates `fd_estimate`, and completes immediately on 100% cache hit), `GET /v1/batches`, `GET /v1/batches/{id}`, and `POST /v1/batches/{id}/cancel` (`409 conflict` on terminal batches).
+- **Batches:** `POST /v1/batches` (validates up to `FD_BATCH_MAX_REQUESTS`, default `50,000` JSONL requests targeting `/v1/embeddings`, deduplicates texts against L1/Valkey L2, populates `fd_estimate`, and completes immediately on 100% cache hit; optional `fd_options.output_ttl_seconds` accepts `0`/omitted for configured retention or `1..2592000` seconds up to 30 days, rejecting negative values or values above 30 days with `400 invalid_json`, with effective TTL exposed in `expires_at`), `GET /v1/batches` (optional `?limit` in `1..100`, default `20`; invalid values return `400 invalid_json` with `param="limit"`; response includes effective `limit`), `GET /v1/batches/{id}`, and `POST /v1/batches/{id}/cancel` (`409 conflict` on terminal batches).
 - **Execution modes (`fd_options.execution_mode`):** `auto` (local worker when `cache_misses <= FD_BATCH_LOCAL_AUTO_MAX_TEXTS`, else external), `local` (idle-aware background TEI worker yielding when online `in_flight_requests > 0`; rejected if `FD_BATCH_LOCAL_WORKER_ENABLED=false`), or `external` (waits for GPU burst ingest).
 - **External GPU burst & Golden-Vector Parity Gate:** `GET /v1/batches/{id}/misses` streams 32 deterministic Russian/legal golden canary texts plus uncached unique misses (NDJSON); `POST /v1/batches/{id}/ingest` accepts gzipped or plain NDJSON base64 float32 vectors (full or partial chunked ingests, bounded by `FD_BATCH_MAX_STORAGE_BYTES`, returning `413 payload_too_large` on quota overflow) and validates canary parity against local TEI (`min_cosine >= 0.9995`, `max_l2_diff <= 0.002`) before writing to Valkey or materializing `output_file_id` (drifted models fail closed with `422 parity_mismatch`).
 - **Hardened ingest path:** Validated records spool to a temp file whose bytes are atomically reserved against `FD_BATCH_MAX_STORAGE_BYTES` before any WAL or cache write; replay runs in 128-vector windows with WAL rollback on failure, and the spool is deleted and its reservation released before output materialization. Base64 CR/LF bytes and non-canonical padding are normalized; conflicting duplicate digests (including canaries and cross-chunk retries) and corrupt gzip/deflate streams return `400 invalid_json`. Local batch checkpoint appends serialize under the per-batch lock.
@@ -82,6 +137,8 @@ The production and default runtime is **TEI** (Text Embeddings Inference, Huggin
 - Set `MODEL_ID` to the target Hugging Face model (default: `deepvk/USER-bge-m3`).
 - Set `TEI_URL` and `MODEL_ID` for the active runtime.
 - `EMBEDDING_BACKEND` may be omitted or set to `tei`; any other value is rejected. `EMBEDDING_BACKEND=onnx` is intentionally disabled in the current product scope.
+
+`fd_api` bounds simultaneous upstream TEI embedding calls with `FD_TEI_MAX_CONCURRENCY` (default `1`, clamped to `32`); requests beyond the cap wait server-side. `FD_TEI_TIMEOUT` defaults to `120s`, and warmup uses the same budget.
 
 ### Historical: ONNX research
 
@@ -117,7 +174,7 @@ Earlier milestones evaluated ONNX as a local performance candidate, but ONNX did
 
 | Endpoint | Timeout | Reason |
 |----------|---------|--------|
-| `/v1/embeddings` | 30 s | Per-request context deadline; catches hung TEI calls |
+| `/v1/embeddings` | 120 s | Per-request context deadline; covers cold CPU inference and catches hung TEI calls |
 | `/embeddings/batch`, `/v1/batch` | 120 s | Larger payloads and multiple TEI calls accumulate; covered by default `FD_HTTP_WRITE_TIMEOUT=165s` (35 s read + 120 s handler + 10 s margin) |
 | `/v1/files*`, `/v1/batches*` | 10 m (`FD_BATCH_IO_TIMEOUT`) | Streaming upload/download/misses/ingest routes extend per-connection read/write deadlines via `http.ResponseController` |
 | `/health`, `/v1/healthcheck` | 750 ms dependency probe budget | Runs concurrent TEI `/health` and Valkey `PING` probes; does not run inference |
@@ -143,7 +200,7 @@ Clients should **NOT** retry on:
 ```
 for attempt in [1, 2, 3]:
     try:
-        response = POST /v1/embeddings with 30s timeout
+        response = POST /v1/embeddings with 135s timeout  # >120s server budget, so 504 is observed
         return response
     catch (transport error or HTTP 503) and attempt < 3:
         sleep(100ms * attempt)  # simple back-off
@@ -174,12 +231,14 @@ Valkey keys are namespaced by:
 | Env var | Purpose |
 |---------|---------|
 | `EMBEDDING_CACHE_VERSION` | Schema/version namespace (default: `v2`) |
-| `EMBEDDING_MODEL_ID` | Optional model namespace component |
+| `EMBEDDING_MODEL_ID` | Model namespace component, hashed into the key (defaults to active `MODEL_ID` when unset) |
 | `EMBEDDING_MODEL_REVISION` | Optional revision namespace component |
 | `EMBEDDING_TOKENIZER_VERSION` | Optional tokenizer namespace component |
 | `EMBEDDING_CHUNKING_VERSION` | Optional chunking/splitting namespace component |
 
-The effective namespace string appears in `/health` as `runtime.cache_namespace`. Clients sharing a Valkey instance with other services should verify they use compatible or disjoint namespaces to avoid key collisions.
+The default effective namespace includes the hashed active model identity (`v2:m<12-hex-sha256>` when `MODEL_ID` is set and `EMBEDDING_MODEL_ID` is unset), so changing `MODEL_ID` without flushing Valkey is safe only because the effective namespace changes; if `EMBEDDING_MODEL_ID` is set explicitly, update it, bump `EMBEDDING_CACHE_VERSION`, or flush the namespace on model changes.
+
+The effective namespace string appears in `/health` as `runtime.cache_namespace` (`ValkeyCacheNamespace.String()`, without the `embed:cache:` key prefix or trailing separator). Clients sharing a Valkey instance with other services should verify they use compatible or disjoint namespaces to avoid key collisions.
 
 ### Cache TTL and expiry
 
@@ -300,11 +359,11 @@ The following are explicitly **out of scope** for the `fd` same-host embedding s
 
 | Concern | Guidance |
 |---------|---------|
-| Endpoint base | `http://127.0.0.1:8000` (loopback-only Compose binding by default) |
+| Endpoint base | `http://127.0.0.1:8000` (only default host Compose entrypoint; raw TEI/Valkey host access requires the opt-in `docker-compose.debug.yaml` overlay for local same-host debugging) |
 | Self-discovery | `GET /help?format=text` (human guide) or `GET /openapi.json` (machine schema) |
 | Backend detection | `GET /health` → `runtime.backend` (`"tei"` for current product builds) and `runtime.recommended_batch_size` |
 | Full readiness | Smoke `POST /v1/embeddings` → verify `data[0].dimensions` in response |
-| Request timeout | 30 s for `/v1/embeddings`; 120 s for `/embeddings/batch` and `/v1/batch`; 10 m (`FD_BATCH_IO_TIMEOUT`) for `/v1/files*` & `/v1/batches*`; 750 ms dependency probe budget for `/health` and `/v1/healthcheck` |
+| Request timeout | Server budget: 120 s for `/v1/embeddings`; 120 s for `/embeddings/batch` and `/v1/batch`; 10 m (`FD_BATCH_IO_TIMEOUT`) for `/v1/files*` & `/v1/batches*`; 750 ms dependency probe budget for `/health` and `/v1/healthcheck`. Set the client transport timeout above the server budget (for example 135 s for `/v1/embeddings`) so the server's `504` is observed instead of a client-side cancellation reaching TEI via the request context. |
 | Retry on | Transport errors, HTTP 503, HTTP 504 (honoring `Retry-After`), HTTP 429 (honoring `Retry-After`) |
 | Do not retry on | HTTP 400, HTTP 409, HTTP 422, HTTP 500 |
 | Cache compatibility | Verify `runtime.cache_namespace` matches your expected namespace |

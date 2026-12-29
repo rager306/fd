@@ -7,8 +7,10 @@ import (
 	"net/http"
 	"reflect"
 	"strconv"
+	"unicode/utf8"
 
 	"fd-api/embed"
+	"fd-api/internal/reqctx"
 
 	"github.com/gin-gonic/gin"
 )
@@ -22,7 +24,7 @@ const (
 	// or /v1/queue request. Handlers chunk internally into <=32-text TEI batches.
 	MaxEmbeddingsBatchSize = 128
 
-	// MaxTotalInputChars caps the sum of all input byte lengths in a single
+	// MaxTotalInputChars caps the sum of all input rune counts (chars) in a single
 	// request (~300k OpenAI token budget at 4 chars/token). Per-input token
 	// admission belongs to the embedding backend tokenizer.
 	MaxTotalInputChars = 300_000 * 4
@@ -157,11 +159,15 @@ func validateEmbeddingsPayload(c *gin.Context, req *embed.EmbeddingsRequest) boo
 			fmt.Sprintf("batch size %d exceeds max %d; split into smaller batches", len(req.Input), MaxEmbeddingsBatchSize))
 		return false
 	}
-	return validateEmbeddingsInputLengths(c, req.Input) &&
-		validateEmbeddingsDimensions(c, req.Dimensions) &&
-		validateEmbeddingsEncodingFormat(c, req.EncodingFormat) &&
-		validateEmbeddingsPriority(c, req.Priority) &&
-		validateEmbeddingsUser(c, req.User)
+	if !validateEmbeddingsInputLengths(c, req.Input) ||
+		!validateEmbeddingsDimensions(c, req.Dimensions) ||
+		!validateEmbeddingsEncodingFormat(c, req.EncodingFormat) ||
+		!validateEmbeddingsPriority(c, req.Priority) ||
+		!validateEmbeddingsUser(c, req.User) {
+		return false
+	}
+	reqctx.RecordInputCount(c.Request.Context(), len(req.Input))
+	return true
 }
 
 func validateEmbeddingsUser(c *gin.Context, user *string) bool {
@@ -176,7 +182,7 @@ func validateEmbeddingsUser(c *gin.Context, user *string) bool {
 func validateEmbeddingsInputLengths(c *gin.Context, input []string) bool {
 	totalChars := 0
 	for _, text := range input {
-		totalChars += len(text)
+		totalChars += utf8.RuneCountInString(text)
 	}
 	if totalChars <= MaxTotalInputChars {
 		return true

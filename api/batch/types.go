@@ -162,8 +162,10 @@ type ItemError struct {
 
 // ErrorList wraps batch errors in the OpenAI list envelope.
 type ErrorList struct {
-	Object string      `json:"object"`
-	Data   []ItemError `json:"data"`
+	Object      string      `json:"object"`
+	Data        []ItemError `json:"data"`
+	TotalErrors int         `json:"total_errors,omitempty"`
+	Truncated   bool        `json:"truncated,omitempty"`
 }
 
 // FDEstimate reports cache deduplication and runtime projections calculated

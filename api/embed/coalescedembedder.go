@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"fd-api/internal/reqctx"
 )
 
 // coalesceBatchMaxTexts is the hard cap per TEI batch sent to the downstream
@@ -32,6 +35,7 @@ type CoalesceOptions struct {
 
 // coalescedJob represents one caller waiting for an embedding result.
 type coalescedJob struct {
+	ctx    context.Context
 	texts  []string
 	result chan coalescedResult
 }
@@ -141,6 +145,7 @@ func (c *CoalescingEmbedder) Embed(ctx context.Context, texts []string) ([][]flo
 	}
 	result := make(chan coalescedResult, 1)
 	job := coalescedJob{
+		ctx:    ctx,
 		texts:  slices.Clone(texts),
 		result: result,
 	}
@@ -264,28 +269,120 @@ func (c *CoalescingEmbedder) flushBatch(batch []coalescedJob) {
 	if len(batch) == 0 {
 		return
 	}
-	uniqueTexts, jobIndices, rawInputs := deduplicateBatch(batch)
+	live := filterLiveJobs(batch)
+	if len(live) == 0 {
+		return
+	}
+	uniqueTexts, jobIndices, rawInputs := deduplicateBatch(live)
 	if c.observers.OnBatchFlush != nil {
-		c.observers.OnBatchFlush(len(batch), rawInputs, len(uniqueTexts))
+		c.observers.OnBatchFlush(len(live), rawInputs, len(uniqueTexts))
 	}
 
-	embs, err := c.inner.Embed(c.ctx, uniqueTexts)
+	batchCtx, batchStats, cleanup := deriveBatchContext(c.ctx, live)
+	defer cleanup()
+
+	embs, err := c.inner.Embed(batchCtx, uniqueTexts)
+	if batchStats != nil {
+		_, attempts, duration := batchStats.Snapshot()
+		distributeTEIStats(live, attempts, duration)
+	}
 	if err != nil {
-		failBatch(batch, err)
+		failBatch(live, err)
 		return
 	}
 	if len(embs) != len(uniqueTexts) {
-		failBatch(batch, fmt.Errorf("%w: expected %d, got %d", ErrWrongEmbeddingCount, len(uniqueTexts), len(embs)))
+		failBatch(live, fmt.Errorf("%w: expected %d, got %d", ErrWrongEmbeddingCount, len(uniqueTexts), len(embs)))
 		return
 	}
 
-	for i, j := range batch {
+	for i, j := range live {
 		idxs := jobIndices[i]
 		slice := make([][]float32, len(idxs))
 		for k, uidx := range idxs {
 			slice[k] = embs[uidx]
 		}
 		j.result <- coalescedResult{embeddings: slice}
+	}
+}
+
+func filterLiveJobs(batch []coalescedJob) []coalescedJob {
+	live := make([]coalescedJob, 0, len(batch))
+	for _, j := range batch {
+		if j.ctx != nil {
+			if err := j.ctx.Err(); err != nil {
+				j.result <- coalescedResult{err: err}
+				continue
+			}
+		}
+		live = append(live, j)
+	}
+	return live
+}
+
+func deriveBatchContext(parent context.Context, jobs []coalescedJob) (batchCtx context.Context, batchStats *reqctx.RequestStats, cleanup func()) {
+	if len(jobs) == 1 && jobs[0].ctx != nil {
+		// Preserve the sole caller's values and deadline (e.g. request ID) while
+		// still canceling the downstream call when the coalescer shuts down.
+		derivedCtx, cancel := context.WithCancelCause(jobs[0].ctx)
+		stop := context.AfterFunc(parent, func() {
+			cancel(context.Cause(parent))
+		})
+		return derivedCtx, nil, func() {
+			stop()
+			cancel(nil)
+		}
+	}
+	if len(jobs) <= 1 {
+		return parent, nil, func() {}
+	}
+	// Multiple callers share one downstream call. Never copy any caller's
+	// request ID; collect TEI telemetry in a separate shared collector and
+	// distribute it to each unique participant after the call completes.
+	batchStats = reqctx.NewRequestStats()
+	for _, j := range jobs {
+		if j.ctx == nil || j.ctx.Done() == nil {
+			return reqctx.WithRequestStats(parent, batchStats), batchStats, func() {}
+		}
+	}
+	derivedCtx, cancel := context.WithCancelCause(parent)
+	derivedCtx = reqctx.WithRequestStats(derivedCtx, batchStats)
+	var active atomic.Int64
+	active.Store(int64(len(jobs)))
+	stops := make([]func() bool, len(jobs))
+	for i, j := range jobs {
+		ctx := j.ctx
+		stops[i] = context.AfterFunc(ctx, func() {
+			if active.Add(-1) == 0 {
+				cancel(context.Cause(ctx))
+			}
+		})
+	}
+	return derivedCtx, batchStats, func() {
+		for _, stop := range stops {
+			stop()
+		}
+		cancel(nil)
+	}
+}
+
+func distributeTEIStats(jobs []coalescedJob, attempts int, duration time.Duration) {
+	if attempts == 0 && duration == 0 {
+		return
+	}
+	seen := make(map[*reqctx.RequestStats]struct{}, len(jobs))
+	for _, j := range jobs {
+		if j.ctx == nil {
+			continue
+		}
+		stats := reqctx.RequestStatsFromContext(j.ctx)
+		if stats == nil {
+			continue
+		}
+		if _, ok := seen[stats]; ok {
+			continue
+		}
+		seen[stats] = struct{}{}
+		stats.AddTEIStats(attempts, duration)
 	}
 }
 
