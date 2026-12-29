@@ -251,7 +251,7 @@ func runColab(ctx context.Context, cfg config, spool *spooledMisses, client *fdC
 			stopAfterCall:  1 + numWindows,
 			sessionControl: sessionCtl,
 		}
-		return runProviderFlow(workCtx, cfg, client, spool, provider, out, started)
+		return runProviderFlow(ctx, workCtx, cfg, client, spool, provider, out, started)
 	}()
 
 	stopErr := sessionCtl.Stop(ctx)

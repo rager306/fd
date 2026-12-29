@@ -36,12 +36,12 @@ func validateProviderRecords(got []ingestRecord, want []missRecord) error {
 }
 
 //nolint:gocyclo // checkpoint flow keeps canary, window, completion, and progress handling in one audited path.
-func runProviderFlow(ctx context.Context, cfg config, client *fdClient, spool *spooledMisses, provider vectorProvider, out io.Writer, started time.Time) error {
+func runProviderFlow(ctx, providerCtx context.Context, cfg config, client *fdClient, spool *spooledMisses, provider vectorProvider, out io.Writer, started time.Time) error {
 	if len(spool.Canaries) == 0 {
 		return errors.New("misses stream returned zero golden canaries")
 	}
 	canaryChunk := min(clampInt(cfg.chunkSize, 64), 32)
-	canaryVecs, err := provider.EmbedRecords(ctx, spool.Canaries, canaryChunk, 1)
+	canaryVecs, err := provider.EmbedRecords(providerCtx, spool.Canaries, canaryChunk, 1)
 	if err != nil {
 		return err
 	}
@@ -80,7 +80,7 @@ func runProviderFlow(ctx context.Context, cfg config, client *fdClient, spool *s
 		}
 	} else {
 		err = forEachMissWindow(spool.Path, cfg.ingestEvery, func(window []missRecord) (bool, error) {
-			missVecs, err := provider.EmbedRecords(ctx, window, cfg.chunkSize, cfg.concurrency)
+			missVecs, err := provider.EmbedRecords(providerCtx, window, cfg.chunkSize, cfg.concurrency)
 			if err != nil {
 				return false, err
 			}

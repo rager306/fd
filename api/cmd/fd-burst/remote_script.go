@@ -17,14 +17,16 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 import torch
 
 try:
-    from transformers import AutoModel, AutoTokenizer
+    from transformers import AutoConfig, AutoModel, AutoTokenizer
+    from transformers.activations import ACT2FN
 except ImportError:
     import subprocess
     subprocess.check_call([
         sys.executable, "-m", "pip", "install", "-q",
         "transformers==4.41.2", "sentencepiece",
     ])
-    from transformers import AutoModel, AutoTokenizer
+    from transformers import AutoConfig, AutoModel, AutoTokenizer
+    from transformers.activations import ACT2FN
 
 input_path = os.environ.get("FD_BURST_INPUT", "")
 output_path = os.environ.get("FD_BURST_OUTPUT", "")
@@ -39,10 +41,17 @@ if not torch.cuda.is_available():
 
 state = getattr(builtins, CACHE_KEY, None)
 if state is None:
+    # Local CPU TEI 1.9.4 Candle warns that it uses GeLU+tanh approximation
+    # for this model's hidden_act=gelu. Match that activation so the remote
+    # vectors stay inside the 32-canary parity envelope.
+    hidden_act = "gelu_pytorch_tanh" if "gelu_pytorch_tanh" in ACT2FN else "gelu_new"
+    config = AutoConfig.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
+    config.hidden_act = hidden_act
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
     model = AutoModel.from_pretrained(
         MODEL_ID,
         revision=MODEL_REVISION,
+        config=config,
         torch_dtype=torch.float32,
     )
     device = torch.device("cuda")

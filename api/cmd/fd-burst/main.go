@@ -96,7 +96,7 @@ func execute(ctx context.Context, args []string, getenv func(string) string, out
 	switch cfg.provider {
 	case providerHTTP:
 		provider := newHTTPVectorProvider(cfg)
-		return runProviderFlow(ctx, cfg, client, spool, provider, out, started)
+		return runProviderFlow(ctx, ctx, cfg, client, spool, provider, out, started)
 	case providerColab:
 		return runColab(ctx, cfg, spool, client, out, started, runner)
 	default:
