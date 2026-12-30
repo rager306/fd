@@ -269,61 +269,12 @@ func TestStoreWALQuotaReloadSweepAndTerminalReject(t *testing.T) {
 	}
 
 	// Reload preserves WAL and batch metadata byte usage and lazy reader decodes d1 cleanly.
-	assertWALReloadKeepsUsageAndDecodes(t, dir, batchID, walUsed, vec1)
+	assertWALReloadKeepsUsageAndDecodes(t, walReloadWant{dir: dir, batchID: batchID, walUsed: walUsed, want: vec1})
 	reloaded := assertSweepReclaimsWALAndKeepsGraceMetadata(t, dir, batchID, now)
 	// AppendVectors on a terminal batch must fail with ErrInvalidState.
 	if err := reloaded.AppendVectors(batchID, []VectorCheckpoint{{Digest: "d3", Embedding: enc1}}); !errors.Is(err, ErrInvalidState) {
 		t.Fatalf("AppendVectors on expired batch err = %v, want ErrInvalidState", err)
 	}
-}
-
-// assertWALReloadKeepsUsageAndDecodes reopens dir and checks the WAL and
-// metadata charges survive the restart and the lazy reader decodes the first
-// element of want from checkpoint d1.
-func assertWALReloadKeepsUsageAndDecodes(t *testing.T, dir, batchID string, walUsed int64, want []float32) {
-	t.Helper()
-	reloaded, err := NewStoreWithQuota(dir, time.Hour, 10000)
-	if err != nil {
-		t.Fatalf("reload walStore: %v", err)
-	}
-	if got := reloaded.UsedStorageBytes(); got != walUsed {
-		t.Fatalf("reloaded UsedStorageBytes = %d, want %d", got, walUsed)
-	}
-	reader, err := reloaded.OpenVectorWALReader(batchID)
-	if err != nil {
-		t.Fatalf("OpenVectorWALReader: %v", err)
-	}
-	defer func() { _ = reader.Close() }()
-	got, ok := reader.Get("d1")
-	if !ok || len(got) != CanonicalDim || got[0] != want[0] {
-		t.Fatalf("reader.Get(d1) ok=%v len=%d, want canonical vector", ok, len(got))
-	}
-}
-
-// assertSweepReclaimsWALAndKeepsGraceMetadata reopens dir and sweeps the batch
-// expired: the WAL is deleted and its bytes reclaimed while the expired batch
-// metadata stays charged inside the retention grace window. It returns the
-// swept store for follow-up assertions.
-func assertSweepReclaimsWALAndKeepsGraceMetadata(t *testing.T, dir, batchID string, now time.Time) *Store {
-	t.Helper()
-	reloaded, err := NewStoreWithQuota(dir, time.Hour, 10000)
-	if err != nil {
-		t.Fatalf("reload for sweep: %v", err)
-	}
-	if expired, _ := reloaded.SweepExpired(now.Add(2 * time.Hour)); expired != 1 {
-		t.Fatalf("SweepExpired = %d, want 1", expired)
-	}
-	if _, statErr := os.Stat(filepath.Join(dir, "batches", batchID+".vectors.jsonl")); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("WAL stat after SweepExpired err = %v, want os.ErrNotExist", statErr)
-	}
-	expiredMetaBytes := batchMetadataFileSize(t, reloaded, batchID)
-	if expiredMetaBytes <= 0 {
-		t.Fatalf("expired batch metadata size = %d, want > 0", expiredMetaBytes)
-	}
-	if got := reloaded.UsedStorageBytes(); got != expiredMetaBytes {
-		t.Fatalf("UsedStorageBytes after SweepExpired = %d, want metadata size %d", got, expiredMetaBytes)
-	}
-	return reloaded
 }
 
 func newTestBatchJob(id string, now time.Time) *Job {

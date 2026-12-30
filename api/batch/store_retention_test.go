@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -203,53 +204,74 @@ func TestStoreSweepExpiredTerminalMetadataUnlinkFailureKeepsCharge(t *testing.T)
 	sweepAt := now.Add(2 * time.Hour)
 
 	restore := failStoragePathRemoval(t, store.batchMetaPath(batchID))
-	assertSweepKeepsMetadataWhenUnlinkFails(t, store, batchID, sweepAt, metaBytes)
+	assertSweepKeepsMetadataWhenUnlinkFails(t, sweepUnlinkWant{store: store, batchID: batchID, sweepAt: sweepAt, metaBytes: metaBytes})
 	// With the unlink working again the next sweep reclaims the record.
 	restore()
-	assertSweepRetryReclaimsTerminalMetadata(t, store, batchID, sweepAt, 0)
+	assertSweepRetryReclaimsTerminalMetadata(t, sweepRetryWant{store: store, batchID: batchID, sweepAt: sweepAt})
+}
+
+type sweepUnlinkWant struct {
+	store     *Store
+	batchID   string
+	sweepAt   time.Time
+	metaBytes int64
 }
 
 // assertSweepKeepsMetadataWhenUnlinkFails sweeps at sweepAt while the metadata
 // unlink fails: the stray WAL is gone but the record, its file, and its charge
 // remain so the next sweep can retry.
-func assertSweepKeepsMetadataWhenUnlinkFails(t *testing.T, store *Store, batchID string, sweepAt time.Time, metaBytes int64) {
+func assertSweepKeepsMetadataWhenUnlinkFails(t *testing.T, w sweepUnlinkWant) {
 	t.Helper()
-	if expired, removed := store.SweepExpired(sweepAt); expired != 0 || removed != 0 {
+	if expired, removed := w.store.SweepExpired(w.sweepAt); expired != 0 || removed != 0 {
 		t.Fatalf("SweepExpired with unlink failure = (%d, %d), want (0, 0)", expired, removed)
 	}
-	if size, err := store.VectorWALSize(batchID); err != nil || size != 0 {
+	if size, err := w.store.VectorWALSize(w.batchID); err != nil || size != 0 {
 		t.Fatalf("WAL size after sweep = %d (err=%v), want 0", size, err)
 	}
-	if _, err := store.GetBatch(batchID); err != nil {
+	if _, err := w.store.GetBatch(w.batchID); err != nil {
 		t.Fatalf("GetBatch after failed metadata unlink: %v", err)
 	}
-	assertUsedStorage(t, store, metaBytes, "after failed metadata unlink")
-	assertStoredPathExists(t, store.batchMetaPath(batchID), "terminal metadata after failed unlink")
+	assertUsedStorage(t, w.store, w.metaBytes, "after failed metadata unlink")
+	assertStoredPathExists(t, w.store.batchMetaPath(w.batchID), "terminal metadata after failed unlink")
+}
+
+type sweepRetryWant struct {
+	store    *Store
+	batchID  string
+	sweepAt  time.Time
+	wantUsed int64
 }
 
 // assertSweepRetryReclaimsTerminalMetadata sweeps at sweepAt once the metadata
 // can be unlinked: the record, its file, and its charge are gone.
-func assertSweepRetryReclaimsTerminalMetadata(t *testing.T, store *Store, batchID string, sweepAt time.Time, wantUsed int64) {
+func assertSweepRetryReclaimsTerminalMetadata(t *testing.T, w sweepRetryWant) {
 	t.Helper()
-	_, _ = store.SweepExpired(sweepAt)
-	if _, err := store.GetBatch(batchID); !errors.Is(err, ErrNotFound) {
+	_, _ = w.store.SweepExpired(w.sweepAt)
+	if _, err := w.store.GetBatch(w.batchID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("GetBatch after retry err = %v, want ErrNotFound", err)
 	}
-	assertStoredPathAbsent(t, store.batchMetaPath(batchID), "terminal metadata after retry")
-	assertUsedStorage(t, store, wantUsed, "after retry")
+	assertStoredPathAbsent(t, w.store.batchMetaPath(w.batchID), "terminal metadata after retry")
+	assertUsedStorage(t, w.store, w.wantUsed, "after retry")
 }
 
-// saveCompletedBatch stores a completed batch whose CompletedAt is completedAt
-// and returns its charged metadata size.
-func saveCompletedBatch(t *testing.T, store *Store, id string, now, completedAt time.Time) int64 {
+type batchSaveSpec struct {
+	store       *Store
+	id          string
+	now         time.Time
+	completedAt time.Time
+}
+
+// saveCompletedBatch stores a completed batch whose CompletedAt is
+// spec.completedAt and returns its charged metadata size.
+func saveCompletedBatch(t *testing.T, spec batchSaveSpec) int64 {
 	t.Helper()
-	job := newTestBatchJob(id, now)
+	job := newTestBatchJob(spec.id, spec.now)
 	job.Status = StatusCompleted
-	job.CompletedAt = completedAt.Unix()
-	if err := store.SaveBatch(job); err != nil {
-		t.Fatalf("SaveBatch(%s): %v", id, err)
+	job.CompletedAt = spec.completedAt.Unix()
+	if err := spec.store.SaveBatch(job); err != nil {
+		t.Fatalf("SaveBatch(%s): %v", spec.id, err)
 	}
-	return batchMetadataFileSize(t, store, id)
+	return batchMetadataFileSize(t, spec.store, spec.id)
 }
 
 // saveActiveBatch stores a non-terminal batch expiring 10h after now and
@@ -274,18 +296,25 @@ func writeStrayVectorWAL(t *testing.T, store *Store, batchID string) {
 	}
 }
 
+type reloadPruneWant struct {
+	store       *Store
+	batchID     string
+	wantUsed    int64
+	wantBatches int
+}
+
 // assertReloadPrunedTerminalMetadata verifies a restarted store dropped the
-// terminal batch's record and file: only wantUsed bytes and wantBatches records
-// remain.
-func assertReloadPrunedTerminalMetadata(t *testing.T, store *Store, batchID string, wantUsed int64, wantBatches int) {
+// terminal batch's record and file: only w.wantUsed bytes and w.wantBatches
+// records remain.
+func assertReloadPrunedTerminalMetadata(t *testing.T, w reloadPruneWant) {
 	t.Helper()
-	assertUsedStorage(t, store, wantUsed, "after grace reload")
-	if _, err := store.GetBatch(batchID); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("GetBatch %s after grace reload err = %v, want ErrNotFound", batchID, err)
+	assertUsedStorage(t, w.store, w.wantUsed, "after grace reload")
+	if _, err := w.store.GetBatch(w.batchID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetBatch %s after grace reload err = %v, want ErrNotFound", w.batchID, err)
 	}
-	assertStoredPathAbsent(t, store.batchMetaPath(batchID), "terminal metadata after grace reload")
-	if batches := store.ListBatches(); len(batches) != wantBatches {
-		t.Fatalf("ListBatches after grace reload = %+v, want %d batches", batches, wantBatches)
+	assertStoredPathAbsent(t, w.store.batchMetaPath(w.batchID), "terminal metadata after grace reload")
+	if batches := w.store.ListBatches(); len(batches) != w.wantBatches {
+		t.Fatalf("ListBatches after grace reload = %+v, want %d batches", batches, w.wantBatches)
 	}
 }
 
@@ -294,7 +323,7 @@ func TestStoreReloadKeepsTerminalMetadataInsideGrace(t *testing.T) {
 	dir := t.TempDir()
 	store := mustOpenQuotaStore(t, dir, 1<<20, now)
 	const terminalID, activeID = "batch_00000000000000b1", "batch_00000000000000b2"
-	terminalMeta := saveCompletedBatch(t, store, terminalID, now, now)
+	terminalMeta := saveCompletedBatch(t, batchSaveSpec{store: store, id: terminalID, now: now, completedAt: now})
 	activeMeta := saveActiveBatch(t, store, activeID, now)
 
 	// Inside the grace window a restart keeps the terminal record and its charge.
@@ -314,7 +343,7 @@ func TestStoreReloadPrunesTerminalMetadataPastGrace(t *testing.T) {
 	store := mustOpenQuotaStore(t, dir, 1<<20, now)
 	const staleID, activeID = "batch_00000000000000b1", "batch_00000000000000b2"
 	// Age the terminal timestamp past the grace window and leave a stray WAL.
-	saveCompletedBatch(t, store, staleID, now, now.Add(-2*time.Hour))
+	saveCompletedBatch(t, batchSaveSpec{store: store, id: staleID, now: now, completedAt: now.Add(-2 * time.Hour)})
 	activeMeta := saveActiveBatch(t, store, activeID, now)
 	writeStrayVectorWAL(t, store, staleID)
 
@@ -324,7 +353,7 @@ func TestStoreReloadPrunesTerminalMetadataPastGrace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reload after grace: %v", err)
 	}
-	assertReloadPrunedTerminalMetadata(t, pruned, staleID, activeMeta, 1)
+	assertReloadPrunedTerminalMetadata(t, reloadPruneWant{store: pruned, batchID: staleID, wantUsed: activeMeta, wantBatches: 1})
 	assertStoredPathAbsent(t, pruned.batchVectorsPath(staleID), "stray WAL after grace reload")
 	if _, err := pruned.GetBatch(activeID); err != nil {
 		t.Fatalf("GetBatch active after grace reload: %v", err)
@@ -340,7 +369,7 @@ func TestStoreReloadKeepsTerminalMetadataChargedWhenUnlinkFails(t *testing.T) {
 	store := mustOpenQuotaStore(t, dir, 1<<20, now)
 	const stuckID, activeID = "batch_00000000000000b3", "batch_00000000000000b2"
 	activeMeta := saveActiveBatch(t, store, activeID, now)
-	saveCompletedBatch(t, store, stuckID, now, now.Add(-2*time.Hour))
+	saveCompletedBatch(t, batchSaveSpec{store: store, id: stuckID, now: now, completedAt: now.Add(-2 * time.Hour)})
 	writeStrayVectorWAL(t, store, stuckID)
 
 	// A failed metadata unlink during reload still reaps the stray WAL but keeps
@@ -356,7 +385,7 @@ func TestStoreReloadKeepsTerminalMetadataChargedWhenUnlinkFails(t *testing.T) {
 	}
 	assertStoredPathAbsent(t, failed.batchVectorsPath(stuckID), "stray WAL after failed unlink reload")
 	assertUsedStorage(t, failed, activeMeta+batchMetadataFileSize(t, failed, stuckID), "after failed unlink reload")
-	assertSweepRetryReclaimsTerminalMetadata(t, failed, stuckID, now.Add(3*time.Hour), activeMeta)
+	assertSweepRetryReclaimsTerminalMetadata(t, sweepRetryWant{store: failed, batchID: stuckID, sweepAt: now.Add(3 * time.Hour), wantUsed: activeMeta})
 }
 
 // TestStoreReloadPrunesSweptExpiredBatchAfterGrace: a batch SweepExpired marked
@@ -386,7 +415,7 @@ func TestStoreReloadPrunesSweptExpiredBatchAfterGrace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reload after SweepExpired: %v", err)
 	}
-	assertReloadPrunedTerminalMetadata(t, swept, batchID, 0, 0)
+	assertReloadPrunedTerminalMetadata(t, reloadPruneWant{store: swept, batchID: batchID})
 }
 
 func TestStoreTerminalMetadataChurnDoesNotGrowQuota(t *testing.T) {
@@ -425,4 +454,66 @@ func assertChurnedTerminalBatchReclaimed(t *testing.T, store *Store, now time.Ti
 	if batches := store.ListBatches(); len(batches) != 0 {
 		t.Fatalf("ListBatches after sweep iteration %d = %+v, want empty", i, batches)
 	}
+}
+
+type walReloadWant struct {
+	dir     string
+	batchID string
+	walUsed int64
+	want    []float32
+}
+
+// assertWALReloadKeepsUsageAndDecodes reopens w.dir and checks the WAL and
+// metadata charges survive the restart and the lazy reader decodes the first
+// element of w.want from checkpoint d1.
+func assertWALReloadKeepsUsageAndDecodes(t *testing.T, w walReloadWant) {
+	t.Helper()
+	reloaded, err := NewStoreWithQuota(w.dir, time.Hour, 10000)
+	if err != nil {
+		t.Fatalf("reload walStore: %v", err)
+	}
+	if got := reloaded.UsedStorageBytes(); got != w.walUsed {
+		t.Fatalf("reloaded UsedStorageBytes = %d, want %d", got, w.walUsed)
+	}
+	reader, err := reloaded.OpenVectorWALReader(w.batchID)
+	if err != nil {
+		t.Fatalf("OpenVectorWALReader: %v", err)
+	}
+	defer func() { _ = reader.Close() }()
+	got, ok := reader.Get("d1")
+	if !ok {
+		t.Fatalf("reader.Get(d1) missing")
+	}
+	if len(got) != CanonicalDim {
+		t.Fatalf("reader.Get(d1) len = %d, want %d", len(got), CanonicalDim)
+	}
+	if got[0] != w.want[0] {
+		t.Fatalf("reader.Get(d1)[0] = %v, want %v", got[0], w.want[0])
+	}
+}
+
+// assertSweepReclaimsWALAndKeepsGraceMetadata reopens dir and sweeps the batch
+// expired: the WAL is deleted and its bytes reclaimed while the expired batch
+// metadata stays charged inside the retention grace window. It returns the
+// swept store for follow-up assertions.
+func assertSweepReclaimsWALAndKeepsGraceMetadata(t *testing.T, dir, batchID string, now time.Time) *Store {
+	t.Helper()
+	reloaded, err := NewStoreWithQuota(dir, time.Hour, 10000)
+	if err != nil {
+		t.Fatalf("reload for sweep: %v", err)
+	}
+	if expired, _ := reloaded.SweepExpired(now.Add(2 * time.Hour)); expired != 1 {
+		t.Fatalf("SweepExpired = %d, want 1", expired)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "batches", batchID+".vectors.jsonl")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("WAL stat after SweepExpired err = %v, want os.ErrNotExist", statErr)
+	}
+	expiredMetaBytes := batchMetadataFileSize(t, reloaded, batchID)
+	if expiredMetaBytes <= 0 {
+		t.Fatalf("expired batch metadata size = %d, want > 0", expiredMetaBytes)
+	}
+	if got := reloaded.UsedStorageBytes(); got != expiredMetaBytes {
+		t.Fatalf("UsedStorageBytes after SweepExpired = %d, want metadata size %d", got, expiredMetaBytes)
+	}
+	return reloaded
 }

@@ -283,14 +283,28 @@ func TestManagerCancelAndValidationTransitionsLogged(t *testing.T) {
 	assertExternalCancelTransitions(t)
 }
 
-func assertIngestParityCycles(t *testing.T, mgr *Manager, emb *deterministicEmbedder, batchID string, canaries, misses []MissLine) {
+type parityCycleFixture struct {
+	mgr      *Manager
+	emb      *deterministicEmbedder
+	batchID  string
+	canaries []MissLine
+	misses   []MissLine
+}
+
+func assertIngestParityCycles(t *testing.T, fx parityCycleFixture) {
 	t.Helper()
-	if _, err := mgr.IngestVectors(context.Background(), batchID, buildIngestPayload(emb, canaries, misses, true)); !errors.Is(err, ErrParityMismatch) {
+	if _, err := fx.mgr.IngestVectors(context.Background(), fx.batchID, buildIngestPayload(fx.emb, fx.canaries, fx.misses, true)); !errors.Is(err, ErrParityMismatch) {
 		t.Fatalf("drifted ingest err = %v, want ErrParityMismatch", err)
 	}
-	if _, err := mgr.IngestVectors(context.Background(), batchID, buildIngestPayload(emb, canaries, misses, false)); err != nil {
+	if _, err := fx.mgr.IngestVectors(context.Background(), fx.batchID, buildIngestPayload(fx.emb, fx.canaries, fx.misses, false)); err != nil {
 		t.Fatalf("valid ingest: %v", err)
 	}
+}
+
+type parityEventWant struct {
+	batchID string
+	checked int
+	failed  bool
 }
 
 func assertParityEvents(t *testing.T, buf *bytes.Buffer, batchID string, checked int) {
@@ -299,16 +313,29 @@ func assertParityEvents(t *testing.T, buf *bytes.Buffer, batchID string, checked
 	if len(parity) != 2 {
 		t.Fatalf("parity events = %v, want failed then passed", parity)
 	}
-	assertFailedParityEvent(t, parity[0], batchID, checked)
-	assertPassedParityEvent(t, parity[1], batchID, checked)
+	assertParityEvent(t, parity[0], parityEventWant{batchID: batchID, checked: checked, failed: true})
+	assertParityEvent(t, parity[1], parityEventWant{batchID: batchID, checked: checked})
 }
 
-func assertFailedParityEvent(t *testing.T, ev capturedLogEvent, batchID string, checked int) {
+func assertParityEvent(t *testing.T, ev capturedLogEvent, w parityEventWant) {
 	t.Helper()
-	assertEventField(t, ev, "level", "WARN")
-	assertEventField(t, ev, "batch_id", batchID)
-	assertEventField(t, ev, "result", "failed")
-	assertEventField(t, ev, "checked", strconv.Itoa(checked))
+	level, result := "INFO", "passed"
+	if w.failed {
+		level, result = "WARN", "failed"
+	}
+	assertEventField(t, ev, "level", level)
+	assertEventField(t, ev, "batch_id", w.batchID)
+	assertEventField(t, ev, "result", result)
+	assertEventField(t, ev, "checked", strconv.Itoa(w.checked))
+	if w.failed {
+		assertFailedParityMetrics(t, ev)
+		return
+	}
+	assertPassedParityMetrics(t, ev)
+}
+
+func assertFailedParityMetrics(t *testing.T, ev capturedLogEvent) {
+	t.Helper()
 	if eventFloat(t, ev, "min_cosine") >= 0 || eventFloat(t, ev, "max_l2_diff") <= 0 {
 		t.Fatalf("failed parity metrics = %v, want negative cosine and positive l2 diff", ev)
 	}
@@ -317,12 +344,8 @@ func assertFailedParityEvent(t *testing.T, ev capturedLogEvent, batchID string, 
 	}
 }
 
-func assertPassedParityEvent(t *testing.T, ev capturedLogEvent, batchID string, checked int) {
+func assertPassedParityMetrics(t *testing.T, ev capturedLogEvent) {
 	t.Helper()
-	assertEventField(t, ev, "level", "INFO")
-	assertEventField(t, ev, "batch_id", batchID)
-	assertEventField(t, ev, "result", "passed")
-	assertEventField(t, ev, "checked", strconv.Itoa(checked))
 	if eventFloat(t, ev, "min_cosine") < 0.9999 || eventFloat(t, ev, "max_l2_diff") != 0 {
 		t.Fatalf("passed parity metrics = %v, want identical canaries", ev)
 	}
@@ -344,7 +367,7 @@ func TestManagerIngestVectorsEmitsCanonicalParityEvents(t *testing.T) {
 			`{"custom_id":"p2","method":"POST","url":"/v1/embeddings","body":{"input":"parity-log-two"}}`+"\n",
 		&FDCreateOptions{ExecutionMode: ExecutionExternal})
 	canaries, misses := readExportedMisses(t, mgr, b.ID)
-	assertIngestParityCycles(t, mgr, emb, b.ID, canaries, misses)
+	assertIngestParityCycles(t, parityCycleFixture{mgr: mgr, emb: emb, batchID: b.ID, canaries: canaries, misses: misses})
 	assertParityEvents(t, logBuf, b.ID, len(canaries))
 
 	// The completing ingest emits exactly one INFO terminal transition.
@@ -393,7 +416,13 @@ func assertWALSize(t *testing.T, store *Store, batchID string, want int64) {
 	}
 }
 
-func assertRollbackSuccessEvent(t *testing.T, buf *bytes.Buffer, batchID, baseline string, cause error) {
+type rollbackEventWant struct {
+	batchID, baseline string
+	cause             error
+	failedTruncation  bool
+}
+
+func assertRollbackEvent(t *testing.T, buf *bytes.Buffer, w rollbackEventWant) {
 	t.Helper()
 	rollbacks := eventsNamed(parseCapturedEvents(t, buf), eventBatchWALRollback)
 	if len(rollbacks) != 1 {
@@ -401,10 +430,16 @@ func assertRollbackSuccessEvent(t *testing.T, buf *bytes.Buffer, batchID, baseli
 	}
 	ev := rollbacks[0]
 	assertEventField(t, ev, "level", "WARN")
-	assertEventField(t, ev, "batch_id", batchID)
-	assertEventField(t, ev, "baseline_bytes", baseline)
-	if !strings.Contains(ev["cause"], cause.Error()) {
-		t.Fatalf("rollback cause = %q, want %q", ev["cause"], cause.Error())
+	assertEventField(t, ev, "batch_id", w.batchID)
+	assertEventField(t, ev, "baseline_bytes", w.baseline)
+	if !strings.Contains(ev["cause"], w.cause.Error()) {
+		t.Fatalf("rollback cause = %q, want %q", ev["cause"], w.cause.Error())
+	}
+	if w.failedTruncation {
+		if ev["rollback_error"] == "" {
+			t.Fatalf("failed rollback event = %v, want rollback_error", ev)
+		}
+		return
 	}
 	if _, ok := ev["rollback_error"]; ok {
 		t.Fatalf("successful rollback carries rollback_error: %v", ev)
@@ -429,7 +464,7 @@ func TestManagerRollbackIngestWALEmitsCanonicalRollbackEvent(t *testing.T) {
 	}
 	assertWALSize(t, store, batchID, 0)
 	spool.cleanup()
-	assertRollbackSuccessEvent(t, logBuf, batchID, "0", boom)
+	assertRollbackEvent(t, logBuf, rollbackEventWant{batchID: batchID, baseline: "0", cause: boom})
 }
 
 func seedFailedRollbackBatch(t *testing.T, store *Store, emb *deterministicEmbedder) (batchID string, walSize int64) {
@@ -450,21 +485,6 @@ func seedFailedRollbackBatch(t *testing.T, store *Store, emb *deterministicEmbed
 	return batchID, walSize
 }
 
-func assertRollbackErrorEvent(t *testing.T, buf *bytes.Buffer, batchID, baseline string, cause error) {
-	t.Helper()
-	rollbacks := eventsNamed(parseCapturedEvents(t, buf), eventBatchWALRollback)
-	if len(rollbacks) != 1 {
-		t.Fatalf("rollback events after failed truncation = %v, want exactly one", rollbacks)
-	}
-	ev := rollbacks[0]
-	assertEventField(t, ev, "level", "WARN")
-	assertEventField(t, ev, "batch_id", batchID)
-	assertEventField(t, ev, "baseline_bytes", baseline)
-	if !strings.Contains(ev["cause"], cause.Error()) || ev["rollback_error"] == "" {
-		t.Fatalf("failed rollback event = %v, want cause and rollback_error", ev)
-	}
-}
-
 func TestManagerFailedWALRollbackLogsRollbackError(t *testing.T) {
 	dir := t.TempDir()
 	store := mustNewTestStore(t, dir, time.Now())
@@ -479,7 +499,7 @@ func TestManagerFailedWALRollbackLogsRollbackError(t *testing.T) {
 	if err := mgr.rollbackIngestWAL(batchID, -1, boom); !errors.Is(err, boom) || !strings.Contains(err.Error(), "wal rollback failed") {
 		t.Fatalf("rollback with failing truncation err = %v, want cause joined with rollback failure", err)
 	}
-	assertRollbackErrorEvent(t, logBuf, batchID, "-1", boom)
+	assertRollbackEvent(t, logBuf, rollbackEventWant{batchID: batchID, baseline: "-1", cause: boom, failedTruncation: true})
 	assertWALSize(t, store, batchID, walSize)
 	if used, want := store.UsedStorageBytes(), batchMetadataFileSize(t, store, batchID)+walSize; used != want {
 		t.Fatalf("UsedStorageBytes after failed rollback = %d, want %d", used, want)
