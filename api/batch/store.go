@@ -1016,7 +1016,9 @@ func (s *Store) removeVectorWALLocked(batchID string) error {
 // marks active batches past ExpiresAt as expired, reaps stray WALs on terminal
 // batches, and reclaims terminal batch metadata (file, in-memory record, and
 // charged bytes) once retention has elapsed since the batch's terminal
-// timestamp. Returns (expiredBatches, removedFiles).
+// timestamp. Terminal metadata deletion is gated on successful WAL removal so
+// an on-disk WAL stays accounted for until it can be unlinked. Returns
+// (expiredBatches, removedFiles).
 func (s *Store) SweepExpired(now time.Time) (expiredBatches, removedFiles int) {
 	unixNow := now.Unix()
 	s.mu.Lock()
@@ -1025,7 +1027,12 @@ func (s *Store) SweepExpired(now time.Time) (expiredBatches, removedFiles int) {
 	inUse := make(map[string]bool)
 	for _, b := range s.batches {
 		if b.Status.IsTerminal() {
-			_ = s.removeVectorWALLocked(b.ID)
+			// Fail closed: if the WAL cannot be unlinked, keep the metadata
+			// and its quota charge so the WAL remains accounted on disk and
+			// the next sweep retries.
+			if err := s.removeVectorWALLocked(b.ID); err != nil {
+				continue
+			}
 			if s.terminalMetadataPastGrace(b, unixNow) {
 				// Fail closed: an unlink error keeps the record and its quota
 				// charge so the next sweep retries.

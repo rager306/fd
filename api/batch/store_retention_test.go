@@ -388,6 +388,81 @@ func TestStoreReloadKeepsTerminalMetadataChargedWhenUnlinkFails(t *testing.T) {
 	assertSweepRetryReclaimsTerminalMetadata(t, sweepRetryWant{store: failed, batchID: stuckID, sweepAt: now.Add(3 * time.Hour), wantUsed: activeMeta})
 }
 
+type walUnlinkFailureWant struct {
+	store    *Store
+	batchID  string
+	walBytes int64
+	phase    string
+}
+
+// assertWALFailureKeepsTerminalBatchAndWAL checks that while the WAL unlink
+// fails the terminal record, its metadata, and its stray WAL all stay on disk
+// and charged.
+func assertWALFailureKeepsTerminalBatchAndWAL(t *testing.T, w walUnlinkFailureWant) {
+	t.Helper()
+	job, err := w.store.GetBatch(w.batchID)
+	if err != nil {
+		t.Fatalf("GetBatch %s: %v", w.phase, err)
+	}
+	if !job.Status.IsTerminal() {
+		t.Fatalf("batch status %s = %v, want terminal", w.phase, job.Status)
+	}
+	assertStoredPathExists(t, w.store.batchVectorsPath(w.batchID), "stray WAL "+w.phase)
+	assertStoredPathExists(t, w.store.batchMetaPath(w.batchID), "terminal metadata "+w.phase)
+	metaBytes := batchMetadataFileSize(t, w.store, w.batchID)
+	assertUsedStorage(t, w.store, metaBytes+w.walBytes, w.phase)
+	walSize, err := w.store.VectorWALSize(w.batchID)
+	if err != nil || walSize != w.walBytes || walSize <= 0 {
+		t.Fatalf("VectorWALSize %s = %d (err=%v), want %d > 0", w.phase, walSize, err, w.walBytes)
+	}
+}
+
+// TestStoreSweepExpiredWALUnlinkFailureKeepsWALAccounted: a terminal batch past
+// grace whose stray WAL cannot be unlinked keeps both files charged, a reload
+// still charges the WAL, and a retry sweep reclaims both once unlink succeeds.
+func TestStoreSweepExpiredWALUnlinkFailureKeepsWALAccounted(t *testing.T) {
+	now := time.Now()
+	dir := t.TempDir()
+	store := mustOpenQuotaStore(t, dir, 1<<20, now)
+	const batchID = "batch_00000000000000e1"
+	walBytes := seedTerminalBatchWithStrayWAL(t, store, batchID, now, StatusFailed,
+		func(b *Job, _ int64) { b.FailedAt = now.Add(-2 * time.Hour).Unix() })
+	walPath := store.batchVectorsPath(batchID)
+	restore := failStoragePathRemoval(t, walPath)
+
+	// First sweep while the WAL unlink fails: the metadata must survive so the
+	// WAL stays accounted.
+	if expired, removed := store.SweepExpired(now); expired != 0 || removed != 0 {
+		t.Fatalf("SweepExpired with WAL unlink failure = (%d, %d), want (0, 0)", expired, removed)
+	}
+	assertWALFailureKeepsTerminalBatchAndWAL(t, walUnlinkFailureWant{
+		store: store, batchID: batchID, walBytes: walBytes, phase: "after failed WAL unlink",
+	})
+
+	// Reload while the WAL unlink still fails: the terminal metadata loads
+	// together with the stray WAL, so the orphan WAL is not dropped from
+	// accounting.
+	reloaded, err := NewStoreWithQuota(dir, time.Hour, 1<<20)
+	if err != nil {
+		t.Fatalf("reload with failed WAL unlink: %v", err)
+	}
+	assertWALFailureKeepsTerminalBatchAndWAL(t, walUnlinkFailureWant{
+		store: reloaded, batchID: batchID, walBytes: walBytes, phase: "after reload with failed WAL unlink",
+	})
+
+	// Once the unlink succeeds the next sweep reclaims the WAL and metadata.
+	restore()
+	if expired, removed := reloaded.SweepExpired(time.Now()); expired != 0 || removed != 0 {
+		t.Fatalf("SweepExpired retry = (%d, %d), want (0, 0)", expired, removed)
+	}
+	if _, err := reloaded.GetBatch(batchID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetBatch after WAL unlink retry err = %v, want ErrNotFound", err)
+	}
+	assertStoredPathAbsent(t, reloaded.batchVectorsPath(batchID), "stray WAL after retry")
+	assertStoredPathAbsent(t, reloaded.batchMetaPath(batchID), "terminal metadata after retry")
+	assertUsedStorage(t, reloaded, 0, "after WAL unlink retry")
+}
+
 // TestStoreReloadPrunesSweptExpiredBatchAfterGrace: a batch SweepExpired marked
 // expired keeps its metadata charged inside the grace window, but a restart
 // once the grace has elapsed prunes it so accounting matches the directory.
