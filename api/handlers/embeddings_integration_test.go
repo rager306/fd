@@ -51,7 +51,6 @@ func (m *mockEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, 
 }
 
 type mockEmbeddingCache struct {
-	getOrLoadFunc        func(ctx context.Context, key string, dim int, loader func(context.Context) ([]float32, error)) ([]float32, error)
 	getManyIfPresentFunc func(ctx context.Context, keys []string, dim int) map[int][]float32
 	getIfPresentCalls    int
 	getManyCalls         int
@@ -115,13 +114,6 @@ func (m *mockEmbeddingCache) SetMany(_ context.Context, keys []string, dim int, 
 	for i := 0; i < n; i++ {
 		m.storeOne(keys[i], dim, embs[i])
 	}
-}
-
-func (m *mockEmbeddingCache) GetOrLoad(ctx context.Context, key string, dim int, loader func(context.Context) ([]float32, error)) ([]float32, error) {
-	if m.getOrLoadFunc != nil {
-		return m.getOrLoadFunc(ctx, key, dim, loader)
-	}
-	return loader(ctx)
 }
 
 func testLogger() *slog.Logger {
@@ -197,7 +189,6 @@ func TestCreateEmbedding_ProductionHandler(t *testing.T) {
 		name          string
 		body          string
 		embedFunc     func(ctx context.Context, texts []string) ([][]float32, error)
-		cacheFunc     func(ctx context.Context, key string, dim int, loader func(context.Context) ([]float32, error)) ([]float32, error)
 		cacheSetup    func(c *mockEmbeddingCache) // pre-populate cache for GetIfPresent path
 		wantStatus    int
 		checkResponse func(*testing.T, *httptest.ResponseRecorder, *mockEmbedder)
@@ -378,7 +369,7 @@ func TestCreateEmbedding_ProductionHandler(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			embedder := &mockEmbedder{embedFunc: tt.embedFunc}
-			cache := &mockEmbeddingCache{getOrLoadFunc: tt.cacheFunc}
+			cache := &mockEmbeddingCache{}
 			if tt.cacheSetup != nil {
 				tt.cacheSetup(cache)
 			}
@@ -698,9 +689,8 @@ func TestCreateEmbeddingPartialHit128DeduplicatesSortsAndPreservesOrder(t *testi
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	require.Len(t, resp.Data, len(inputs))
 
-	wantTokens := 0
+	wantTokens := embed.EstimatePromptTokens(inputs...)
 	for i, text := range inputs {
-		wantTokens += len(text) / 4
 		assert.Equal(t, i, resp.Data[i].Index)
 		gotVec := decodeFloatEmbedding(t, resp.Data[i])
 		assert.Equal(t, deterministicTestVector(text), gotVec, "slot %d mismatch for %q", i, text)

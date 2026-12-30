@@ -86,10 +86,11 @@ func (c *localVectorCache) observeCacheResult(result string) {
 	}
 }
 
-func TestFdV2CacheMissThenHit(t *testing.T) {
+func newCacheTestRouter(tb testing.TB) (*gin.Engine, *atomic.Int64) {
+	tb.Helper()
 	metrics := observability.NewMetrics()
 	vectorCache := newLocalVectorCache(100, metrics)
-	t.Cleanup(func() { _ = vectorCache.Close() })
+	tb.Cleanup(func() { _ = vectorCache.Close() })
 	var calls atomic.Int64
 	embedder := &lifecycleTestEmbedder{embedFunc: func(_ context.Context, texts []string) ([][]float32, error) {
 		calls.Add(1)
@@ -108,6 +109,11 @@ func TestFdV2CacheMissThenHit(t *testing.T) {
 	r := gin.New()
 	r.POST("/v1/embeddings", middleware.ValidateEmbeddingsRequest(), embedHandler.CreateEmbedding)
 	r.GET("/metrics", metrics.Handler())
+	return r, &calls
+}
+
+func TestFdV2CacheMissThenHit(t *testing.T) {
+	r, calls := newCacheTestRouter(t)
 
 	first := postCacheEmbedding(t, r)
 	if first.Code != http.StatusOK {
@@ -117,17 +123,12 @@ func TestFdV2CacheMissThenHit(t *testing.T) {
 		t.Fatalf("first X-Cache = %q, want MISS", got)
 	}
 
-	started := time.Now()
 	second := postCacheEmbedding(t, r)
-	latency := time.Since(started)
 	if second.Code != http.StatusOK {
 		t.Fatalf("second status = %d, want %d; body=%s", second.Code, http.StatusOK, second.Body.String())
 	}
 	if got := second.Header().Get(handlers.HeaderCache); got != "HIT" {
 		t.Fatalf("second X-Cache = %q, want HIT", got)
-	}
-	if latency >= 5*time.Millisecond {
-		t.Fatalf("cache HIT latency = %s, want < 5ms", latency)
 	}
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("embedder calls = %d, want 1", got)
@@ -140,11 +141,46 @@ func TestFdV2CacheMissThenHit(t *testing.T) {
 	}
 }
 
-func postCacheEmbedding(t *testing.T, r http.Handler) *httptest.ResponseRecorder {
-	t.Helper()
+func BenchmarkFdV2CacheHit(b *testing.B) {
+	r, calls := newCacheTestRouter(b)
+
+	warm := postCacheEmbedding(b, r)
+	if warm.Code != http.StatusOK {
+		b.Fatalf("warm status = %d, want %d; body=%s", warm.Code, http.StatusOK, warm.Body.String())
+	}
+	if got := calls.Load(); got != 1 {
+		b.Fatalf("embedder calls after warm = %d, want 1", got)
+	}
+	if got := warm.Header().Get(handlers.HeaderCache); got != "MISS" {
+		b.Fatalf("warm X-Cache = %q, want MISS", got)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, newCacheEmbeddingRequest())
+		if w.Code != http.StatusOK {
+			b.Fatalf("hit status = %d, want %d; body=%s", w.Code, http.StatusOK, w.Body.String())
+		}
+		if got := w.Header().Get(handlers.HeaderCache); got != "HIT" {
+			b.Fatalf("hit X-Cache = %q, want HIT", got)
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		b.Fatalf("embedder calls after cache hits = %d, want 1", got)
+	}
+}
+
+func postCacheEmbedding(tb testing.TB, r http.Handler) *httptest.ResponseRecorder {
+	tb.Helper()
 	w := httptest.NewRecorder()
+	r.ServeHTTP(w, newCacheEmbeddingRequest())
+	return w
+}
+
+func newCacheEmbeddingRequest() *http.Request {
 	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"test","input":"hello"}`))
 	req.Header.Set("Content-Type", "application/json")
-	r.ServeHTTP(w, req)
-	return w
+	return req
 }

@@ -236,7 +236,6 @@ func TestStoreStorageQuotaAccountingAndConcurrency(t *testing.T) {
 	}
 }
 
-//nolint:gocyclo // sequential quota/reload/sweep scenario exercises WAL accounting and terminal rejection paths.
 func TestStoreWALQuotaReloadSweepAndTerminalReject(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Unix(1700000000, 0)
@@ -270,47 +269,10 @@ func TestStoreWALQuotaReloadSweepAndTerminalReject(t *testing.T) {
 	}
 
 	// Reload preserves WAL and batch metadata byte usage and lazy reader decodes d1 cleanly.
-	reloaded, err := NewStoreWithQuota(dir, time.Hour, 10000)
-	if err != nil {
-		t.Fatalf("reload walStore: %v", err)
-	}
-	if got := reloaded.UsedStorageBytes(); got != walUsed {
-		t.Fatalf("reloaded UsedStorageBytes = %d, want %d", got, walUsed)
-	}
-	reader, err := reloaded.OpenVectorWALReader(batchID)
-	if err != nil {
-		t.Fatalf("OpenVectorWALReader: %v", err)
-	}
-	got, ok := reader.Get("d1")
-	if !ok || len(got) != CanonicalDim || got[0] != vec1[0] {
-		t.Fatalf("reader.Get(d1) ok=%v len=%d, want canonical vector", ok, len(got))
-	}
-	_ = reader.Close()
-
-	// SweepExpired marks batch expired, deletes WAL, and reclaims WAL bytes;
-	// expired batch metadata bytes remain charged.
-	if expired, _ := reloaded.SweepExpired(now.Add(2 * time.Hour)); expired != 1 {
-		t.Fatalf("SweepExpired = %d, want 1", expired)
-	}
-	if _, statErr := os.Stat(filepath.Join(dir, "batches", batchID+".vectors.jsonl")); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("WAL stat after SweepExpired err = %v, want os.ErrNotExist", statErr)
-	}
-	expiredMetaBytes := batchMetadataFileSize(t, reloaded, batchID)
-	if expiredMetaBytes <= 0 {
-		t.Fatalf("expired batch metadata size = %d, want > 0", expiredMetaBytes)
-	}
-	if got := reloaded.UsedStorageBytes(); got != expiredMetaBytes {
-		t.Fatalf("UsedStorageBytes after SweepExpired = %d, want metadata size %d", got, expiredMetaBytes)
-	}
-	sweptReloaded, err := NewStoreWithQuota(dir, time.Hour, 10000)
-	if err != nil {
-		t.Fatalf("reload after SweepExpired: %v", err)
-	}
-	if got := sweptReloaded.UsedStorageBytes(); got != expiredMetaBytes {
-		t.Fatalf("reloaded UsedStorageBytes after SweepExpired = %d, want %d", got, expiredMetaBytes)
-	}
+	assertWALReloadKeepsUsageAndDecodes(t, walReloadWant{dir: dir, batchID: batchID, walUsed: walUsed, want: vec1})
+	reloaded := assertSweepReclaimsWALAndKeepsGraceMetadata(t, dir, batchID, now)
 	// AppendVectors on a terminal batch must fail with ErrInvalidState.
-	if err := sweptReloaded.AppendVectors(batchID, []VectorCheckpoint{{Digest: "d3", Embedding: enc1}}); !errors.Is(err, ErrInvalidState) {
+	if err := reloaded.AppendVectors(batchID, []VectorCheckpoint{{Digest: "d3", Embedding: enc1}}); !errors.Is(err, ErrInvalidState) {
 		t.Fatalf("AppendVectors on expired batch err = %v, want ErrInvalidState", err)
 	}
 }

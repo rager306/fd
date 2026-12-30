@@ -27,14 +27,15 @@ const (
 	CanonicalDim = embedkit.CanonicalDim
 )
 
-// Status represents the OpenAI Batch API 8-state lifecycle.
+// Status represents the OpenAI Batch API 7-state lifecycle. fd materializes
+// output atomically, so it never persists OpenAI's intermediate "finalizing"
+// state and completes straight from validating/in_progress.
 type Status string
 
 // Canonical OpenAI Batch API lifecycle states.
 const (
 	StatusValidating Status = "validating"
 	StatusInProgress Status = "in_progress"
-	StatusFinalizing Status = "finalizing"
 	StatusCompleted  Status = "completed"
 	StatusFailed     Status = "failed"
 	StatusExpired    Status = "expired"
@@ -196,7 +197,6 @@ type Job struct {
 	CreatedAt        int64             `json:"created_at"`
 	InProgressAt     int64             `json:"in_progress_at,omitempty"`
 	ExpiresAt        int64             `json:"expires_at,omitempty"`
-	FinalizingAt     int64             `json:"finalizing_at,omitempty"`
 	CompletedAt      int64             `json:"completed_at,omitempty"`
 	FailedAt         int64             `json:"failed_at,omitempty"`
 	ExpiredAt        int64             `json:"expired_at,omitempty"`

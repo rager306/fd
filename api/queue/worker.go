@@ -507,11 +507,10 @@ func buildItemResult(item Item, textIDs []int, uniqueVecs [][]float32) Result {
 			Err:    errors.New("TEI returned an invalid embedding dimension"),
 		}
 	}
-	promptTokens := 0
-	for j, text := range item.Texts {
+	for j := range item.Texts {
 		itemSlice[j] = truncateToDims(itemSlice[j], item.Dims)
-		promptTokens += len(text) / 4
 	}
+	promptTokens := embed.EstimatePromptTokens(item.Texts...)
 	return Result{
 		ID:             item.ID,
 		Status:         StatusCompleted,

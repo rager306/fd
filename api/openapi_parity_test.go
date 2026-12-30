@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -283,6 +284,76 @@ func TestOpenAPIBatchRoutesDocumentServerAndConflictErrors(t *testing.T) {
 	}
 	if batchOpCount < 10 {
 		t.Fatalf("expected at least 10 batch/file operations in openapi.json, got %d", batchOpCount)
+	}
+}
+
+func openAPIMap(t *testing.T, parent map[string]any, key, message string) map[string]any {
+	t.Helper()
+	value, ok := parent[key].(map[string]any)
+	if !ok {
+		t.Fatal(message)
+	}
+	return value
+}
+
+func batchObjectProperties(t *testing.T, spec map[string]any) map[string]any {
+	t.Helper()
+	components := openAPIMap(t, spec, "components", "openapi components missing or invalid")
+	schemas := openAPIMap(t, components, "schemas", "openapi components.schemas missing or invalid")
+	batchObj := openAPIMap(t, schemas, "BatchObject", "BatchObject schema missing or invalid")
+	return openAPIMap(t, batchObj, "properties", "BatchObject.properties missing or invalid")
+}
+
+func batchObjectStatusEnum(t *testing.T, props map[string]any) []any {
+	t.Helper()
+	status := openAPIMap(t, props, "status", "BatchObject.properties.status missing or invalid")
+	rawEnum, ok := status["enum"].([]any)
+	if !ok {
+		t.Fatalf("BatchObject.properties.status.enum missing or not an array: %T", status["enum"])
+	}
+	return rawEnum
+}
+
+func enumString(t *testing.T, v any) string {
+	t.Helper()
+	s, ok := v.(string)
+	if !ok {
+		t.Fatalf("BatchObject.properties.status.enum entry is not a string: %T", v)
+	}
+	return s
+}
+
+func stringEnum(t *testing.T, rawEnum []any) []string {
+	t.Helper()
+	got := make([]string, 0, len(rawEnum))
+	for _, v := range rawEnum {
+		got = append(got, enumString(t, v))
+	}
+	return got
+}
+
+func assertNoFinalizingAt(t *testing.T, props map[string]any) {
+	t.Helper()
+	if _, has := props["finalizing_at"]; has {
+		t.Error("BatchObject must not document finalizing_at; the batch lifecycle has no finalizing state")
+	}
+}
+
+func TestOpenAPIBatchObjectStatusLifecycleParity(t *testing.T) {
+	props := batchObjectProperties(t, openapi.Spec())
+	assertNoFinalizingAt(t, props)
+	got := stringEnum(t, batchObjectStatusEnum(t, props))
+	want := []string{
+		string(batch.StatusValidating),
+		string(batch.StatusInProgress),
+		string(batch.StatusCompleted),
+		string(batch.StatusFailed),
+		string(batch.StatusExpired),
+		string(batch.StatusCancelling),
+		string(batch.StatusCancelled),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("BatchObject.status enum = %v, want exactly 7 statuses %v", got, want)
 	}
 }
 

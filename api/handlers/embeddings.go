@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"fd-api/embed"
+	"fd-api/internal/embedkit"
 	"fd-api/lifecycle"
 
 	"github.com/gin-gonic/gin"
@@ -20,18 +21,11 @@ const (
 	defaultEmbeddingsReqTimeout = 120 * time.Second
 )
 
-// EmbeddingCache is the cache surface used by the embeddings and batch handlers.
-// GetIfPresent and GetManyIfPresent peek without triggering a model load, so a
-// fully-cached batch can skip the TEI call entirely. Set and SetMany backfill
-// the cache after a model call so future requests for the same text can hit
-// cache. GetOrLoad remains for tests/back-compat.
-type EmbeddingCache interface {
-	GetIfPresent(ctx context.Context, key string, dim int) ([]float32, bool)
-	GetManyIfPresent(ctx context.Context, keys []string, dim int) map[int][]float32
-	Set(ctx context.Context, key string, dim int, emb []float32)
-	SetMany(ctx context.Context, keys []string, dim int, embs [][]float32)
-	GetOrLoad(ctx context.Context, key string, dim int, loader func(context.Context) ([]float32, error)) ([]float32, error)
-}
+// EmbeddingCache is the canonical-vector cache surface used by the embeddings
+// and batch handlers. It is the same two-method surface embedkit consumes:
+// batched peeks let a fully-cached request skip the model call, and batched
+// backfills store misses once per chunk without per-text round trips.
+type EmbeddingCache = embedkit.Cache
 
 // EmbeddingsHandler serves the OpenAI-compatible /v1/embeddings endpoint.
 type EmbeddingsHandler struct {
@@ -145,9 +139,7 @@ func (h *EmbeddingsHandler) embeddingsFromCacheOrModel(ctx context.Context, text
 		return nil, 0, "", false
 	}
 
-	for _, text := range texts {
-		promptTokens += len(text) / 4
-	}
+	promptTokens = embed.EstimatePromptTokens(texts...)
 	cacheStatus = cacheHit
 	if cacheMissed {
 		cacheStatus = cacheMiss

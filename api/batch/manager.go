@@ -33,6 +33,23 @@ const (
 	maxOutputTTLSeconds    = 30 * 24 * 60 * 60
 )
 
+// Canonical structured slog event names emitted by the batch lifecycle. Every
+// batch-scoped event carries batch_id.
+const (
+	eventBatchTransition        = "batch_transition"
+	eventBatchParity            = "batch_parity"
+	eventBatchWALRollback       = "batch_wal_rollback"
+	eventManagerShutdownTimeout = "batch_manager_shutdown_timeout"
+)
+
+// defaultShutdownTimeout bounds how long Close waits for background loops to
+// exit after cancellation before returning ErrShutdownTimeout.
+const defaultShutdownTimeout = 5 * time.Second
+
+// ErrShutdownTimeout is returned by Manager.Close when a background loop is
+// still running shutdownTimeout after cancellation.
+var ErrShutdownTimeout = errors.New("batch manager shutdown timed out waiting for background loops")
+
 var errLocalDrainStopped = errors.New("local drain stopped")
 
 // MetricsHooks receives production batch lifecycle events for Prometheus.
@@ -59,11 +76,13 @@ type Manager struct {
 	hooks          MetricsHooks
 	now            func() time.Time
 
-	notifyCh chan struct{}
-	ctx      context.Context
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
-	stopOnce sync.Once
+	notifyCh        chan struct{}
+	ctx             context.Context
+	cancel          context.CancelFunc
+	wg              sync.WaitGroup
+	stopOnce        sync.Once
+	shutdownTimeout time.Duration // bounded Close wait; overridable in tests
+	closeErr        error         // computed once inside stopOnce and returned by every Close call
 
 	batchLocksMu sync.Mutex
 	batchLocks   map[string]*batchLockEntry
@@ -99,20 +118,21 @@ func NewManager(
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
-		cfg:            cfg,
-		store:          store,
-		embedder:       embedder,
-		cache:          tieredCache,
-		inFlightFn:     inFlightFn,
-		subBatchSizeFn: subBatchSizeFn,
-		logger:         logger.With("component", "batch_manager"),
-		hooks:          hooks,
-		now:            time.Now,
-		notifyCh:       make(chan struct{}, 1),
-		ctx:            ctx,
-		cancel:         cancel,
-		batchLocks:     make(map[string]*batchLockEntry),
-		cpuSecsPerText: defaultCPUSecsPerText,
+		cfg:             cfg,
+		store:           store,
+		embedder:        embedder,
+		cache:           tieredCache,
+		inFlightFn:      inFlightFn,
+		subBatchSizeFn:  subBatchSizeFn,
+		logger:          logger.With("component", "batch_manager"),
+		hooks:           hooks,
+		now:             time.Now,
+		notifyCh:        make(chan struct{}, 1),
+		ctx:             ctx,
+		cancel:          cancel,
+		batchLocks:      make(map[string]*batchLockEntry),
+		cpuSecsPerText:  defaultCPUSecsPerText,
+		shutdownTimeout: defaultShutdownTimeout,
 	}
 }
 
@@ -172,13 +192,33 @@ func (m *Manager) Start() {
 	go m.gcLoop()
 }
 
-// Close cancels background loops and waits for them to exit cleanly.
+// Close cancels background loops and waits up to shutdownTimeout for them to
+// exit. A loop that outlives the deadline (e.g. blocked on a backend call that
+// ignores context) produces a WARN timeout event and a wrapped
+// ErrShutdownTimeout instead of hanging graceful shutdown. Every call returns
+// the same result.
 func (m *Manager) Close() error {
 	m.stopOnce.Do(func() {
 		m.cancel()
-		m.wg.Wait()
+		loopsDone := make(chan struct{})
+		go func() {
+			m.wg.Wait()
+			close(loopsDone)
+		}()
+		timer := time.NewTimer(m.shutdownTimeout)
+		defer timer.Stop()
+		select {
+		case <-loopsDone:
+		case <-timer.C:
+			m.closeErr = fmt.Errorf("%w after %s", ErrShutdownTimeout, m.shutdownTimeout)
+			m.logger.Warn("batch manager close timed out",
+				slog.String("event", eventManagerShutdownTimeout),
+				slog.Any("error", m.closeErr),
+				slog.String("timeout", m.shutdownTimeout.String()),
+			)
+		}
 	})
-	return nil
+	return m.closeErr
 }
 
 // Store exposes the underlying file/batch store for read operations.
@@ -307,7 +347,9 @@ func (m *Manager) newBatchJob(req CreateBatchRequest) (*Job, time.Duration, erro
 
 func (m *Manager) saveValidationFailure(b *Job, valErrs []ItemError, totalErrors int) (*Job, error) {
 	now := m.now().Unix()
+	from := StatusValidating
 	updated, err := m.store.UpdateBatch(b.ID, func(cur *Job) error {
+		from = cur.Status
 		cur.Status = StatusFailed
 		cur.FailedAt = now
 		cur.Errors = &ErrorList{
@@ -321,6 +363,18 @@ func (m *Manager) saveValidationFailure(b *Job, valErrs []ItemError, totalErrors
 	if err != nil {
 		return nil, err
 	}
+	// The first item error is the most useful operator-facing summary; the full
+	// list stays persisted on the batch.
+	errorCode, errorMsg := "validation_failed", fmt.Sprintf("%d validation errors", totalErrors)
+	if len(valErrs) > 0 {
+		if valErrs[0].Code != "" {
+			errorCode = valErrs[0].Code
+		}
+		if valErrs[0].Message != "" {
+			errorMsg = valErrs[0].Message
+		}
+	}
+	m.logBatchTransition(b.ID, from, StatusFailed, errorCode, errorMsg)
 	m.observeJobState(string(StatusFailed))
 	return updated, nil
 }
@@ -366,10 +420,12 @@ func (m *Manager) scheduleValidatedBatch(ctx context.Context, b *Job, parsed *Pa
 	}
 
 	now := m.now().Unix()
+	from := StatusValidating
 	updated, err := m.store.UpdateBatch(b.ID, func(cur *Job) error {
 		if cur.Status != StatusValidating {
 			return fmt.Errorf("%w: batch changed to %s during validation", ErrInvalidState, cur.Status)
 		}
+		from = cur.Status
 		cur.RequestCounts = RequestCounts{Total: len(parsed.Requests)}
 		cur.FDEstimate = est
 		cur.Status = StatusInProgress
@@ -379,6 +435,7 @@ func (m *Manager) scheduleValidatedBatch(ctx context.Context, b *Job, parsed *Pa
 	if err != nil {
 		return nil, err
 	}
+	m.logBatchTransition(b.ID, from, StatusInProgress, "", "")
 	m.observeJobState(string(StatusInProgress))
 	if runner == RunnerLocal {
 		m.wakeWorker()
@@ -389,10 +446,12 @@ func (m *Manager) scheduleValidatedBatch(ctx context.Context, b *Job, parsed *Pa
 // CancelBatch requests cancellation of a non-terminal batch.
 func (m *Manager) CancelBatch(id string) (*Job, error) {
 	now := m.now().Unix()
+	from := StatusValidating
 	updated, err := m.store.UpdateBatch(id, func(b *Job) error {
 		if b.Status.IsTerminal() {
 			return fmt.Errorf("%w: batch is already %s", ErrInvalidState, b.Status)
 		}
+		from = b.Status
 		if !m.cfg.LocalWorkerEnabled || (b.FDEstimate != nil && b.FDEstimate.ActiveRunner == RunnerExternal) {
 			b.Status = StatusCancelled
 			b.CancelledAt = now
@@ -404,6 +463,11 @@ func (m *Manager) CancelBatch(id string) (*Job, error) {
 	})
 	if err != nil {
 		return nil, err
+	}
+	// A repeated cancel of an already-cancelling batch only refreshes the
+	// timestamp, so it is not a transition.
+	if from != updated.Status {
+		m.logBatchTransition(id, from, updated.Status, "", "")
 	}
 	if updated.Status == StatusCancelled {
 		if err := m.store.RemoveVectorWAL(id); err != nil {
@@ -488,6 +552,7 @@ func (m *Manager) IngestVectors(ctx context.Context, batchID string, r io.Reader
 		return nil, fmt.Errorf("compute local parity reference: %w", err)
 	}
 	parityReport, parityErr := VerifyParity(refCanary, candCanary, m.cfg.ParityMinCosine, m.cfg.ParityMaxL2Diff)
+	m.logParity(batchID, parityReport, parityErr)
 	if parityErr != nil {
 		m.observeParity("failed")
 		m.observeChunk(RunnerExternal, metricResultError)
@@ -919,6 +984,7 @@ func (m *Manager) completeLazy(
 		}
 		return nil, err
 	}
+	m.logBatchTransition(b.ID, observedStatus, StatusCompleted, "", "")
 	if err := m.store.RemoveVectorWAL(b.ID); err != nil {
 		m.logger.Warn("remove vector wal failed", "batch_id", b.ID, "error", err)
 	}
@@ -1002,7 +1068,6 @@ func applyBatchCompletion(
 		return fmt.Errorf("%w: batch status is %s, expected %s", ErrInvalidState, cur.Status, expectedStatus)
 	}
 	cur.Status = StatusCompleted
-	cur.FinalizingAt = now
 	cur.CompletedAt = now
 	cur.RequestCounts = RequestCounts{
 		Total:     total,
@@ -1033,10 +1098,12 @@ func (m *Manager) cleanupOrphanFiles(files ...*FileObject) {
 func (m *Manager) finalizeCancelled(batchID string) bool {
 	now := m.now().Unix()
 	changed := false
+	from := StatusInProgress
 	_, err := m.store.UpdateBatch(batchID, func(b *Job) error {
 		if b.Status.IsTerminal() {
 			return nil
 		}
+		from = b.Status
 		b.Status = StatusCancelled
 		b.CancelledAt = now
 		changed = true
@@ -1049,6 +1116,7 @@ func (m *Manager) finalizeCancelled(batchID string) bool {
 	if !changed {
 		return true
 	}
+	m.logBatchTransition(batchID, from, StatusCancelled, "", "")
 	if err := m.store.RemoveVectorWAL(batchID); err != nil {
 		m.logger.Warn("remove vector wal failed", "batch_id", batchID, "error", err)
 	}
@@ -1059,10 +1127,12 @@ func (m *Manager) finalizeCancelled(batchID string) bool {
 func (m *Manager) failBatch(batchID, code, msg string) bool {
 	now := m.now().Unix()
 	changed := false
+	from := StatusInProgress
 	_, err := m.store.UpdateBatch(batchID, func(b *Job) error {
 		if b.Status.IsTerminal() {
 			return nil
 		}
+		from = b.Status
 		b.Status = StatusFailed
 		b.FailedAt = now
 		b.Errors = &ErrorList{
@@ -1079,6 +1149,8 @@ func (m *Manager) failBatch(batchID, code, msg string) bool {
 	if !changed {
 		return true
 	}
+	// The batch is durably failed here, so this is its single terminal event.
+	m.logBatchTransition(batchID, from, StatusFailed, code, msg)
 	if err := m.store.RemoveVectorWAL(batchID); err != nil {
 		m.logger.Warn("remove vector wal failed", "batch_id", batchID, "error", err)
 	}
@@ -1291,6 +1363,50 @@ func (m *Manager) updateCPUSecsPerText(sample float64) {
 	m.perfMu.Lock()
 	defer m.perfMu.Unlock()
 	m.cpuSecsPerText = (1-ewmaSmoothingAlpha)*m.cpuSecsPerText + ewmaSmoothingAlpha*sample
+}
+
+// logBatchTransition emits the canonical batch_transition event after the new
+// status was durably persisted. error_code and error are only present for
+// failures, which log at WARN; every other transition logs at INFO.
+func (m *Manager) logBatchTransition(batchID string, from, to Status, errorCode, errMsg string) {
+	attrs := []any{
+		slog.String("event", eventBatchTransition),
+		slog.String("batch_id", batchID),
+		slog.String("from_status", string(from)),
+		slog.String("to_status", string(to)),
+	}
+	if errorCode != "" {
+		attrs = append(attrs, slog.String("error_code", errorCode))
+	}
+	if errMsg != "" {
+		attrs = append(attrs, slog.String("error", errMsg))
+	}
+	if to == StatusFailed {
+		m.logger.Warn("batch transition", attrs...)
+		return
+	}
+	m.logger.Info("batch transition", attrs...)
+}
+
+// logParity emits the canonical batch_parity event for one VerifyParity
+// result: WARN with a reason on failure, INFO on pass.
+func (m *Manager) logParity(batchID string, report ParityReport, err error) {
+	attrs := []any{
+		slog.String("event", eventBatchParity),
+		slog.String("batch_id", batchID),
+		slog.Int64("checked", int64(report.Checked)),
+		slog.Float64("min_cosine", report.MinCosine),
+		slog.Float64("max_l2_diff", report.MaxL2Diff),
+	}
+	if err == nil {
+		m.logger.Info("batch parity gate", append(attrs, slog.String("result", "passed"))...)
+		return
+	}
+	reason := report.FailureReason
+	if reason == "" {
+		reason = err.Error()
+	}
+	m.logger.Warn("batch parity gate", append(attrs, slog.String("result", "failed"), slog.String("reason", reason))...)
 }
 
 func (m *Manager) observeJobState(status string) {

@@ -587,13 +587,20 @@
       },
       "get": {
         "summary": "List batch files",
-        "description": "List stored batch input, output, and error files when FD_BATCH_ENABLED=true",
+        "description": "List stored batch input, output, and error files newest-first when FD_BATCH_ENABLED=true, with optional purpose filtering and limit pagination",
         "parameters": [
           {
             "name": "purpose",
             "in": "query",
             "required": false,
             "schema": { "type": "string", "enum": ["batch", "batch_output", "batch_error"] }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum number of files to return (1-100, default 20)",
+            "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
           }
         ],
         "responses": {
@@ -605,6 +612,7 @@
               }
             }
           },
+          "400": { "$ref": "#/components/responses/Error" },
           "401": { "$ref": "#/components/responses/Error" },
           "429": { "$ref": "#/components/responses/Error" },
           "500": { "$ref": "#/components/responses/Error" }
@@ -1069,7 +1077,11 @@
         "type": "object",
         "properties": {
           "object": { "type": "string" },
-          "data": { "type": "array", "items": { "$ref": "#/components/schemas/FileObject" } }
+          "data": { "type": "array", "items": { "$ref": "#/components/schemas/FileObject" } },
+          "limit": { "type": "integer" },
+          "first_id": { "type": "string" },
+          "last_id": { "type": "string" },
+          "has_more": { "type": "boolean" }
         }
       },
       "FileDeleteResponse": {
@@ -1112,13 +1124,12 @@
           "errors": { "type": "object", "additionalProperties": true },
           "input_file_id": { "type": "string" },
           "completion_window": { "type": "string" },
-          "status": { "type": "string", "enum": ["validating", "in_progress", "finalizing", "completed", "failed", "expired", "cancelling", "cancelled"] },
+          "status": { "type": "string", "enum": ["validating", "in_progress", "completed", "failed", "expired", "cancelling", "cancelled"] },
           "output_file_id": { "type": "string" },
           "error_file_id": { "type": "string" },
           "created_at": { "type": "integer" },
           "in_progress_at": { "type": "integer" },
           "expires_at": { "type": "integer" },
-          "finalizing_at": { "type": "integer" },
           "completed_at": { "type": "integer" },
           "failed_at": { "type": "integer" },
           "expired_at": { "type": "integer" },

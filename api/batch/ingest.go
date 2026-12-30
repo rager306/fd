@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"slices"
 )
@@ -453,11 +454,21 @@ func (m *Manager) flushIngestWindow(
 }
 
 // rollbackIngestWAL restores the checkpoint WAL to its pre-replay size so a
-// failed multi-window replay does not leave a partially persisted ingest.
+// failed multi-window replay does not leave a partially persisted ingest. It
+// emits the canonical batch_wal_rollback event at WARN, adding rollback_error
+// when the truncation itself failed.
 func (m *Manager) rollbackIngestWAL(batchID string, baseline int64, cause error) error {
+	attrs := []any{
+		slog.String("event", eventBatchWALRollback),
+		slog.String("batch_id", batchID),
+		slog.Int64("baseline_bytes", baseline),
+		slog.String("cause", cause.Error()),
+	}
 	if err := m.store.TruncateVectorWAL(batchID, baseline); err != nil {
+		m.logger.Warn("batch wal rollback failed", append(attrs, slog.String("rollback_error", err.Error()))...)
 		return fmt.Errorf("%w; wal rollback failed: %w", cause, err)
 	}
+	m.logger.Warn("batch wal rollback", attrs...)
 	return cause
 }
 
