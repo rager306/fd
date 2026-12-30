@@ -652,39 +652,81 @@ func assertListBatchesValid(t *testing.T, r *gin.Engine, target string, wantLimi
 	}
 }
 
-func assertListFilesValid(t *testing.T, r *gin.Engine, target string, wantLimit, wantCount int, wantHasMore bool) []batch.FileObject {
+type listFilesPageWant struct {
+	Target  string
+	Limit   int
+	Count   int
+	HasMore bool
+}
+
+type listFilesPage struct {
+	Object  string             `json:"object"`
+	Data    []batch.FileObject `json:"data"`
+	Limit   int                `json:"limit"`
+	HasMore bool               `json:"has_more"`
+	FirstID string             `json:"first_id"`
+	LastID  string             `json:"last_id"`
+}
+
+func getListFilesPage(t *testing.T, r *gin.Engine, target string) listFilesPage {
 	t.Helper()
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, target, http.NoBody))
 	if w.Code != http.StatusOK {
 		t.Fatalf("GET %s = %d %s, want 200", target, w.Code, w.Body.String())
 	}
-	var resp struct {
-		Object  string             `json:"object"`
-		Data    []batch.FileObject `json:"data"`
-		Limit   int                `json:"limit"`
-		HasMore bool               `json:"has_more"`
-		FirstID string             `json:"first_id"`
-		LastID  string             `json:"last_id"`
-	}
+	var resp listFilesPage
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("GET %s invalid JSON: %v", target, err)
 	}
+	return resp
+}
+
+func assertListFilesValid(t *testing.T, r *gin.Engine, want listFilesPageWant) []batch.FileObject {
+	t.Helper()
+	resp := getListFilesPage(t, r, want.Target)
+	assertListFilesEnvelope(t, want, resp)
+	assertListFilesCursors(t, want, resp)
+	return resp.Data
+}
+
+func assertListFilesEnvelope(t *testing.T, want listFilesPageWant, resp listFilesPage) {
+	t.Helper()
 	if resp.Object != batch.ObjectList {
-		t.Fatalf("GET %s object=%q, want %q", target, resp.Object, batch.ObjectList)
+		t.Fatalf("GET %s object=%q, want %q", want.Target, resp.Object, batch.ObjectList)
 	}
-	if resp.Limit != wantLimit || len(resp.Data) != wantCount || resp.HasMore != wantHasMore {
-		t.Fatalf("GET %s got limit=%d len=%d has_more=%v, want limit=%d len=%d has_more=%v",
-			target, resp.Limit, len(resp.Data), resp.HasMore, wantLimit, wantCount, wantHasMore)
+	if resp.Limit != want.Limit {
+		t.Fatalf("GET %s limit=%d, want %d", want.Target, resp.Limit, want.Limit)
 	}
-	if wantCount > 0 {
-		if resp.FirstID != resp.Data[0].ID || resp.LastID != resp.Data[len(resp.Data)-1].ID {
-			t.Fatalf("GET %s bad cursors first=%q last=%q", target, resp.FirstID, resp.LastID)
-		}
-	} else if resp.FirstID != "" || resp.LastID != "" {
+	if len(resp.Data) != want.Count {
+		t.Fatalf("GET %s len=%d, want %d", want.Target, len(resp.Data), want.Count)
+	}
+	if resp.HasMore != want.HasMore {
+		t.Fatalf("GET %s has_more=%v, want %v", want.Target, resp.HasMore, want.HasMore)
+	}
+}
+
+func assertListFilesCursors(t *testing.T, want listFilesPageWant, resp listFilesPage) {
+	t.Helper()
+	if want.Count > 0 {
+		assertPresentListFileCursors(t, want.Target, resp)
+		return
+	}
+	assertAbsentListFileCursors(t, want.Target, resp)
+}
+
+func assertPresentListFileCursors(t *testing.T, target string, resp listFilesPage) {
+	t.Helper()
+	if resp.FirstID != resp.Data[0].ID || resp.LastID != resp.Data[len(resp.Data)-1].ID {
+		t.Fatalf("GET %s bad cursors first=%q last=%q", target, resp.FirstID, resp.LastID)
+	}
+}
+
+func assertAbsentListFileCursors(t *testing.T, target string, resp listFilesPage) {
+	t.Helper()
+	if resp.FirstID != "" || resp.LastID != "" {
 		t.Fatalf("GET %s expected empty cursors, got first=%q last=%q", target, resp.FirstID, resp.LastID)
 	}
-	return resp.Data
 }
 
 func TestBatchHTTPListFilesLimitValidation(t *testing.T) {
@@ -716,27 +758,46 @@ func TestBatchHTTPListFilesLimitValidation(t *testing.T) {
 	}
 }
 
-//nolint:gocyclo // sequential pagination/filter scenario exercises full, default, limited, and purpose-filtered pages.
-func TestBatchHTTPListFilesPaginationAndPurposeFilter(t *testing.T) {
-	r := newTestBatchRouter(t, true, 1<<20)
+type listFilesFixture struct {
+	router   *gin.Engine
+	batchJob batch.Job
+}
 
+type listFilesPurposeCounts struct {
+	Batch  int
+	Output int
+}
+
+func newListFilesFixture(t *testing.T) listFilesFixture {
+	t.Helper()
 	const batchInputs = 21
+	router := newTestBatchRouter(t, true, 1<<20)
 	inputs := make([]batch.FileObject, 0, batchInputs)
 	for i := range batchInputs {
 		name := fmt.Sprintf("in-%02d.jsonl", i)
-		upW := uploadMultipartJSONL(t, r, name, "batch", `{"custom_id":"c1","method":"POST","url":"/v1/embeddings","body":{"input":"`+name+`"}}`+"\n")
-		if upW.Code != http.StatusOK {
-			t.Fatalf("upload %s = %d %s", name, upW.Code, upW.Body.String())
-		}
-		var f batch.FileObject
-		if err := json.Unmarshal(upW.Body.Bytes(), &f); err != nil {
-			t.Fatalf("unmarshal file %s: %v", name, err)
-		}
-		inputs = append(inputs, f)
+		upW := uploadMultipartJSONL(t, router, name, "batch", `{"custom_id":"c1","method":"POST","url":"/v1/embeddings","body":{"input":"`+name+`"}}`+"\n")
+		inputs = append(inputs, decodeUploadedFile(t, upW, name))
 	}
+	return listFilesFixture{router: router, batchJob: createCompletedBatch(t, router, inputs[0].ID)}
+}
 
+func decodeUploadedFile(t *testing.T, w *httptest.ResponseRecorder, name string) batch.FileObject {
+	t.Helper()
+	if w.Code != http.StatusOK {
+		t.Fatalf("upload %s = %d %s", name, w.Code, w.Body.String())
+	}
+	var f batch.FileObject
+	if err := json.Unmarshal(w.Body.Bytes(), &f); err != nil {
+		t.Fatalf("unmarshal file %s: %v", name, err)
+	}
+	return f
+}
+
+func createCompletedBatch(t *testing.T, r *gin.Engine, inputFileID string) batch.Job {
+	t.Helper()
 	crW := httptest.NewRecorder()
-	r.ServeHTTP(crW, httptest.NewRequest(http.MethodPost, "/v1/batches", strings.NewReader(`{"input_file_id":"`+inputs[0].ID+`","endpoint":"/v1/embeddings"}`)))
+	body := `{"input_file_id":"` + inputFileID + `","endpoint":"/v1/embeddings"}`
+	r.ServeHTTP(crW, httptest.NewRequest(http.MethodPost, "/v1/batches", strings.NewReader(body)))
 	if crW.Code != http.StatusOK {
 		t.Fatalf("create batch = %d %s", crW.Code, crW.Body.String())
 	}
@@ -748,52 +809,105 @@ func TestBatchHTTPListFilesPaginationAndPurposeFilter(t *testing.T) {
 	if job.OutputFileID == "" {
 		t.Fatalf("missing output_file_id: %+v", job)
 	}
+	return job
+}
 
-	full := assertListFilesValid(t, r, "/v1/files?limit=100", maxListLimit, batchInputs+1, false)
-	batchCount, outputCount := 0, 0
-	for _, f := range full {
-		switch f.Purpose {
-		case batch.FilePurposeBatch:
-			batchCount++
-		case batch.FilePurposeBatchOutput:
-			outputCount++
-		default:
-			t.Fatalf("unexpected purpose %q in full list", f.Purpose)
+func assertFullListPurposes(t *testing.T, files []batch.FileObject, want listFilesPurposeCounts) {
+	t.Helper()
+	counts := make(map[string]int, 2)
+	for _, f := range files {
+		counts[f.Purpose]++
+	}
+	if len(counts) != 2 {
+		t.Fatalf("full list purposes=%v, want only batch and batch_output", counts)
+	}
+	if got := counts[batch.FilePurposeBatch]; got != want.Batch {
+		t.Fatalf("full list batch purpose count=%d, want %d", got, want.Batch)
+	}
+	if got := counts[batch.FilePurposeBatchOutput]; got != want.Output {
+		t.Fatalf("full list batch_output purpose count=%d, want %d", got, want.Output)
+	}
+}
+
+func assertAllFilesPurpose(t *testing.T, files []batch.FileObject, purpose string) {
+	t.Helper()
+	for i, f := range files {
+		if f.Purpose != purpose {
+			t.Fatalf("file %d id=%q has purpose %q, want %q", i, f.ID, f.Purpose, purpose)
 		}
 	}
-	if batchCount != batchInputs || outputCount != 1 {
-		t.Fatalf("full list purposes batch=%d output=%d, want %d and 1", batchCount, outputCount, batchInputs)
-	}
+}
 
-	defaultPage := assertListFilesValid(t, r, "/v1/files", defaultListLimit, defaultListLimit, true)
-	for i, f := range defaultPage {
-		if f.ID != full[i].ID {
-			t.Fatalf("default page index %d id=%q, want newest-first %q", i, f.ID, full[i].ID)
+func assertFilePrefix(t *testing.T, got, want []batch.FileObject) {
+	t.Helper()
+	for i, f := range got {
+		if f.ID != want[i].ID || f.Purpose != want[i].Purpose {
+			t.Fatalf("page index %d got id=%q purpose=%q, want id=%q purpose=%q",
+				i, f.ID, f.Purpose, want[i].ID, want[i].Purpose)
 		}
 	}
+}
 
-	one := assertListFilesValid(t, r, "/v1/files?limit=1", 1, 1, true)
-	if one[0].ID != full[0].ID {
-		t.Fatalf("limit=1 first id=%q, want newest %q", one[0].ID, full[0].ID)
+func TestBatchHTTPListFilesFullAndNewestFirst(t *testing.T) {
+	const batchInputs = 21
+	fx := newListFilesFixture(t)
+	full := assertListFilesValid(t, fx.router, listFilesPageWant{
+		Target: "/v1/files?limit=100",
+		Limit:  maxListLimit,
+		Count:  batchInputs + 1,
+	})
+	assertFullListPurposes(t, full, listFilesPurposeCounts{Batch: batchInputs, Output: 1})
+
+	defaultPage := assertListFilesValid(t, fx.router, listFilesPageWant{
+		Target:  "/v1/files",
+		Limit:   defaultListLimit,
+		Count:   defaultListLimit,
+		HasMore: true,
+	})
+	assertFilePrefix(t, defaultPage, full)
+
+	one := assertListFilesValid(t, fx.router, listFilesPageWant{
+		Target:  "/v1/files?limit=1",
+		Limit:   1,
+		Count:   1,
+		HasMore: true,
+	})
+	assertFilePrefix(t, one, full)
+}
+
+func TestBatchHTTPListFilesPurposeFilterPagination(t *testing.T) {
+	const batchInputs = 21
+	fx := newListFilesFixture(t)
+	allBatch := assertListFilesValid(t, fx.router, listFilesPageWant{
+		Target: "/v1/files?purpose=batch&limit=100",
+		Limit:  maxListLimit,
+		Count:  batchInputs,
+	})
+	assertAllFilesPurpose(t, allBatch, batch.FilePurposeBatch)
+
+	batchPage := assertListFilesValid(t, fx.router, listFilesPageWant{
+		Target:  "/v1/files?purpose=batch&limit=2",
+		Limit:   2,
+		Count:   2,
+		HasMore: true,
+	})
+	assertAllFilesPurpose(t, batchPage, batch.FilePurposeBatch)
+	assertFilePrefix(t, batchPage, allBatch)
+
+	outputPage := assertListFilesValid(t, fx.router, listFilesPageWant{
+		Target: "/v1/files?purpose=batch_output&limit=1",
+		Limit:  1,
+		Count:  1,
+	})
+	if outputPage[0].ID != fx.batchJob.OutputFileID {
+		t.Fatalf("purpose=batch_output id=%q, want %q", outputPage[0].ID, fx.batchJob.OutputFileID)
 	}
 
-	allBatch := assertListFilesValid(t, r, "/v1/files?purpose=batch&limit=100", maxListLimit, batchInputs, false)
-	batchPage := assertListFilesValid(t, r, "/v1/files?purpose=batch&limit=2", 2, 2, true)
-	for i, f := range batchPage {
-		if f.Purpose != batch.FilePurposeBatch {
-			t.Fatalf("purpose=batch page item %d has purpose %q", i, f.Purpose)
-		}
-		if f.ID != allBatch[i].ID {
-			t.Fatalf("purpose=batch page index %d id=%q, want filtered newest %q", i, f.ID, allBatch[i].ID)
-		}
-	}
-
-	outputPage := assertListFilesValid(t, r, "/v1/files?purpose=batch_output&limit=1", 1, 1, false)
-	if outputPage[0].ID != job.OutputFileID {
-		t.Fatalf("purpose=batch_output id=%q, want %q", outputPage[0].ID, job.OutputFileID)
-	}
-
-	assertListFilesValid(t, r, "/v1/files?purpose=batch_error&limit=5", 5, 0, false)
+	assertListFilesValid(t, fx.router, listFilesPageWant{
+		Target: "/v1/files?purpose=batch_error&limit=5",
+		Limit:  5,
+		Count:  0,
+	})
 }
 
 func TestBatchHTTPListBatchesLimitValidation(t *testing.T) {

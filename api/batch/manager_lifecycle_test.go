@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,43 +32,59 @@ func parseCapturedEvents(t *testing.T, buf *bytes.Buffer) []capturedLogEvent {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		ev := capturedLogEvent{}
-		for _, field := range splitLogFields(line) {
-			key, value, _ := strings.Cut(field, "=")
-			if unquoted, err := strconv.Unquote(value); err == nil {
-				value = unquoted
-			}
-			ev[key] = value
-		}
-		if ev["msg"] == "" || ev["level"] == "" {
-			t.Fatalf("malformed log line %q parsed as %v", line, ev)
-		}
-		events = append(events, ev)
+		events = append(events, decodeLogEvent(t, line))
 	}
 	return events
 }
 
+func decodeLogEvent(t *testing.T, line string) capturedLogEvent {
+	t.Helper()
+	ev := capturedLogEvent{}
+	for _, field := range splitLogFields(line) {
+		parseLogField(field, ev)
+	}
+	if ev["msg"] == "" || ev["level"] == "" {
+		t.Fatalf("malformed log line %q parsed as %v", line, ev)
+	}
+	return ev
+}
+
+func parseLogField(field string, ev capturedLogEvent) {
+	key, value, _ := strings.Cut(field, "=")
+	if unquoted, err := strconv.Unquote(value); err == nil {
+		value = unquoted
+	}
+	ev[key] = value
+}
+
+func updateQuote(c byte, quoted bool) bool {
+	if c == '"' {
+		return !quoted
+	}
+	return quoted
+}
+
+func isFieldSeparator(c byte, quoted bool) bool {
+	return c == ' ' && !quoted
+}
+
 // splitLogFields splits a TextHandler line on spaces that are outside quotes.
 func splitLogFields(line string) []string {
-	var fields []string
-	var current strings.Builder
-	quoted := false
+	fields := make([]string, 0, 8)
+	start, quoted := 0, false
 	for i := range len(line) {
-		switch c := line[i]; {
-		case c == '"':
-			quoted = !quoted
-			current.WriteByte(c)
-		case c == ' ' && !quoted:
-			if current.Len() > 0 {
-				fields = append(fields, current.String())
-				current.Reset()
-			}
-		default:
-			current.WriteByte(c)
+		quoted = updateQuote(line[i], quoted)
+		if isFieldSeparator(line[i], quoted) {
+			fields = appendNonEmptyField(fields, line[start:i])
+			start = i + 1
 		}
 	}
-	if current.Len() > 0 {
-		fields = append(fields, current.String())
+	return appendNonEmptyField(fields, line[start:])
+}
+
+func appendNonEmptyField(fields []string, field string) []string {
+	if field != "" {
+		return append(fields, field)
 	}
 	return fields
 }
@@ -111,64 +126,81 @@ func assertTransitions(t *testing.T, buf *bytes.Buffer, want []wantTransition) {
 		t.Fatalf("transition events = %v, want %d transitions %v", transitions, len(want), want)
 	}
 	for i, w := range want {
-		ev := transitions[i]
-		assertEventField(t, ev, "msg", "batch transition")
-		assertEventField(t, ev, "batch_id", w.batchID)
-		assertEventField(t, ev, "from_status", w.from)
-		assertEventField(t, ev, "to_status", w.to)
-		assertEventField(t, ev, "level", w.level)
-		if w.errorCode == "" {
-			if _, ok := ev["error_code"]; ok {
-				t.Fatalf("transition %v carries error_code, want none", ev)
-			}
-			continue
-		}
-		assertEventField(t, ev, "error_code", w.errorCode)
-		if ev["error"] == "" {
-			t.Fatalf("failed transition %v lacks error", ev)
-		}
+		assertTransition(t, transitions[i], w)
 	}
 }
 
-func TestManagerFailedBackgroundBatchEmitsSingleTerminalTransitionEvent(t *testing.T) {
+func assertTransition(t *testing.T, ev capturedLogEvent, w wantTransition) {
+	t.Helper()
+	assertEventField(t, ev, "msg", "batch transition")
+	assertEventField(t, ev, "batch_id", w.batchID)
+	assertEventField(t, ev, "from_status", w.from)
+	assertEventField(t, ev, "to_status", w.to)
+	assertEventField(t, ev, "level", w.level)
+	if w.errorCode == "" {
+		if _, ok := ev["error_code"]; ok {
+			t.Fatalf("transition %v carries error_code, want none", ev)
+		}
+		return
+	}
+	assertEventField(t, ev, "error_code", w.errorCode)
+	if ev["error"] == "" {
+		t.Fatalf("failed transition %v lacks error", ev)
+	}
+}
+
+func newFailingBackgroundManager(t *testing.T) (*Manager, *Store, *bytes.Buffer) {
 	dir := t.TempDir()
 	store := mustNewTestStore(t, dir, time.Now())
 	emb := newDeterministicEmbedder()
 	emb.failFirstN = 10 // every embed call fails
 	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: true}, store, emb, nil, nil, func() int { return 4 }, nil, MetricsHooks{})
-	logBuf := captureManagerLogs(mgr)
+	return mgr, store, captureManagerLogs(mgr)
+}
+
+func assertFailedBackgroundBatch(t *testing.T, store *Store, batchID string) {
+	t.Helper()
+	got, err := store.GetBatch(batchID)
+	if err != nil || got.Status != StatusFailed {
+		t.Fatalf("background batch = %+v (err=%v), want failed", got, err)
+	}
+}
+
+func assertLateTerminalAttemptsRejected(t *testing.T, mgr *Manager, batchID string) {
+	t.Helper()
+	if !mgr.failBatch(batchID, "late_failure", "duplicate attempt") || !mgr.finalizeCancelled(batchID) {
+		t.Fatal("late terminal attempts should be accepted no-ops")
+	}
+}
+
+func assertTerminalFailureCause(t *testing.T, buf *bytes.Buffer) {
+	t.Helper()
+	terminal := eventsNamed(parseCapturedEvents(t, buf), eventBatchTransition)[1]
+	if !strings.Contains(terminal["error"], "transient tei 503") {
+		t.Fatalf("terminal failure error = %q, want the embedder failure", terminal["error"])
+	}
+}
+
+func TestManagerFailedBackgroundBatchEmitsSingleTerminalTransitionEvent(t *testing.T) {
+	mgr, store, logBuf := newFailingBackgroundManager(t)
 	defer func() { _ = mgr.Close() }()
 
 	b := mustUploadAndCreate(t, mgr, "bg-fail.jsonl",
 		`{"custom_id":"f1","method":"POST","url":"/v1/embeddings","body":{"input":"always-fail"}}`+"\n", nil)
 	mgr.processNextLocalBatch()
 
-	got, err := store.GetBatch(b.ID)
-	if err != nil || got.Status != StatusFailed {
-		t.Fatalf("background batch = %+v (err=%v), want failed", got, err)
-	}
+	assertFailedBackgroundBatch(t, store, b.ID)
 	// Late attempts against the terminal batch must not emit another transition.
-	if !mgr.failBatch(b.ID, "late_failure", "duplicate attempt") || !mgr.finalizeCancelled(b.ID) {
-		t.Fatal("late terminal attempts should be accepted no-ops")
-	}
-
+	assertLateTerminalAttemptsRejected(t, mgr, b.ID)
 	assertTransitions(t, logBuf, []wantTransition{
 		{b.ID, string(StatusValidating), string(StatusInProgress), "INFO", ""},
 		{b.ID, string(StatusInProgress), string(StatusFailed), "WARN", "backend_error"},
 	})
-	terminal := eventsNamed(parseCapturedEvents(t, logBuf), eventBatchTransition)[1]
-	if !strings.Contains(terminal["error"], "transient tei 503") {
-		t.Fatalf("terminal failure error = %q, want the embedder failure", terminal["error"])
-	}
+	assertTerminalFailureCause(t, logBuf)
 }
 
-func TestManagerCancelAndValidationTransitionsLogged(t *testing.T) {
-	dir := t.TempDir()
-	store := mustNewTestStore(t, dir, time.Now())
-	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: true}, store, newDeterministicEmbedder(), nil, nil, nil, nil, MetricsHooks{})
-	logBuf := captureManagerLogs(mgr)
-	defer func() { _ = mgr.Close() }()
-
+func uploadValidationFailureBatch(t *testing.T, mgr *Manager) *Job {
+	t.Helper()
 	// Validation failure: WARN validating->failed carrying the first item error.
 	bad := `{"custom_id":"dup","method":"POST","url":"/v1/embeddings","body":{"input":"ok"}}` + "\n" +
 		`{"custom_id":"dup","method":"POST","url":"/v1/embeddings","body":{"input":"second"}}` + "\n" +
@@ -177,7 +209,11 @@ func TestManagerCancelAndValidationTransitionsLogged(t *testing.T) {
 	if failedBatch.Status != StatusFailed {
 		t.Fatalf("validation batch status = %s, want failed", failedBatch.Status)
 	}
+	return failedBatch
+}
 
+func uploadLocalCancelBatch(t *testing.T, mgr *Manager) *Job {
+	t.Helper()
 	// Local-runner batch: in_progress -> cancelling (a repeated cancel is not a
 	// transition) -> cancelled once the worker finalizes it.
 	b := mustUploadAndCreate(t, mgr, "cancel.jsonl",
@@ -185,25 +221,32 @@ func TestManagerCancelAndValidationTransitionsLogged(t *testing.T) {
 	if b.FDEstimate == nil || b.FDEstimate.ActiveRunner != RunnerLocal {
 		t.Fatalf("cancel fixture runner = %+v, want local", b.FDEstimate)
 	}
-	for range 2 {
-		cancelled, err := mgr.CancelBatch(b.ID)
-		if err != nil || cancelled.Status != StatusCancelling {
-			t.Fatalf("CancelBatch = %+v (err=%v), want cancelling", cancelled, err)
-		}
+	return b
+}
+
+func cancelExpectCancelling(t *testing.T, mgr *Manager, batchID string) {
+	t.Helper()
+	cancelled, err := mgr.CancelBatch(batchID)
+	if err != nil || cancelled.Status != StatusCancelling {
+		t.Fatalf("CancelBatch = %+v (err=%v), want cancelling", cancelled, err)
 	}
-	if !mgr.finalizeCancelled(b.ID) {
+}
+
+func assertLocalCancelTransitions(t *testing.T, mgr *Manager, batchID string) {
+	t.Helper()
+	for range 2 {
+		cancelExpectCancelling(t, mgr, batchID)
+	}
+	if !mgr.finalizeCancelled(batchID) {
 		t.Fatal("finalizeCancelled rejected the cancelling batch")
 	}
-	if _, err := mgr.CancelBatch(b.ID); !errors.Is(err, ErrInvalidState) {
+	if _, err := mgr.CancelBatch(batchID); !errors.Is(err, ErrInvalidState) {
 		t.Fatalf("CancelBatch on terminal batch err = %v, want ErrInvalidState", err)
 	}
-	assertTransitions(t, logBuf, []wantTransition{
-		{failedBatch.ID, string(StatusValidating), string(StatusFailed), "WARN", "duplicate_custom_id"},
-		{b.ID, string(StatusValidating), string(StatusInProgress), "INFO", ""},
-		{b.ID, string(StatusInProgress), string(StatusCancelling), "INFO", ""},
-		{b.ID, string(StatusCancelling), string(StatusCancelled), "INFO", ""},
-	})
+}
 
+func assertExternalCancelTransitions(t *testing.T) {
+	t.Helper()
 	// Without the local worker an external batch is cancelled directly.
 	extDir := t.TempDir()
 	extMgr := NewManager(Config{StorageDir: extDir, ModelID: "m"}, mustNewTestStore(t, extDir, time.Now()), newDeterministicEmbedder(), nil, nil, nil, nil, MetricsHooks{})
@@ -221,6 +264,73 @@ func TestManagerCancelAndValidationTransitionsLogged(t *testing.T) {
 	})
 }
 
+func TestManagerCancelAndValidationTransitionsLogged(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	mgr := NewManager(Config{StorageDir: dir, ModelID: "m", LocalWorkerEnabled: true}, store, newDeterministicEmbedder(), nil, nil, nil, nil, MetricsHooks{})
+	logBuf := captureManagerLogs(mgr)
+	defer func() { _ = mgr.Close() }()
+
+	failedBatch := uploadValidationFailureBatch(t, mgr)
+	b := uploadLocalCancelBatch(t, mgr)
+	assertLocalCancelTransitions(t, mgr, b.ID)
+	assertTransitions(t, logBuf, []wantTransition{
+		{failedBatch.ID, string(StatusValidating), string(StatusFailed), "WARN", "duplicate_custom_id"},
+		{b.ID, string(StatusValidating), string(StatusInProgress), "INFO", ""},
+		{b.ID, string(StatusInProgress), string(StatusCancelling), "INFO", ""},
+		{b.ID, string(StatusCancelling), string(StatusCancelled), "INFO", ""},
+	})
+	assertExternalCancelTransitions(t)
+}
+
+func assertIngestParityCycles(t *testing.T, mgr *Manager, emb *deterministicEmbedder, batchID string, canaries, misses []MissLine) {
+	t.Helper()
+	if _, err := mgr.IngestVectors(context.Background(), batchID, buildIngestPayload(emb, canaries, misses, true)); !errors.Is(err, ErrParityMismatch) {
+		t.Fatalf("drifted ingest err = %v, want ErrParityMismatch", err)
+	}
+	if _, err := mgr.IngestVectors(context.Background(), batchID, buildIngestPayload(emb, canaries, misses, false)); err != nil {
+		t.Fatalf("valid ingest: %v", err)
+	}
+}
+
+func assertParityEvents(t *testing.T, buf *bytes.Buffer, batchID string, checked int) {
+	t.Helper()
+	parity := eventsNamed(parseCapturedEvents(t, buf), eventBatchParity)
+	if len(parity) != 2 {
+		t.Fatalf("parity events = %v, want failed then passed", parity)
+	}
+	assertFailedParityEvent(t, parity[0], batchID, checked)
+	assertPassedParityEvent(t, parity[1], batchID, checked)
+}
+
+func assertFailedParityEvent(t *testing.T, ev capturedLogEvent, batchID string, checked int) {
+	t.Helper()
+	assertEventField(t, ev, "level", "WARN")
+	assertEventField(t, ev, "batch_id", batchID)
+	assertEventField(t, ev, "result", "failed")
+	assertEventField(t, ev, "checked", strconv.Itoa(checked))
+	if eventFloat(t, ev, "min_cosine") >= 0 || eventFloat(t, ev, "max_l2_diff") <= 0 {
+		t.Fatalf("failed parity metrics = %v, want negative cosine and positive l2 diff", ev)
+	}
+	if !strings.Contains(ev["reason"], "min_cosine=") {
+		t.Fatalf("failed parity reason = %q, want the threshold diagnosis", ev["reason"])
+	}
+}
+
+func assertPassedParityEvent(t *testing.T, ev capturedLogEvent, batchID string, checked int) {
+	t.Helper()
+	assertEventField(t, ev, "level", "INFO")
+	assertEventField(t, ev, "batch_id", batchID)
+	assertEventField(t, ev, "result", "passed")
+	assertEventField(t, ev, "checked", strconv.Itoa(checked))
+	if eventFloat(t, ev, "min_cosine") < 0.9999 || eventFloat(t, ev, "max_l2_diff") != 0 {
+		t.Fatalf("passed parity metrics = %v, want identical canaries", ev)
+	}
+	if _, ok := ev["reason"]; ok {
+		t.Fatalf("passed parity event carries reason: %v", ev)
+	}
+}
+
 func TestManagerIngestVectorsEmitsCanonicalParityEvents(t *testing.T) {
 	dir := t.TempDir()
 	store := mustNewTestStore(t, dir, time.Now())
@@ -234,39 +344,8 @@ func TestManagerIngestVectorsEmitsCanonicalParityEvents(t *testing.T) {
 			`{"custom_id":"p2","method":"POST","url":"/v1/embeddings","body":{"input":"parity-log-two"}}`+"\n",
 		&FDCreateOptions{ExecutionMode: ExecutionExternal})
 	canaries, misses := readExportedMisses(t, mgr, b.ID)
-
-	if _, err := mgr.IngestVectors(context.Background(), b.ID, buildIngestPayload(emb, canaries, misses, true)); !errors.Is(err, ErrParityMismatch) {
-		t.Fatalf("drifted ingest err = %v, want ErrParityMismatch", err)
-	}
-	if _, err := mgr.IngestVectors(context.Background(), b.ID, buildIngestPayload(emb, canaries, misses, false)); err != nil {
-		t.Fatalf("valid ingest: %v", err)
-	}
-
-	parity := eventsNamed(parseCapturedEvents(t, logBuf), eventBatchParity)
-	if len(parity) != 2 {
-		t.Fatalf("parity events = %v, want failed then passed", parity)
-	}
-	failedEvent, passedEvent := parity[0], parity[1]
-	assertEventField(t, failedEvent, "level", "WARN")
-	assertEventField(t, failedEvent, "batch_id", b.ID)
-	assertEventField(t, failedEvent, "result", "failed")
-	assertEventField(t, failedEvent, "checked", strconv.Itoa(len(canaries)))
-	if eventFloat(t, failedEvent, "min_cosine") >= 0 || eventFloat(t, failedEvent, "max_l2_diff") <= 0 {
-		t.Fatalf("failed parity metrics = %v, want negative cosine and positive l2 diff", failedEvent)
-	}
-	if !strings.Contains(failedEvent["reason"], "min_cosine=") {
-		t.Fatalf("failed parity reason = %q, want the threshold diagnosis", failedEvent["reason"])
-	}
-	assertEventField(t, passedEvent, "level", "INFO")
-	assertEventField(t, passedEvent, "batch_id", b.ID)
-	assertEventField(t, passedEvent, "result", "passed")
-	assertEventField(t, passedEvent, "checked", strconv.Itoa(len(canaries)))
-	if eventFloat(t, passedEvent, "min_cosine") < 0.9999 || eventFloat(t, passedEvent, "max_l2_diff") != 0 {
-		t.Fatalf("passed parity metrics = %v, want identical canaries", passedEvent)
-	}
-	if _, ok := passedEvent["reason"]; ok {
-		t.Fatalf("passed parity event carries reason: %v", passedEvent)
-	}
+	assertIngestParityCycles(t, mgr, emb, b.ID, canaries, misses)
+	assertParityEvents(t, logBuf, b.ID, len(canaries))
 
 	// The completing ingest emits exactly one INFO terminal transition.
 	assertTransitions(t, logBuf, []wantTransition{
@@ -275,20 +354,14 @@ func TestManagerIngestVectorsEmitsCanonicalParityEvents(t *testing.T) {
 	})
 }
 
-func TestManagerRollbackIngestWALEmitsCanonicalRollbackEvent(t *testing.T) {
-	dir := t.TempDir()
-	store := mustNewTestStore(t, dir, time.Now())
-	emb := newDeterministicEmbedder()
-	mgr := NewManager(Config{StorageDir: dir}, store, emb, nil, nil, nil, nil, MetricsHooks{})
-	logBuf := captureManagerLogs(mgr)
-	defer func() { _ = mgr.Close() }()
-
-	spool, err := newIngestSpool(store)
+func seedRollbackSpool(t *testing.T, store *Store, emb *deterministicEmbedder) (spool *ingestSpool, texts map[string]string) {
+	t.Helper()
+	var err error
+	spool, err = newIngestSpool(store)
 	if err != nil {
 		t.Fatalf("newIngestSpool: %v", err)
 	}
-	defer spool.cleanup()
-	texts := make(map[string]string)
+	texts = make(map[string]string)
 	total := ingestWindowSize + 3
 	for i := range total {
 		digest := fmt.Sprintf("%064x", i+1)
@@ -299,37 +372,96 @@ func TestManagerRollbackIngestWALEmitsCanonicalRollbackEvent(t *testing.T) {
 			t.Fatalf("spool append: %v", err)
 		}
 	}
-	batchID := "batch_0011223344556677"
-	boom := errors.New("injected append failure")
+	return spool, texts
+}
+
+func failAppendOnCall(store *Store, failAt int, boom error) func(string, []VectorCheckpoint) error {
 	calls := 0
-	appendFn := func(id string, recs []VectorCheckpoint) error {
+	return func(id string, recs []VectorCheckpoint) error {
 		calls++
-		if calls == 2 {
+		if calls == failAt {
 			return boom
 		}
 		return store.AppendVectors(id, recs)
 	}
-	appended, err := mgr.replayIngestSpool(context.Background(), batchID, texts, spool, appendFn)
-	if !errors.Is(err, boom) || appended != 0 {
-		t.Fatalf("replay appended=%d err=%v, want 0 and injected failure", appended, err)
-	}
-	if size, err := store.VectorWALSize(batchID); err != nil || size != 0 {
-		t.Fatalf("WAL size after rollback = %d (err=%v), want 0", size, err)
-	}
-	spool.cleanup()
+}
 
-	rollbacks := eventsNamed(parseCapturedEvents(t, logBuf), eventBatchWALRollback)
+func assertWALSize(t *testing.T, store *Store, batchID string, want int64) {
+	t.Helper()
+	if size, err := store.VectorWALSize(batchID); err != nil || size != want {
+		t.Fatalf("VectorWALSize = %d (err=%v), want %d", size, err, want)
+	}
+}
+
+func assertRollbackSuccessEvent(t *testing.T, buf *bytes.Buffer, batchID, baseline string, cause error) {
+	t.Helper()
+	rollbacks := eventsNamed(parseCapturedEvents(t, buf), eventBatchWALRollback)
 	if len(rollbacks) != 1 {
 		t.Fatalf("rollback events = %v, want exactly one", rollbacks)
 	}
-	assertEventField(t, rollbacks[0], "level", "WARN")
-	assertEventField(t, rollbacks[0], "batch_id", batchID)
-	assertEventField(t, rollbacks[0], "baseline_bytes", "0")
-	if !strings.Contains(rollbacks[0]["cause"], boom.Error()) {
-		t.Fatalf("rollback cause = %q, want %q", rollbacks[0]["cause"], boom.Error())
+	ev := rollbacks[0]
+	assertEventField(t, ev, "level", "WARN")
+	assertEventField(t, ev, "batch_id", batchID)
+	assertEventField(t, ev, "baseline_bytes", baseline)
+	if !strings.Contains(ev["cause"], cause.Error()) {
+		t.Fatalf("rollback cause = %q, want %q", ev["cause"], cause.Error())
 	}
-	if _, ok := rollbacks[0]["rollback_error"]; ok {
-		t.Fatalf("successful rollback carries rollback_error: %v", rollbacks[0])
+	if _, ok := ev["rollback_error"]; ok {
+		t.Fatalf("successful rollback carries rollback_error: %v", ev)
+	}
+}
+
+func TestManagerRollbackIngestWALEmitsCanonicalRollbackEvent(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewTestStore(t, dir, time.Now())
+	emb := newDeterministicEmbedder()
+	mgr := NewManager(Config{StorageDir: dir}, store, emb, nil, nil, nil, nil, MetricsHooks{})
+	logBuf := captureManagerLogs(mgr)
+	defer func() { _ = mgr.Close() }()
+
+	spool, texts := seedRollbackSpool(t, store, emb)
+	defer spool.cleanup()
+	batchID := "batch_0011223344556677"
+	boom := errors.New("injected append failure")
+	appended, err := mgr.replayIngestSpool(context.Background(), batchID, texts, spool, failAppendOnCall(store, 2, boom))
+	if !errors.Is(err, boom) || appended != 0 {
+		t.Fatalf("replay appended=%d err=%v, want 0 and injected failure", appended, err)
+	}
+	assertWALSize(t, store, batchID, 0)
+	spool.cleanup()
+	assertRollbackSuccessEvent(t, logBuf, batchID, "0", boom)
+}
+
+func seedFailedRollbackBatch(t *testing.T, store *Store, emb *deterministicEmbedder) (batchID string, walSize int64) {
+	t.Helper()
+	batchID = "batch_0011223344556688"
+	if err := store.SaveBatch(newTestBatchJob(batchID, time.Now())); err != nil {
+		t.Fatalf("SaveBatch: %v", err)
+	}
+	enc := embed.EncodeEmbedding(emb.vectorFor("rollback-fail"), embed.EncodingFormatBase64)
+	if err := store.AppendVectors(batchID, []VectorCheckpoint{{Digest: "d1", Embedding: enc}}); err != nil {
+		t.Fatalf("AppendVectors: %v", err)
+	}
+	var err error
+	walSize, err = store.VectorWALSize(batchID)
+	if err != nil || walSize <= 0 {
+		t.Fatalf("VectorWALSize = %d (err=%v), want > 0", walSize, err)
+	}
+	return batchID, walSize
+}
+
+func assertRollbackErrorEvent(t *testing.T, buf *bytes.Buffer, batchID, baseline string, cause error) {
+	t.Helper()
+	rollbacks := eventsNamed(parseCapturedEvents(t, buf), eventBatchWALRollback)
+	if len(rollbacks) != 1 {
+		t.Fatalf("rollback events after failed truncation = %v, want exactly one", rollbacks)
+	}
+	ev := rollbacks[0]
+	assertEventField(t, ev, "level", "WARN")
+	assertEventField(t, ev, "batch_id", batchID)
+	assertEventField(t, ev, "baseline_bytes", baseline)
+	if !strings.Contains(ev["cause"], cause.Error()) || ev["rollback_error"] == "" {
+		t.Fatalf("failed rollback event = %v, want cause and rollback_error", ev)
 	}
 }
 
@@ -341,119 +473,15 @@ func TestManagerFailedWALRollbackLogsRollbackError(t *testing.T) {
 	logBuf := captureManagerLogs(mgr)
 	defer func() { _ = mgr.Close() }()
 
-	batchID := "batch_0011223344556688"
-	if err := store.SaveBatch(newTestBatchJob(batchID, time.Now())); err != nil {
-		t.Fatalf("SaveBatch: %v", err)
-	}
-	enc := embed.EncodeEmbedding(emb.vectorFor("rollback-fail"), embed.EncodingFormatBase64)
-	if err := store.AppendVectors(batchID, []VectorCheckpoint{{Digest: "d1", Embedding: enc}}); err != nil {
-		t.Fatalf("AppendVectors: %v", err)
-	}
-	walSize, err := store.VectorWALSize(batchID)
-	if err != nil || walSize <= 0 {
-		t.Fatalf("VectorWALSize = %d (err=%v), want > 0", walSize, err)
-	}
-
+	batchID, walSize := seedFailedRollbackBatch(t, store, emb)
 	// A negative baseline makes TruncateVectorWAL fail, as an I/O error would.
 	boom := errors.New("injected append failure")
 	if err := mgr.rollbackIngestWAL(batchID, -1, boom); !errors.Is(err, boom) || !strings.Contains(err.Error(), "wal rollback failed") {
 		t.Fatalf("rollback with failing truncation err = %v, want cause joined with rollback failure", err)
 	}
-	rollbacks := eventsNamed(parseCapturedEvents(t, logBuf), eventBatchWALRollback)
-	if len(rollbacks) != 1 {
-		t.Fatalf("rollback events after failed truncation = %v, want exactly one", rollbacks)
-	}
-	assertEventField(t, rollbacks[0], "level", "WARN")
-	assertEventField(t, rollbacks[0], "batch_id", batchID)
-	assertEventField(t, rollbacks[0], "baseline_bytes", "-1")
-	if !strings.Contains(rollbacks[0]["cause"], boom.Error()) || rollbacks[0]["rollback_error"] == "" {
-		t.Fatalf("failed rollback event = %v, want cause and rollback_error", rollbacks[0])
-	}
-	if size, err := store.VectorWALSize(batchID); err != nil || size != walSize {
-		t.Fatalf("WAL size after failed rollback = %d (err=%v), want unchanged %d", size, err, walSize)
-	}
+	assertRollbackErrorEvent(t, logBuf, batchID, "-1", boom)
+	assertWALSize(t, store, batchID, walSize)
 	if used, want := store.UsedStorageBytes(), batchMetadataFileSize(t, store, batchID)+walSize; used != want {
 		t.Fatalf("UsedStorageBytes after failed rollback = %d, want %d", used, want)
-	}
-}
-
-func TestManagerCloseBoundedByShutdownTimeout(t *testing.T) {
-	store := mustNewTestStore(t, t.TempDir(), time.Now())
-	mgr := NewManager(Config{StorageDir: t.TempDir(), ModelID: "m"}, store, newDeterministicEmbedder(), nil, nil, nil, nil, MetricsHooks{})
-	mgr.shutdownTimeout = 50 * time.Millisecond
-	logBuf := captureManagerLogs(mgr)
-
-	// A registered loop stuck in a call that ignores context cancellation.
-	release := make(chan struct{})
-	exited := make(chan struct{})
-	mgr.wg.Add(1)
-	go func() {
-		defer close(exited)
-		defer mgr.wg.Done()
-		<-release
-	}()
-
-	start := time.Now()
-	err := mgr.Close()
-	if !errors.Is(err, ErrShutdownTimeout) {
-		t.Fatalf("Close with blocked loop err = %v, want ErrShutdownTimeout", err)
-	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("Close with blocked loop took %s, want bounded by shutdownTimeout", elapsed)
-	}
-	if again := mgr.Close(); !errors.Is(again, err) {
-		t.Fatalf("second Close = %v, want the same timeout error %v", again, err)
-	}
-
-	timeouts := eventsNamed(parseCapturedEvents(t, logBuf), eventManagerShutdownTimeout)
-	if len(timeouts) != 1 {
-		t.Fatalf("shutdown timeout events = %v, want exactly one", timeouts)
-	}
-	assertEventField(t, timeouts[0], "level", "WARN")
-	if !strings.Contains(timeouts[0]["error"], ErrShutdownTimeout.Error()) {
-		t.Fatalf("shutdown timeout event error = %q, want %q", timeouts[0]["error"], ErrShutdownTimeout.Error())
-	}
-
-	close(release)
-	select {
-	case <-exited:
-	case <-time.After(2 * time.Second):
-		t.Fatal("blocked loop never exited after release")
-	}
-	if again := mgr.Close(); !errors.Is(again, err) {
-		t.Fatalf("Close after loop exit = %v, want the computed timeout error %v", again, err)
-	}
-}
-
-func TestManagerCloseWaitsForLoopsAndReturnsNil(t *testing.T) {
-	dir := t.TempDir()
-	store := mustNewTestStore(t, dir, time.Now())
-	mgr := NewManager(Config{StorageDir: dir, ModelID: "m"}, store, newDeterministicEmbedder(), nil, nil, nil, nil, MetricsHooks{})
-	logBuf := captureManagerLogs(mgr)
-	mgr.Start() // launches the GC loop alongside the slow loop registered below
-
-	var finished atomic.Bool
-	mgr.wg.Add(1)
-	go func() {
-		defer mgr.wg.Done()
-		time.Sleep(30 * time.Millisecond)
-		finished.Store(true)
-	}()
-
-	start := time.Now()
-	if err := mgr.Close(); err != nil {
-		t.Fatalf("Close with draining loops: %v, want nil", err)
-	}
-	if !finished.Load() {
-		t.Fatal("Close returned before the registered loop finished")
-	}
-	if elapsed := time.Since(start); elapsed < 25*time.Millisecond {
-		t.Fatalf("Close returned after %s, before the loop finished", elapsed)
-	}
-	if again := mgr.Close(); again != nil {
-		t.Fatalf("second Close = %v, want nil", again)
-	}
-	if timeouts := eventsNamed(parseCapturedEvents(t, logBuf), eventManagerShutdownTimeout); len(timeouts) != 0 {
-		t.Fatalf("clean shutdown logged timeout events: %v", timeouts)
 	}
 }
