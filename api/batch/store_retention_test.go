@@ -412,8 +412,14 @@ func assertWALFailureKeepsTerminalBatchAndWAL(t *testing.T, w walUnlinkFailureWa
 	metaBytes := batchMetadataFileSize(t, w.store, w.batchID)
 	assertUsedStorage(t, w.store, metaBytes+w.walBytes, w.phase)
 	walSize, err := w.store.VectorWALSize(w.batchID)
-	if err != nil || walSize != w.walBytes || walSize <= 0 {
-		t.Fatalf("VectorWALSize %s = %d (err=%v), want %d > 0", w.phase, walSize, err, w.walBytes)
+	if err != nil {
+		t.Fatalf("VectorWALSize %s err = %v, want %d > 0", w.phase, err, w.walBytes)
+	}
+	if walSize != w.walBytes {
+		t.Fatalf("VectorWALSize %s = %d, want %d", w.phase, walSize, w.walBytes)
+	}
+	if walSize <= 0 {
+		t.Fatalf("VectorWALSize %s = %d, want > 0", w.phase, walSize)
 	}
 }
 
