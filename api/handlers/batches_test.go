@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"hash/fnv"
 	"io"
 	"log/slog"
@@ -649,6 +650,150 @@ func assertListBatchesValid(t *testing.T, r *gin.Engine, target string, wantLimi
 	if wantCount > 0 && (resp.FirstID != resp.Data[0].ID || resp.LastID != resp.Data[len(resp.Data)-1].ID) {
 		t.Fatalf("GET %s bad cursors first=%q last=%q", target, resp.FirstID, resp.LastID)
 	}
+}
+
+func assertListFilesValid(t *testing.T, r *gin.Engine, target string, wantLimit, wantCount int, wantHasMore bool) []batch.FileObject {
+	t.Helper()
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, target, http.NoBody))
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d %s, want 200", target, w.Code, w.Body.String())
+	}
+	var resp struct {
+		Object  string             `json:"object"`
+		Data    []batch.FileObject `json:"data"`
+		Limit   int                `json:"limit"`
+		HasMore bool               `json:"has_more"`
+		FirstID string             `json:"first_id"`
+		LastID  string             `json:"last_id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("GET %s invalid JSON: %v", target, err)
+	}
+	if resp.Object != batch.ObjectList {
+		t.Fatalf("GET %s object=%q, want %q", target, resp.Object, batch.ObjectList)
+	}
+	if resp.Limit != wantLimit || len(resp.Data) != wantCount || resp.HasMore != wantHasMore {
+		t.Fatalf("GET %s got limit=%d len=%d has_more=%v, want limit=%d len=%d has_more=%v",
+			target, resp.Limit, len(resp.Data), resp.HasMore, wantLimit, wantCount, wantHasMore)
+	}
+	if wantCount > 0 {
+		if resp.FirstID != resp.Data[0].ID || resp.LastID != resp.Data[len(resp.Data)-1].ID {
+			t.Fatalf("GET %s bad cursors first=%q last=%q", target, resp.FirstID, resp.LastID)
+		}
+	} else if resp.FirstID != "" || resp.LastID != "" {
+		t.Fatalf("GET %s expected empty cursors, got first=%q last=%q", target, resp.FirstID, resp.LastID)
+	}
+	return resp.Data
+}
+
+func TestBatchHTTPListFilesLimitValidation(t *testing.T) {
+	r := newTestBatchRouter(t, false, 1<<20)
+
+	targets := make([]string, 0, 14)
+	targets = append(targets, "/v1/files?limit=0", "/v1/files?purpose=batch&limit=0")
+	for _, bad := range []string{"", "0", "-1", "abc", "101", "1.5"} {
+		targets = append(targets, "/v1/files?limit="+bad, "/v1/files?purpose=batch&limit="+bad)
+	}
+	for _, target := range targets {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, target, http.NoBody))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s = %d %s, want 400", target, w.Code, w.Body.String())
+		}
+		var env struct {
+			Error struct {
+				Code  string `json:"code"`
+				Param string `json:"param"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+			t.Fatalf("GET %s invalid error JSON: %v", target, err)
+		}
+		if env.Error.Code != CodeInvalidJSON || env.Error.Param != "limit" {
+			t.Fatalf("GET %s error=%+v, want code=%s param=limit", target, env.Error, CodeInvalidJSON)
+		}
+	}
+}
+
+//nolint:gocyclo // sequential pagination/filter scenario exercises full, default, limited, and purpose-filtered pages.
+func TestBatchHTTPListFilesPaginationAndPurposeFilter(t *testing.T) {
+	r := newTestBatchRouter(t, true, 1<<20)
+
+	const batchInputs = 21
+	inputs := make([]batch.FileObject, 0, batchInputs)
+	for i := range batchInputs {
+		name := fmt.Sprintf("in-%02d.jsonl", i)
+		upW := uploadMultipartJSONL(t, r, name, "batch", `{"custom_id":"c1","method":"POST","url":"/v1/embeddings","body":{"input":"`+name+`"}}`+"\n")
+		if upW.Code != http.StatusOK {
+			t.Fatalf("upload %s = %d %s", name, upW.Code, upW.Body.String())
+		}
+		var f batch.FileObject
+		if err := json.Unmarshal(upW.Body.Bytes(), &f); err != nil {
+			t.Fatalf("unmarshal file %s: %v", name, err)
+		}
+		inputs = append(inputs, f)
+	}
+
+	crW := httptest.NewRecorder()
+	r.ServeHTTP(crW, httptest.NewRequest(http.MethodPost, "/v1/batches", strings.NewReader(`{"input_file_id":"`+inputs[0].ID+`","endpoint":"/v1/embeddings"}`)))
+	if crW.Code != http.StatusOK {
+		t.Fatalf("create batch = %d %s", crW.Code, crW.Body.String())
+	}
+	var job batch.Job
+	if err := json.Unmarshal(crW.Body.Bytes(), &job); err != nil {
+		t.Fatalf("unmarshal job: %v", err)
+	}
+	job = waitForBatchHTTPComplete(t, r, job.ID)
+	if job.OutputFileID == "" {
+		t.Fatalf("missing output_file_id: %+v", job)
+	}
+
+	full := assertListFilesValid(t, r, "/v1/files?limit=100", maxListLimit, batchInputs+1, false)
+	batchCount, outputCount := 0, 0
+	for _, f := range full {
+		switch f.Purpose {
+		case batch.FilePurposeBatch:
+			batchCount++
+		case batch.FilePurposeBatchOutput:
+			outputCount++
+		default:
+			t.Fatalf("unexpected purpose %q in full list", f.Purpose)
+		}
+	}
+	if batchCount != batchInputs || outputCount != 1 {
+		t.Fatalf("full list purposes batch=%d output=%d, want %d and 1", batchCount, outputCount, batchInputs)
+	}
+
+	defaultPage := assertListFilesValid(t, r, "/v1/files", defaultListLimit, defaultListLimit, true)
+	for i, f := range defaultPage {
+		if f.ID != full[i].ID {
+			t.Fatalf("default page index %d id=%q, want newest-first %q", i, f.ID, full[i].ID)
+		}
+	}
+
+	one := assertListFilesValid(t, r, "/v1/files?limit=1", 1, 1, true)
+	if one[0].ID != full[0].ID {
+		t.Fatalf("limit=1 first id=%q, want newest %q", one[0].ID, full[0].ID)
+	}
+
+	allBatch := assertListFilesValid(t, r, "/v1/files?purpose=batch&limit=100", maxListLimit, batchInputs, false)
+	batchPage := assertListFilesValid(t, r, "/v1/files?purpose=batch&limit=2", 2, 2, true)
+	for i, f := range batchPage {
+		if f.Purpose != batch.FilePurposeBatch {
+			t.Fatalf("purpose=batch page item %d has purpose %q", i, f.Purpose)
+		}
+		if f.ID != allBatch[i].ID {
+			t.Fatalf("purpose=batch page index %d id=%q, want filtered newest %q", i, f.ID, allBatch[i].ID)
+		}
+	}
+
+	outputPage := assertListFilesValid(t, r, "/v1/files?purpose=batch_output&limit=1", 1, 1, false)
+	if outputPage[0].ID != job.OutputFileID {
+		t.Fatalf("purpose=batch_output id=%q, want %q", outputPage[0].ID, job.OutputFileID)
+	}
+
+	assertListFilesValid(t, r, "/v1/files?purpose=batch_error&limit=5", 5, 0, false)
 }
 
 func TestBatchHTTPListBatchesLimitValidation(t *testing.T) {

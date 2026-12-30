@@ -155,7 +155,7 @@ Public routes: `GET /live`, `/ready`, `/health`, `/v1/healthcheck`, `/help`, `/d
 | `POST` | `/v1/cache/delete` | Delete one input or an array; evicts canonical L1 plus both `:d1024` and legacy `:d512` L2 keys. |
 | `POST` | `/v1/queue` | Async submission; `202`, or `503` with `Retry-After: 5` when full. |
 | `GET` | `/v1/queue/:id` | Poll: `202` pending, `200` done, `500` failed, `404` unknown or expired. |
-| `POST` / `GET` / `DELETE` | `/v1/files`, `/v1/files/:id`, `/v1/files/:id/content` | Persistent batch JSONL file upload (multipart or raw/gzip), listing, metadata, streaming download, delete (`FD_BATCH_ENABLED=true`). |
+| `POST` / `GET` / `DELETE` | `/v1/files`, `/v1/files/:id`, `/v1/files/:id/content` | Persistent batch JSONL file upload (multipart or raw/gzip), listing (`limit` 1..100, default 20; invalid values `400 invalid_json` with `param=limit`; `purpose` filter applies before `limit`; response includes `object`, `data`, `limit`, `has_more`, `first_id`, `last_id`), metadata, streaming download, delete (`FD_BATCH_ENABLED=true`). |
 | `POST` / `GET` | `/v1/batches`, `/v1/batches/:id`, `/v1/batches/:id/cancel` | Persistent OpenAI-compatible async batch jobs with L1/L2 cache dedup, `fd_estimate`, and crash-safe WAL recovery (`FD_BATCH_ENABLED=true`). |
 | `GET` / `POST` | `/v1/batches/:id/misses`, `/v1/batches/:id/ingest` | Vendor-agnostic external GPU burst miss export and Golden-Vector Parity-gated vector ingest (`FD_BATCH_ENABLED=true`). |
 | `GET` | `/help` | Public self-describing guide (JSON default; `?format=text` or `Accept: text/plain` for terminal view). |
@@ -189,7 +189,7 @@ Only `input` is required. It may be a string or an array of up to 128 strings. `
 }
 ```
 
-`usage.prompt_tokens` is an estimate of input characters divided by 4, not a tokenizer count. With `dimensions: 512`, fd returns the first 512 components of the 1024-dimensional vector; it is a truncation, not a separately trained 512-dimensional space.
+`usage.prompt_tokens` is an estimate of the sum of Unicode code points across all input texts divided by 4 (minimum 1), identical across `/v1/embeddings`, queue, and persistent batch paths; it is not an exact tokenizer count. With `dimensions: 512`, fd returns the first 512 components of the 1024-dimensional vector; it is a truncation, not a separately trained 512-dimensional space.
 
 ### Limits
 

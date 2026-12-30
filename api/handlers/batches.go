@@ -177,6 +177,11 @@ func (h *BatchFilesHandler) uploadRawFile(c *gin.Context) {
 // ListFiles handles GET /v1/files.
 func (h *BatchFilesHandler) ListFiles(c *gin.Context) {
 	c.Header("Cache-Control", cacheControlPrivateNoStore)
+	limit, err := parseListLimit(c)
+	if err != nil {
+		WriteError(c, CodeInvalidJSON, "limit", err.Error())
+		return
+	}
 	files := h.manager.Store().ListFiles()
 	purposeFilter := strings.TrimSpace(c.Query("purpose"))
 	if purposeFilter != "" {
@@ -188,10 +193,21 @@ func (h *BatchFilesHandler) ListFiles(c *gin.Context) {
 		}
 		files = filtered
 	}
-	c.JSON(http.StatusOK, gin.H{
+	hasMore := len(files) > limit
+	if hasMore {
+		files = files[:limit]
+	}
+	resp := gin.H{
 		jsonFieldObject: batch.ObjectList,
 		jsonFieldData:   files,
-	})
+		"limit":         limit,
+		"has_more":      hasMore,
+	}
+	if len(files) > 0 {
+		resp["first_id"] = files[0].ID
+		resp["last_id"] = files[len(files)-1].ID
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // GetFile handles GET /v1/files/:id.

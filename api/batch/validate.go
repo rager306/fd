@@ -180,10 +180,7 @@ func parseLineBody(customID string, rawBody json.RawMessage, lineNo int) (Parsed
 	if totalRunes > maxLineTotalChars {
 		return ParsedRequest{}, &ItemError{Code: "payload_too_large", Param: paramInput, Message: "total input characters exceed 1200000", Line: lineNo}
 	}
-	tokens := totalRunes / 4
-	if tokens < 1 {
-		tokens = 1
-	}
+	tokens := embed.EstimatePromptTokens(texts...)
 	return ParsedRequest{
 		LineNumber:     lineNo,
 		CustomID:       customID,

@@ -93,7 +93,8 @@ func NewStoreWithQuota(rootDir string, retention time.Duration, maxStorageBytes 
 }
 
 // UsedStorageBytes returns the tracked byte footprint of stored files, vector
-// WALs, and batch metadata.
+// WALs, and batch metadata. Terminal batch metadata stops being charged once
+// its retention grace has elapsed and SweepExpired or a reload reclaims it.
 func (s *Store) UsedStorageBytes() int64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -562,6 +563,14 @@ func (s *Store) DeleteBatchIfValidating(id string) error {
 	if !ok || cur.Status != StatusValidating {
 		return nil
 	}
+	return s.removeBatchMetadataLocked(id)
+}
+
+// removeBatchMetadataLocked unlinks the metadata file for id while s.mu is
+// held, then drops the in-memory record and releases its charged bytes. On a
+// non-ErrNotExist unlink failure nothing is mutated so a later sweep can retry
+// and quota accounting keeps matching the file still on disk.
+func (s *Store) removeBatchMetadataLocked(id string) error {
 	if err := removeStoragePath(s.batchMetaPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove batch metadata %s: %w", id, err)
 	}
@@ -570,6 +579,22 @@ func (s *Store) DeleteBatchIfValidating(id string) error {
 	delete(s.batchMetaBytes, id)
 	s.usedBytes = max(s.usedBytes-prev, 0)
 	return nil
+}
+
+// batchTerminalAt returns the terminal-state timestamp of b in unix seconds
+// (the latest of completed/failed/expired/cancelled), or 0 when b carries none.
+func batchTerminalAt(b *Job) int64 {
+	return max(b.CompletedAt, b.FailedAt, b.ExpiredAt, b.CancelledAt)
+}
+
+// terminalMetadataPastGrace reports whether b is terminal and its
+// terminal timestamp is older than the retention grace window.
+func (s *Store) terminalMetadataPastGrace(b *Job, unixNow int64) bool {
+	if !b.Status.IsTerminal() {
+		return false
+	}
+	terminalAt := batchTerminalAt(b)
+	return terminalAt > 0 && unixNow >= time.Unix(terminalAt, 0).Add(s.retention).Unix()
 }
 
 // UpdateBatch atomically mutates a batch under the store lock and persists it.
@@ -988,8 +1013,10 @@ func (s *Store) removeVectorWALLocked(batchID string) error {
 }
 
 // SweepExpired deletes expired files that are not referenced by active batches,
-// marks active batches past ExpiresAt as expired, and reaps stray WALs on
-// terminal batches. Returns (expiredBatches, removedFiles).
+// marks active batches past ExpiresAt as expired, reaps stray WALs on terminal
+// batches, and reclaims terminal batch metadata (file, in-memory record, and
+// charged bytes) once retention has elapsed since the batch's terminal
+// timestamp. Returns (expiredBatches, removedFiles).
 func (s *Store) SweepExpired(now time.Time) (expiredBatches, removedFiles int) {
 	unixNow := now.Unix()
 	s.mu.Lock()
@@ -999,6 +1026,11 @@ func (s *Store) SweepExpired(now time.Time) (expiredBatches, removedFiles int) {
 	for _, b := range s.batches {
 		if b.Status.IsTerminal() {
 			_ = s.removeVectorWALLocked(b.ID)
+			if s.terminalMetadataPastGrace(b, unixNow) {
+				// Fail closed: an unlink error keeps the record and its quota
+				// charge so the next sweep retries.
+				_ = s.removeBatchMetadataLocked(b.ID)
+			}
 			continue
 		}
 		if b.ExpiresAt > 0 && unixNow >= b.ExpiresAt {
@@ -1099,18 +1131,39 @@ func (s *Store) loadBatches() error {
 		if err := json.Unmarshal(raw, &obj); err != nil {
 			return fmt.Errorf("decode batch metadata %s: %w", id, err)
 		}
-		if obj.ID == id {
-			s.batches[id] = &obj
-			metaBytes := int64(len(raw))
-			s.batchMetaBytes[id] = metaBytes
-			s.usedBytes += metaBytes
-			if info, statErr := os.Stat(s.batchVectorsPath(id)); statErr == nil {
-				s.walBytes[id] = info.Size()
-				s.usedBytes += info.Size()
-			}
+		if obj.ID != id {
+			continue
+		}
+		// Terminal metadata past its grace is pruned at restart so accounting
+		// matches what is on disk. If the unlink fails the record is still
+		// loaded and charged, and SweepExpired retries the removal.
+		if s.terminalMetadataPastGrace(&obj, s.now().Unix()) && s.removeTerminalBatchFiles(id) {
+			continue
+		}
+		s.batches[id] = &obj
+		metaBytes := int64(len(raw))
+		s.batchMetaBytes[id] = metaBytes
+		s.usedBytes += metaBytes
+		if info, statErr := os.Stat(s.batchVectorsPath(id)); statErr == nil {
+			s.walBytes[id] = info.Size()
+			s.usedBytes += info.Size()
 		}
 	}
 	return nil
+}
+
+// removeTerminalBatchFiles unlinks a terminal batch's stray WAL and then its
+// metadata file without holding s.mu (loadBatches runs before the store is
+// published). It reports whether both are gone; the WAL goes first so a failed
+// metadata unlink never leaves an unaccounted orphan WAL behind.
+func (s *Store) removeTerminalBatchFiles(id string) bool {
+	if err := removeStoragePath(s.batchVectorsPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	if err := removeStoragePath(s.batchMetaPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	return true
 }
 
 func cleanupTempFiles(dir string) {

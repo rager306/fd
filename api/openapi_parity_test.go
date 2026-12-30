@@ -286,6 +286,62 @@ func TestOpenAPIBatchRoutesDocumentServerAndConflictErrors(t *testing.T) {
 	}
 }
 
+func TestOpenAPIBatchObjectStatusLifecycleParity(t *testing.T) {
+	spec := openapi.Spec()
+	components, ok := spec["components"].(map[string]any)
+	if !ok {
+		t.Fatal("openapi components missing or invalid")
+	}
+	schemas, ok := components["schemas"].(map[string]any)
+	if !ok {
+		t.Fatal("openapi components.schemas missing or invalid")
+	}
+	batchObj, ok := schemas["BatchObject"].(map[string]any)
+	if !ok {
+		t.Fatal("BatchObject schema missing or invalid")
+	}
+	props, ok := batchObj["properties"].(map[string]any)
+	if !ok {
+		t.Fatal("BatchObject.properties missing or invalid")
+	}
+	if _, has := props["finalizing_at"]; has {
+		t.Error("BatchObject must not document finalizing_at; the batch lifecycle has no finalizing state")
+	}
+	status, ok := props["status"].(map[string]any)
+	if !ok {
+		t.Fatal("BatchObject.properties.status missing or invalid")
+	}
+	rawEnum, ok := status["enum"].([]any)
+	if !ok {
+		t.Fatalf("BatchObject.properties.status.enum missing or not an array: %T", status["enum"])
+	}
+	got := make([]string, 0, len(rawEnum))
+	for i, v := range rawEnum {
+		s, ok := v.(string)
+		if !ok {
+			t.Fatalf("BatchObject.properties.status.enum[%d] is not a string: %T", i, v)
+		}
+		got = append(got, s)
+	}
+	want := []string{
+		string(batch.StatusValidating),
+		string(batch.StatusInProgress),
+		string(batch.StatusCompleted),
+		string(batch.StatusFailed),
+		string(batch.StatusExpired),
+		string(batch.StatusCancelling),
+		string(batch.StatusCancelled),
+	}
+	if len(got) != len(want) {
+		t.Fatalf("BatchObject.status enum = %v, want exactly 7 statuses %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("BatchObject.status enum = %v, want %v", got, want)
+		}
+	}
+}
+
 const (
 	contractDocsDir   = "../docs"
 	contractDocPath   = "../docs/same-host-embedding-service-contract.md"
