@@ -113,6 +113,7 @@ func assertHelpLimits(t *testing.T, got HelpLimits) {
 		BatchMaxCharsPerInput:    maxBatchInputChars,
 		CacheDeleteMaxInputs:     MaxEmbeddingsBatchSize,
 		BatchMaxFileBytes:        batch.DefaultMaxFileBytes,
+		BatchMaxIngestBytes:      batch.ResolveMaxIngestBytes(batch.DefaultMaxFileBytes),
 		BatchMaxStorageBytes:     batch.DefaultMaxStorageBytes,
 		BatchMaxRequests:         batch.DefaultMaxRequestsPerBatch,
 		BatchLocalAutoMaxTexts:   batch.DefaultLocalAutoMaxTexts,
@@ -138,6 +139,7 @@ func TestHelpHandlerReportsLiveInputTokensAndCustomBatchLimits(t *testing.T) {
 		State:                  state,
 		BatchEnabled:           true,
 		BatchMaxFileBytes:      111222333,
+		BatchMaxIngestBytes:    222333444,
 		BatchMaxStorageBytes:   444555666,
 		BatchMaxRequests:       777888,
 		BatchLocalAutoMaxTexts: 19,
@@ -155,11 +157,16 @@ func TestHelpHandlerReportsLiveInputTokensAndCustomBatchLimits(t *testing.T) {
 	if resp.Runtime.MaxInputTokens != 4096 {
 		t.Fatalf("runtime.max_input_tokens = %d, want 4096", resp.Runtime.MaxInputTokens)
 	}
-	if resp.Limits.BatchMaxFileBytes != 111222333 ||
-		resp.Limits.BatchMaxStorageBytes != 444555666 ||
-		resp.Limits.BatchMaxRequests != 777888 ||
-		resp.Limits.BatchLocalAutoMaxTexts != 19 {
-		t.Fatalf("batch limits = %+v, want custom values", resp.Limits)
+	gotBatch := []int64{
+		resp.Limits.BatchMaxFileBytes,
+		resp.Limits.BatchMaxIngestBytes,
+		resp.Limits.BatchMaxStorageBytes,
+		int64(resp.Limits.BatchMaxRequests),
+		int64(resp.Limits.BatchLocalAutoMaxTexts),
+	}
+	wantBatch := []int64{111222333, 222333444, 444555666, 777888, 19}
+	if !slices.Equal(gotBatch, wantBatch) {
+		t.Fatalf("batch limits = %+v, want %+v", resp.Limits, wantBatch)
 	}
 
 	var raw map[string]any
@@ -179,6 +186,7 @@ func TestHelpHandlerReportsLiveInputTokensAndCustomBatchLimits(t *testing.T) {
 	}
 	for key, want := range map[string]float64{
 		"batch_max_file_bytes":       111222333,
+		"batch_max_ingest_bytes":     222333444,
 		"batch_max_storage_bytes":    444555666,
 		"batch_max_requests":         777888,
 		"batch_local_auto_max_texts": 19,
@@ -196,6 +204,7 @@ func TestHelpHandlerBatchDisabledOmitsBatchLimits(t *testing.T) {
 		BuildInfo:              buildinfo.Info{Version: "2.1.0", Model: "deepvk/USER-bge-m3"},
 		BatchEnabled:           false,
 		BatchMaxFileBytes:      111222333,
+		BatchMaxIngestBytes:    222333444,
 		BatchMaxStorageBytes:   444555666,
 		BatchMaxRequests:       777888,
 		BatchLocalAutoMaxTexts: 19,
@@ -213,7 +222,14 @@ func TestHelpHandlerBatchDisabledOmitsBatchLimits(t *testing.T) {
 	if resp.Features.BatchEnabled {
 		t.Fatal("batch_enabled should be false")
 	}
-	if resp.Limits.BatchMaxFileBytes != 0 || resp.Limits.BatchMaxStorageBytes != 0 || resp.Limits.BatchMaxRequests != 0 || resp.Limits.BatchLocalAutoMaxTexts != 0 {
+	gotBatch := []int64{
+		resp.Limits.BatchMaxFileBytes,
+		resp.Limits.BatchMaxIngestBytes,
+		resp.Limits.BatchMaxStorageBytes,
+		int64(resp.Limits.BatchMaxRequests),
+		int64(resp.Limits.BatchLocalAutoMaxTexts),
+	}
+	if !slices.Equal(gotBatch, []int64{0, 0, 0, 0, 0}) {
 		t.Fatalf("disabled batch limits = %+v, want all zero", resp.Limits)
 	}
 
@@ -225,7 +241,7 @@ func TestHelpHandlerBatchDisabledOmitsBatchLimits(t *testing.T) {
 	if !ok {
 		t.Fatalf("limits object missing: %#v", raw["limits"])
 	}
-	for _, key := range []string{"batch_max_file_bytes", "batch_max_storage_bytes", "batch_max_requests", "batch_local_auto_max_texts"} {
+	for _, key := range []string{"batch_max_file_bytes", "batch_max_ingest_bytes", "batch_max_storage_bytes", "batch_max_requests", "batch_local_auto_max_texts"} {
 		if _, exists := limitsMap[key]; exists {
 			t.Fatalf("limits.%s present when batch disabled: %#v", key, limitsMap[key])
 		}
@@ -240,6 +256,7 @@ func TestHelpHandlerTextIncludesBatchLimitsWhenEnabled(t *testing.T) {
 		Runtime:                &RuntimeHealth{Backend: "tei", Model: "deepvk/USER-bge-m3", MaxInputLengthTokens: 4096},
 		BatchEnabled:           true,
 		BatchMaxFileBytes:      111222333,
+		BatchMaxIngestBytes:    222333444,
 		BatchMaxStorageBytes:   444555666,
 		BatchMaxRequests:       777888,
 		BatchLocalAutoMaxTexts: 19,
@@ -256,12 +273,12 @@ func TestHelpHandlerTextIncludesBatchLimitsWhenEnabled(t *testing.T) {
 		t.Fatalf("text help missing LIMITS/ENDPOINTS sections: %s", body)
 	}
 	limitsSection := strings.ToLower(body[limitsStart:endpointsStart])
-	for _, needle := range []string{"batch", "111222333", "444555666", "777888", "19"} {
+	for _, needle := range []string{"batch", "111222333", "222333444", "444555666", "777888", "19"} {
 		if !strings.Contains(limitsSection, needle) {
 			t.Fatalf("LIMITS text missing %q: %s", needle, limitsSection)
 		}
 	}
-	for _, label := range []string{"file", "storage", "request", "local"} {
+	for _, label := range []string{"file", "ingest", "storage", "request", "local"} {
 		if !strings.Contains(limitsSection, label) {
 			t.Fatalf("LIMITS text missing batch label %q: %s", label, limitsSection)
 		}

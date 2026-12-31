@@ -44,6 +44,38 @@ func RequiredPositiveInt(key string, fallback int) (int, error) {
 	return parsed, nil
 }
 
+// RequiredPositiveInt64 returns the fallback only when the variable is unset.
+// A configured value must be a positive 64-bit integer.
+func RequiredPositiveInt64(key string, fallback int64) (int64, error) {
+	value, present := os.LookupEnv(key)
+	if !present {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+	if err != nil || parsed <= 0 {
+		return 0, fmt.Errorf("%s must be a positive integer", key)
+	}
+	return parsed, nil
+}
+
+// OptionalPositiveInt64 returns 0 when the variable is unset or blank.
+// A configured value must be a positive 64-bit integer.
+func OptionalPositiveInt64(key string) (int64, error) {
+	value, present := os.LookupEnv(key)
+	if !present {
+		return 0, nil
+	}
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return 0, nil
+	}
+	parsed, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil || parsed <= 0 {
+		return 0, fmt.Errorf("%s must be a positive integer", key)
+	}
+	return parsed, nil
+}
+
 // Int64 returns a non-negative 64-bit integer from the environment or fallback.
 func Int64(key string, fallback int64) int64 {
 	value := strings.TrimSpace(os.Getenv(key))

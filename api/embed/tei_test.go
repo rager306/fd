@@ -281,6 +281,108 @@ func TestTEIClientEmbedReturnsEmptyDataError(t *testing.T) {
 	}
 }
 
+func clientOptions(c *TEIClient) TEIClientOptions {
+	return TEIClientOptions{
+		RetryMaxAttempts:        c.retryMaxAttempts,
+		RetryBaseBackoff:        c.retryBaseBackoff,
+		CircuitFailureThreshold: c.circuitFailureThreshold,
+		CircuitCooldown:         c.circuitCooldown,
+	}
+}
+
+func assertEmbedFailsWith(t *testing.T, client *TEIClient, wantPart string) {
+	t.Helper()
+	_, err := client.Embed(context.Background(), []string{"x"})
+	if err == nil {
+		t.Fatalf("Embed error = nil, want error containing %q", wantPart)
+	}
+	if !strings.Contains(err.Error(), wantPart) {
+		t.Fatalf("Embed error = %v, want containing %q", err, wantPart)
+	}
+}
+
+func TestNewTEIClientWithOptionsUsesConfiguredRetryAttempts(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts.Add(1)
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	client := NewTEIClientWithOptions(server.URL, testTEIModel, server.Client(), TEIClientOptions{
+		RetryMaxAttempts: 1,
+	})
+	assertEmbedFailsWith(t, client, "status 503")
+	if attempts.Load() != 1 {
+		t.Fatalf("attempts = %d, want 1", attempts.Load())
+	}
+}
+
+func TestNewTEIClientWithOptionsNormalizesDefaults(t *testing.T) {
+	want := TEIClientOptions{
+		RetryMaxAttempts:        DefaultTEIRetryMaxAttempts,
+		RetryBaseBackoff:        DefaultTEIRetryBaseBackoff,
+		CircuitFailureThreshold: DefaultTEICircuitFailureThreshold,
+		CircuitCooldown:         DefaultTEICircuitCooldown,
+	}
+	optionsList := []TEIClientOptions{
+		{},
+		{
+			RetryMaxAttempts:        -1,
+			RetryBaseBackoff:        -time.Second,
+			CircuitFailureThreshold: -2,
+			CircuitCooldown:         -time.Second,
+		},
+	}
+	for _, opts := range optionsList {
+		client := NewTEIClientWithOptions("http://tei.local", testTEIModel, nil, opts)
+		if got := clientOptions(client); got != want {
+			t.Fatalf("opts %+v normalized to %+v, want %+v", opts, got, want)
+		}
+	}
+	if got := clientOptions(NewTEIClient("http://tei.local", testTEIModel, nil)); got != want {
+		t.Fatalf("NewTEIClient options = %+v, want %+v", got, want)
+	}
+}
+
+func TestNewTEIClientWithOptionsAppliesCircuitPolicy(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts.Add(1)
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	client := NewTEIClientWithOptions(server.URL, testTEIModel, server.Client(), TEIClientOptions{
+		RetryMaxAttempts:        1,
+		CircuitFailureThreshold: 2,
+		CircuitCooldown:         30 * time.Second,
+	})
+	if got := clientOptions(client); got.CircuitFailureThreshold != 2 || got.CircuitCooldown != 30*time.Second {
+		t.Fatalf("circuit policy = %+v, want threshold 2 cooldown 30s", got)
+	}
+
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	client.now = func() time.Time { return now }
+	for range 2 {
+		assertEmbedFailsWith(t, client, "status 503")
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts.Load())
+	}
+
+	assertEmbedFailsWith(t, client, "TEI circuit open")
+	if attempts.Load() != 2 {
+		t.Fatalf("attempts after circuit open = %d, want 2", attempts.Load())
+	}
+
+	now = now.Add(31 * time.Second)
+	assertEmbedFailsWith(t, client, "status 503")
+	if attempts.Load() != 3 {
+		t.Fatalf("attempts after cooldown = %d, want 3", attempts.Load())
+	}
+}
+
 func TestRetryBackoffIsJitteredWithinHalfToFull(t *testing.T) {
 	c := &TEIClient{retryBaseBackoff: 10 * time.Millisecond}
 	for attempt := 1; attempt <= 3; attempt++ {

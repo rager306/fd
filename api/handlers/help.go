@@ -49,6 +49,7 @@ type HelpOptions struct {
 	MaxInFlightCapacity    int64
 	ValkeyConfigured       bool
 	BatchMaxFileBytes      int64
+	BatchMaxIngestBytes    int64
 	BatchMaxStorageBytes   int64
 	BatchMaxRequests       int
 	BatchLocalAutoMaxTexts int
@@ -116,6 +117,7 @@ type HelpLimits struct {
 	BatchMaxCharsPerInput    int   `json:"batch_max_chars_per_input"`
 	CacheDeleteMaxInputs     int   `json:"cache_delete_max_inputs"`
 	BatchMaxFileBytes        int64 `json:"batch_max_file_bytes,omitempty"`
+	BatchMaxIngestBytes      int64 `json:"batch_max_ingest_bytes,omitempty"`
 	BatchMaxStorageBytes     int64 `json:"batch_max_storage_bytes,omitempty"`
 	BatchMaxRequests         int   `json:"batch_max_requests,omitempty"`
 	BatchLocalAutoMaxTexts   int   `json:"batch_local_auto_max_texts,omitempty"`
@@ -246,24 +248,7 @@ func buildHelpResponse(info buildinfo.Info, opts HelpOptions) HelpResponse {
 		BatchMaxCharsPerInput:    maxBatchInputChars,
 		CacheDeleteMaxInputs:     MaxEmbeddingsBatchSize,
 	}
-	if opts.BatchEnabled {
-		limits.BatchMaxFileBytes = opts.BatchMaxFileBytes
-		if limits.BatchMaxFileBytes <= 0 {
-			limits.BatchMaxFileBytes = batch.DefaultMaxFileBytes
-		}
-		limits.BatchMaxStorageBytes = opts.BatchMaxStorageBytes
-		if limits.BatchMaxStorageBytes <= 0 {
-			limits.BatchMaxStorageBytes = batch.DefaultMaxStorageBytes
-		}
-		limits.BatchMaxRequests = opts.BatchMaxRequests
-		if limits.BatchMaxRequests <= 0 {
-			limits.BatchMaxRequests = batch.DefaultMaxRequestsPerBatch
-		}
-		limits.BatchLocalAutoMaxTexts = opts.BatchLocalAutoMaxTexts
-		if limits.BatchLocalAutoMaxTexts <= 0 {
-			limits.BatchLocalAutoMaxTexts = batch.DefaultLocalAutoMaxTexts
-		}
-	}
+	limits = resolveBatchLimits(opts, limits)
 
 	return HelpResponse{
 		Service: info.Service,
@@ -315,6 +300,25 @@ func buildHelpResponse(info buildinfo.Info, opts HelpOptions) HelpResponse {
 		Errors:     helpErrors(),
 		QuickStart: helpQuickStart(modelID, opts.QueueEnabled, opts.BatchEnabled),
 	}
+}
+
+func resolveBatchLimits(opts HelpOptions, limits HelpLimits) HelpLimits {
+	if !opts.BatchEnabled {
+		return limits
+	}
+	limits.BatchMaxFileBytes = positiveOrDefault(opts.BatchMaxFileBytes, batch.DefaultMaxFileBytes)
+	limits.BatchMaxIngestBytes = positiveOrDefault(opts.BatchMaxIngestBytes, batch.ResolveMaxIngestBytes(limits.BatchMaxFileBytes))
+	limits.BatchMaxStorageBytes = positiveOrDefault(opts.BatchMaxStorageBytes, batch.DefaultMaxStorageBytes)
+	limits.BatchMaxRequests = positiveOrDefault(opts.BatchMaxRequests, batch.DefaultMaxRequestsPerBatch)
+	limits.BatchLocalAutoMaxTexts = positiveOrDefault(opts.BatchLocalAutoMaxTexts, batch.DefaultLocalAutoMaxTexts)
+	return limits
+}
+
+func positiveOrDefault[T ~int | ~int64 | ~float64](value, fallback T) T {
+	if value <= 0 {
+		return fallback
+	}
+	return value
 }
 
 func helpEndpoints(queueEnabled, batchEnabled bool) []HelpEndpoint {
@@ -730,6 +734,19 @@ func formatIntList(values []int) string {
 	return strings.Join(parts, ", ")
 }
 
+func renderBatchLimitsText(b *strings.Builder, limits HelpLimits) {
+	if limits.BatchMaxFileBytes <= 0 {
+		return
+	}
+	fmt.Fprintf(b, "  batch api:       file <= %d bytes, ingest <= %d bytes, storage <= %d bytes, requests <= %d, local_auto <= %d texts\n",
+		limits.BatchMaxFileBytes,
+		limits.BatchMaxIngestBytes,
+		limits.BatchMaxStorageBytes,
+		limits.BatchMaxRequests,
+		limits.BatchLocalAutoMaxTexts,
+	)
+}
+
 func renderHelpText(resp HelpResponse) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s %s — %s\n\n", resp.Service, resp.Version, resp.Summary)
@@ -790,14 +807,7 @@ func renderHelpText(resp HelpResponse) string {
 		resp.Limits.LegacyBatchMaxInputs,
 		resp.Limits.BatchMaxCharsPerInput,
 	)
-	if resp.Limits.BatchMaxFileBytes > 0 || resp.Limits.BatchMaxStorageBytes > 0 || resp.Limits.BatchMaxRequests > 0 || resp.Limits.BatchLocalAutoMaxTexts > 0 {
-		fmt.Fprintf(&b, "  batch api:       file <= %d bytes, storage <= %d bytes, requests <= %d, local_auto <= %d texts\n",
-			resp.Limits.BatchMaxFileBytes,
-			resp.Limits.BatchMaxStorageBytes,
-			resp.Limits.BatchMaxRequests,
-			resp.Limits.BatchLocalAutoMaxTexts,
-		)
-	}
+	renderBatchLimitsText(&b, resp.Limits)
 	fmt.Fprintf(&b, "  cache delete:    up to %d inputs\n", resp.Limits.CacheDeleteMaxInputs)
 
 	fmt.Fprintf(&b, "\nENDPOINTS\n")

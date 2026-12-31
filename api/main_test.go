@@ -388,6 +388,100 @@ func TestTEIMaxConcurrencyFromEnv(t *testing.T) {
 		})
 	}
 }
+func unsetEnvForTest(t *testing.T, keys ...string) {
+	t.Helper()
+	for _, key := range keys {
+		old, had := os.LookupEnv(key)
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatalf("unset %s: %v", key, err)
+		}
+		t.Cleanup(func() {
+			if had {
+				_ = os.Setenv(key, old)
+				return
+			}
+			_ = os.Unsetenv(key)
+		})
+	}
+}
+
+func TestTEIClientOptionsFromEnv(t *testing.T) {
+	keys := []string{"FD_TEI_RETRY_ATTEMPTS", "FD_TEI_RETRY_BACKOFF", "FD_TEI_CIRCUIT_THRESHOLD", "FD_TEI_CIRCUIT_COOLDOWN"}
+	unsetEnvForTest(t, keys...)
+	got, err := teiClientOptionsFromEnv()
+	if err != nil {
+		t.Fatalf("teiClientOptionsFromEnv defaults: %v", err)
+	}
+	want := embed.TEIClientOptions{
+		RetryMaxAttempts:        embed.DefaultTEIRetryMaxAttempts,
+		RetryBaseBackoff:        embed.DefaultTEIRetryBaseBackoff,
+		CircuitFailureThreshold: embed.DefaultTEICircuitFailureThreshold,
+		CircuitCooldown:         embed.DefaultTEICircuitCooldown,
+	}
+	if got != want {
+		t.Fatalf("default options = %+v, want %+v", got, want)
+	}
+
+	t.Setenv("FD_TEI_RETRY_ATTEMPTS", "5")
+	t.Setenv("FD_TEI_RETRY_BACKOFF", "25ms")
+	t.Setenv("FD_TEI_CIRCUIT_THRESHOLD", "7")
+	t.Setenv("FD_TEI_CIRCUIT_COOLDOWN", "30s")
+	got, err = teiClientOptionsFromEnv()
+	if err != nil {
+		t.Fatalf("teiClientOptionsFromEnv configured: %v", err)
+	}
+	want = embed.TEIClientOptions{RetryMaxAttempts: 5, RetryBaseBackoff: 25 * time.Millisecond, CircuitFailureThreshold: 7, CircuitCooldown: 30 * time.Second}
+	if got != want {
+		t.Fatalf("configured options = %+v, want %+v", got, want)
+	}
+}
+
+func TestTEIClientOptionsFromEnvRejectsInvalid(t *testing.T) {
+	cases := []struct{ key, value string }{
+		{key: "FD_TEI_RETRY_ATTEMPTS", value: "0"},
+		{key: "FD_TEI_RETRY_BACKOFF", value: "0s"},
+		{key: "FD_TEI_CIRCUIT_THRESHOLD", value: "bad"},
+		{key: "FD_TEI_CIRCUIT_COOLDOWN", value: "-1s"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.key+"="+tc.value, func(t *testing.T) {
+			t.Setenv("FD_TEI_RETRY_ATTEMPTS", "3")
+			t.Setenv("FD_TEI_RETRY_BACKOFF", "10ms")
+			t.Setenv("FD_TEI_CIRCUIT_THRESHOLD", "3")
+			t.Setenv("FD_TEI_CIRCUIT_COOLDOWN", "5s")
+			t.Setenv(tc.key, tc.value)
+			if _, err := teiClientOptionsFromEnv(); err == nil {
+				t.Fatalf("expected error for %s=%q", tc.key, tc.value)
+			}
+		})
+	}
+}
+
+func TestBatchConfigFromEnvIngestCeiling(t *testing.T) {
+	unsetEnvForTest(t, "FD_BATCH_MAX_INGEST_BYTES")
+	t.Setenv("FD_BATCH_MAX_FILE_BYTES", "1048576")
+	cfg, _, err := batchConfigFromEnv("test-model")
+	if err != nil {
+		t.Fatalf("batchConfigFromEnv derive: %v", err)
+	}
+	if cfg.MaxIngestBytes != 4<<20 {
+		t.Fatalf("derived MaxIngestBytes = %d, want %d", cfg.MaxIngestBytes, 4<<20)
+	}
+
+	t.Setenv("FD_BATCH_MAX_INGEST_BYTES", "128")
+	cfg, _, err = batchConfigFromEnv("test-model")
+	if err != nil {
+		t.Fatalf("batchConfigFromEnv configured: %v", err)
+	}
+	if cfg.MaxIngestBytes != 128 {
+		t.Fatalf("configured MaxIngestBytes = %d, want 128", cfg.MaxIngestBytes)
+	}
+
+	t.Setenv("FD_BATCH_MAX_INGEST_BYTES", "0")
+	if _, _, err := batchConfigFromEnv("test-model"); err == nil {
+		t.Fatal("expected error for FD_BATCH_MAX_INGEST_BYTES=0")
+	}
+}
 
 func TestWarmupRetryPolicyFromEnvDefaultsTo5(t *testing.T) {
 	policy := warmupRetryPolicyFromEnv()

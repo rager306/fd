@@ -50,6 +50,23 @@ type TEIInfo struct {
 // of vectors than requested inputs.
 var ErrWrongEmbeddingCount = errors.New("TEI returned wrong count")
 
+// Default retry and circuit-breaker policy for the TEI client.
+const (
+	DefaultTEIRetryMaxAttempts        = 3
+	DefaultTEIRetryBaseBackoff        = 10 * time.Millisecond
+	DefaultTEICircuitFailureThreshold = 3
+	DefaultTEICircuitCooldown         = 5 * time.Second
+)
+
+// TEIClientOptions configures retry and circuit-breaker behavior for a
+// TEIClient. Zero or negative fields fall back to the DefaultTEI* values.
+type TEIClientOptions struct {
+	RetryMaxAttempts        int
+	RetryBaseBackoff        time.Duration
+	CircuitFailureThreshold int
+	CircuitCooldown         time.Duration
+}
+
 // TEIClient calls a Text Embeddings Inference (TEI) OpenAI-compatible
 // endpoint and converts its nested response into fd's [][]float32 interface.
 type TEIClient struct {
@@ -101,22 +118,47 @@ func (c *TEIClient) WithObservers(obs Observers) *TEIClient {
 }
 
 // NewTEIClient returns a TEIClient for baseURL/modelID using the supplied
-// HTTP client. The caller owns the HTTP client's timeout and transport settings.
+// HTTP client and the default retry and circuit-breaker policy.
 func NewTEIClient(baseURL, modelID string, client *http.Client) *TEIClient {
+	return NewTEIClientWithOptions(baseURL, modelID, client, TEIClientOptions{})
+}
+
+// NewTEIClientWithOptions returns a TEIClient configured with the supplied
+// retry and circuit-breaker options. Zero or negative option fields fall back
+// to the DefaultTEI* values. The caller owns the HTTP client's timeout and
+// transport settings.
+func NewTEIClientWithOptions(baseURL, modelID string, client *http.Client, opts TEIClientOptions) *TEIClient {
 	if client == nil {
 		client = http.DefaultClient
 	}
+	opts = normalizeTEIClientOptions(opts)
 	return &TEIClient{
 		baseURL:                 strings.TrimRight(baseURL, "/"),
 		modelID:                 modelID,
 		httpClient:              client,
-		retryMaxAttempts:        3,
-		retryBaseBackoff:        10 * time.Millisecond,
-		circuitFailureThreshold: 3,
-		circuitCooldown:         5 * time.Second,
+		retryMaxAttempts:        opts.RetryMaxAttempts,
+		retryBaseBackoff:        opts.RetryBaseBackoff,
+		circuitFailureThreshold: opts.CircuitFailureThreshold,
+		circuitCooldown:         opts.CircuitCooldown,
 		now:                     time.Now,
 		sleep:                   sleepWithContext,
 	}
+}
+
+func normalizeTEIClientOptions(opts TEIClientOptions) TEIClientOptions {
+	if opts.RetryMaxAttempts <= 0 {
+		opts.RetryMaxAttempts = DefaultTEIRetryMaxAttempts
+	}
+	if opts.RetryBaseBackoff <= 0 {
+		opts.RetryBaseBackoff = DefaultTEIRetryBaseBackoff
+	}
+	if opts.CircuitFailureThreshold <= 0 {
+		opts.CircuitFailureThreshold = DefaultTEICircuitFailureThreshold
+	}
+	if opts.CircuitCooldown <= 0 {
+		opts.CircuitCooldown = DefaultTEICircuitCooldown
+	}
+	return opts
 }
 
 // TEI OpenAI-compatible request
