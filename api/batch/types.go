@@ -98,6 +98,7 @@ type Config struct {
 	StorageDir          string
 	ModelID             string
 	MaxFileBytes        int64
+	MaxIngestBytes      int64
 	MaxStorageBytes     int64
 	MaxRequestsPerBatch int
 	Retention           time.Duration
@@ -110,28 +111,36 @@ type Config struct {
 // Normalized returns a copy of Config with zero values replaced by safe defaults.
 func (c Config) Normalized() Config {
 	out := c
-	if out.MaxFileBytes <= 0 {
-		out.MaxFileBytes = DefaultMaxFileBytes
-	}
-	if out.MaxStorageBytes <= 0 {
-		out.MaxStorageBytes = DefaultMaxStorageBytes
-	}
-	if out.MaxRequestsPerBatch <= 0 {
-		out.MaxRequestsPerBatch = DefaultMaxRequestsPerBatch
-	}
-	if out.Retention <= 0 {
-		out.Retention = DefaultRetention
-	}
-	if out.LocalAutoMaxTexts <= 0 {
-		out.LocalAutoMaxTexts = DefaultLocalAutoMaxTexts
-	}
-	if out.ParityMinCosine <= 0 {
-		out.ParityMinCosine = DefaultParityMinCosine
-	}
-	if out.ParityMaxL2Diff <= 0 {
-		out.ParityMaxL2Diff = DefaultParityMaxL2Diff
-	}
+	out.MaxFileBytes = defaultPositive(out.MaxFileBytes, DefaultMaxFileBytes)
+	out.MaxIngestBytes = defaultPositive(out.MaxIngestBytes, ResolveMaxIngestBytes(out.MaxFileBytes))
+	out.MaxStorageBytes = defaultPositive(out.MaxStorageBytes, DefaultMaxStorageBytes)
+	out.MaxRequestsPerBatch = defaultPositive(out.MaxRequestsPerBatch, DefaultMaxRequestsPerBatch)
+	out.Retention = defaultPositive(out.Retention, DefaultRetention)
+	out.LocalAutoMaxTexts = defaultPositive(out.LocalAutoMaxTexts, DefaultLocalAutoMaxTexts)
+	out.ParityMinCosine = defaultPositive(out.ParityMinCosine, DefaultParityMinCosine)
+	out.ParityMaxL2Diff = defaultPositive(out.ParityMaxL2Diff, DefaultParityMaxL2Diff)
 	return out
+}
+
+// defaultPositive returns fallback when value is non-positive, otherwise value.
+func defaultPositive[T ~int | ~int64 | ~float64](value, fallback T) T {
+	if value <= 0 {
+		return fallback
+	}
+	return value
+}
+
+// ResolveMaxIngestBytes returns the external ingest stream ceiling derived from
+// the configured maximum batch file size, preserving the historical formula.
+func ResolveMaxIngestBytes(fileBytes int64) int64 {
+	const (
+		minIngestCeiling    = 512 << 20
+		minIngestFloorBytes = 64 << 10
+	)
+	if fileBytes > 0 && fileBytes < minIngestCeiling/4 {
+		return max(fileBytes*4, minIngestFloorBytes)
+	}
+	return max(fileBytes*4, minIngestCeiling)
 }
 
 // FileObject matches the OpenAI /v1/files metadata shape.

@@ -58,6 +58,18 @@ func httpBatchDetVec(text string) []float32 {
 
 func newTestBatchRouter(t *testing.T, localWorker bool, maxFileBytes int64) *gin.Engine {
 	t.Helper()
+	r, _ := newTestBatchRouterWithConfig(t, batch.Config{
+		ModelID:            "deepvk/USER-bge-m3",
+		MaxFileBytes:       maxFileBytes,
+		LocalWorkerEnabled: localWorker,
+		LocalAutoMaxTexts:  100,
+		Retention:          time.Hour,
+	})
+	return r
+}
+
+func newTestBatchRouterWithConfig(t *testing.T, cfg batch.Config) (*gin.Engine, *batch.Manager) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	store, err := batch.NewStore(t.TempDir(), time.Hour)
 	if err != nil {
@@ -67,13 +79,7 @@ func newTestBatchRouter(t *testing.T, localWorker bool, maxFileBytes int64) *gin
 	t.Cleanup(func() { _ = localCache.Close() })
 	tiered := cache.NewTieredCache(localCache, nil, time.Minute)
 	mgr := batch.NewManager(
-		batch.Config{
-			ModelID:            "deepvk/USER-bge-m3",
-			MaxFileBytes:       maxFileBytes,
-			LocalWorkerEnabled: localWorker,
-			LocalAutoMaxTexts:  100,
-			Retention:          time.Hour,
-		},
+		cfg,
 		store,
 		httpBatchMockEmbedder{},
 		tiered,
@@ -82,7 +88,7 @@ func newTestBatchRouter(t *testing.T, localWorker bool, maxFileBytes int64) *gin
 		slog.New(slog.NewTextHandler(io.Discard, nil)),
 		batch.MetricsHooks{},
 	)
-	if localWorker {
+	if cfg.LocalWorkerEnabled {
 		mgr.Start()
 		t.Cleanup(func() { _ = mgr.Close() })
 	}
@@ -99,7 +105,7 @@ func newTestBatchRouter(t *testing.T, localWorker bool, maxFileBytes int64) *gin
 	r.POST("/v1/batches/:id/cancel", h.CancelBatch)
 	r.GET("/v1/batches/:id/misses", h.ExportMisses)
 	r.POST("/v1/batches/:id/ingest", h.IngestVectors)
-	return r
+	return r, mgr
 }
 
 func waitForBatchHTTPComplete(t *testing.T, r *gin.Engine, batchID string) batch.Job {
@@ -398,6 +404,65 @@ func TestBatchHandlerWriteBatchErrorCorruptDeflate(t *testing.T) {
 	writeBatchError(c, "body", flate.CorruptInputError(1))
 	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), CodeInvalidJSON) {
 		t.Fatalf("corrupt deflate error = %d %s, want 400 invalid_json", w.Code, w.Body.String())
+	}
+}
+
+func TestBatchHTTPIngestRespectsConfiguredMaxIngestBytes(t *testing.T) {
+	cfg := batch.Config{
+		ModelID:            "m",
+		MaxFileBytes:       1 << 20,
+		MaxIngestBytes:     128,
+		LocalWorkerEnabled: false,
+	}
+	r, mgr := newTestBatchRouterWithConfig(t, cfg)
+	if mgr.Config().MaxIngestBytes != 128 {
+		t.Fatalf("MaxIngestBytes = %d, want 128", mgr.Config().MaxIngestBytes)
+	}
+	line := `{"custom_id":"b1","method":"POST","url":"/v1/embeddings","body":{"input":"hi"}}` + "\n"
+	upW := uploadMultipartJSONL(t, r, "tiny.jsonl", "batch", line)
+	if upW.Code != http.StatusOK {
+		t.Fatalf("upload status = %d, body = %s", upW.Code, upW.Body.String())
+	}
+	var fileObj batch.FileObject
+	if err := json.Unmarshal(upW.Body.Bytes(), &fileObj); err != nil {
+		t.Fatalf("unmarshal file: %v", err)
+	}
+	crW := httptest.NewRecorder()
+	createBody := `{"input_file_id":"` + fileObj.ID + `","endpoint":"/v1/embeddings","fd_options":{"execution_mode":"external"}}`
+	r.ServeHTTP(crW, httptest.NewRequest(http.MethodPost, "/v1/batches", strings.NewReader(createBody)))
+	if crW.Code != http.StatusOK {
+		t.Fatalf("create batch status = %d, body = %s", crW.Code, crW.Body.String())
+	}
+	var job batch.Job
+	if err := json.Unmarshal(crW.Body.Bytes(), &job); err != nil {
+		t.Fatalf("unmarshal job: %v", err)
+	}
+	oversized := httptest.NewRecorder()
+	body := strings.NewReader(strings.Repeat("x", 200))
+	r.ServeHTTP(oversized, httptest.NewRequest(http.MethodPost, "/v1/batches/"+job.ID+"/ingest", body))
+	if oversized.Code != http.StatusRequestEntityTooLarge || !strings.Contains(oversized.Body.String(), CodePayloadTooLarge) {
+		t.Fatalf("oversize ingest = %d %s, want 413 payload_too_large", oversized.Code, oversized.Body.String())
+	}
+}
+
+func TestStrictLimitReaderMaxInt64RemainingDoesNotOverflow(t *testing.T) {
+	lr := &strictLimitReader{r: strings.NewReader("abc"), remaining: math.MaxInt64}
+	p := make([]byte, 4)
+	n, err := lr.Read(p)
+	if err != nil {
+		t.Fatalf("Read error = %v, want nil", err)
+	}
+	if n != 3 {
+		t.Fatalf("Read n = %d, want 3", n)
+	}
+	if string(p[:n]) != "abc" {
+		t.Fatalf("Read bytes = %q, want %q", p[:n], "abc")
+	}
+	if lr.exceeded {
+		t.Fatal("exceeded = true, want false")
+	}
+	if lr.remaining != math.MaxInt64-3 {
+		t.Fatalf("remaining = %d, want %d", lr.remaining, math.MaxInt64-3)
 	}
 }
 

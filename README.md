@@ -65,7 +65,7 @@ cp .env.example .env
 docker compose up -d
 ```
 
-`docker-compose.override.yaml` loads `.env` when it exists, and `FD_API_KEY` fails closed: with an empty or missing key, every protected endpoint returns `401`. Compose pins `GIN_MODE=release`. TEI and Valkey are internal to the Docker network; raw host access (`127.0.0.1:30080`, `127.0.0.1:6379`) requires the opt-in local debugging overlay, e.g. `docker compose -f docker-compose.yaml -f docker-compose.override.yaml -f docker-compose.debug.yaml up -d tei`.
+`docker-compose.override.yaml` loads `.env` when it exists and explicitly passes the tuning keys through the `api` environment, while `FD_API_KEY` remains `env_file`-only so the secret is never interpolated into Compose config. `FD_API_KEY` fails closed: with an empty or missing key, every protected endpoint returns `401`. Compose pins `GIN_MODE=release`. TEI and Valkey are internal to the Docker network; raw host access (`127.0.0.1:30080`, `127.0.0.1:6379`) requires the opt-in local debugging overlay, e.g. `docker compose -f docker-compose.yaml -f docker-compose.override.yaml -f docker-compose.debug.yaml up -d tei`.
 
 Wait until the API is ready. TEI loads the BERT model on CPU at first start and can take several minutes; fd retries warmup in the background, reporting `503` on `/ready` and `503` (`status: degraded`) on `/health` until TEI answers.
 
@@ -258,7 +258,7 @@ Each accepted request reserves space for its maximum vector payload and one resu
 
 ## Configuration
 
-Variables are read at startup. `.env.example` lists the local compose values; the real `.env` is gitignored.
+Variables are read at startup. `.env.example` lists the local compose values; the real `.env` is gitignored. `docker-compose.override.yaml` explicitly declares every `.env.example` tuning key in the `api` environment with matching Compose defaults, except `FD_API_KEY`, which stays `env_file`-only so the secret is not rendered into `docker compose config` output or process argv.
 
 ### Runtime and HTTP server
 
@@ -270,6 +270,10 @@ Variables are read at startup. `.env.example` lists the local compose values; th
 | `FD_TEI_TIMEOUT` | `120s` | TEI HTTP client timeout and `/v1/embeddings` handler deadline, and the startup/recovery/manual `POST /warmup` warmup attempt budget (Go duration, minimum `5s`). |
 | `FD_TEI_MAX_CONCURRENCY` | `1` | Maximum simultaneous `fd_api` -> `fd_tei` embedding calls. Excess calls wait in the embedder instead of contending for CPU; values above `32` are clamped. |
 | `FD_TEI_SUB_BATCH_SIZE` | `0` (auto) | Texts per TEI sub-batch call (`1..32`); `0` auto-discovers TEI `GET /info` `max_batch_requests`. |
+| `FD_TEI_RETRY_ATTEMPTS` | `3` | Maximum upstream TEI attempts per call (positive integer; invalid configured values fail startup). |
+| `FD_TEI_RETRY_BACKOFF` | `10ms` | Base retry backoff (positive Go duration; invalid configured values fail startup). |
+| `FD_TEI_CIRCUIT_THRESHOLD` | `3` | Consecutive TEI failures that open the circuit breaker (positive integer; invalid configured values fail startup). |
+| `FD_TEI_CIRCUIT_COOLDOWN` | `5s` | Circuit-breaker open cooldown (positive Go duration; invalid configured values fail startup). |
 | `PORT` | `8000` | API listen port. |
 | `BIND_HOST` | `0.0.0.0` | API bind address. |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error`; JSON logs to stdout. |
@@ -278,7 +282,7 @@ Variables are read at startup. `.env.example` lists the local compose values; th
 | `FD_HTTP_WRITE_TIMEOUT` | `165s` | Write deadline: 35s read + 120s handler + 10s response margin. |
 | `FD_HTTP_IDLE_TIMEOUT` | `75s` | Keep-alive idle timeout. |
 
-Zero, negative, or unparseable values for any of the HTTP deadlines or `FD_TEI_TIMEOUT` fall back to the default. `ReadHeaderTimeout` is fixed at 10s. fd does not set `GOMAXPROCS`: the runtime sizes itself from the container CPU limit, and the resolved value is logged as `gomaxprocs`.
+Zero, negative, or unparseable values for any of the HTTP deadlines or `FD_TEI_TIMEOUT` fall back to the default. Configured `FD_TEI_RETRY_*` and `FD_TEI_CIRCUIT_*` values are validated at startup: invalid, malformed, or non-positive values fail startup, while unset keys use the defaults. `ReadHeaderTimeout` is fixed at 10s. fd does not set `GOMAXPROCS`: the runtime sizes itself from the container CPU limit, and the resolved value is logged as `gomaxprocs`.
 
 ### Cache
 
@@ -326,6 +330,7 @@ CORS allows `GET,POST,DELETE,OPTIONS` and the `Content-Type,Authorization,X-Requ
 | `FD_BATCH_STORAGE_DIR` | `/var/lib/fd/batches` | Directory for persistent batch files, metadata, and chunk WAL checkpoints (`batch_data` volume in Compose). |
 | `FD_BATCH_MAX_FILE_BYTES` | `209715200` (200 MiB) | Maximum streamed upload size per JSONL batch input file. |
 | `FD_BATCH_MAX_STORAGE_BYTES` | `2147483648` (2 GiB) | Global disk quota across stored batch files and vector WALs (`413 payload_too_large` when exceeded). |
+| `FD_BATCH_MAX_INGEST_BYTES` | derived | Optional `POST /v1/batches/:id/ingest` request-stream ceiling in bytes. Unset/empty derives `max(4 * FD_BATCH_MAX_FILE_BYTES, 512 MiB)` when the file limit is `>=128 MiB`, otherwise `max(4 * FD_BATCH_MAX_FILE_BYTES, 64 KiB)`; streams above the resolved ceiling return `413 payload_too_large`, and invalid configured values fail startup. |
 | `FD_BATCH_MAX_REQUESTS` | `50000` | Maximum JSONL request lines per batch. |
 | `FD_BATCH_RETENTION` | `24h` | Default retention TTL for uploaded/generated batch files and jobs (Go duration). |
 | `FD_BATCH_LOCAL_WORKER_ENABLED` | `true` | Enables the idle-aware local CPU worker (yields while live `/v1/embeddings` calls are in flight). |
@@ -337,13 +342,13 @@ CORS allows `GET,POST,DELETE,OPTIONS` and the `Content-Type,Authorization,X-Requ
 | `FD_WARMUP_RECOVERY_ENABLED` | `true` | Set `false` for manual-restart-only behavior. |
 | `FD_TRACES_ENABLED` | `true` | Trace ring for `/v1/traces`; set `false` to disable. |
 
-The coalescer flushes when it has collected the effective TEI sub-batch size (auto-discovered from TEI `/info` and capped at `32`; `32` when `/info` is unavailable) or the window expires; callers block until their batch returns. `fd_api` -> `fd_tei` embedding calls are additionally capped by `FD_TEI_MAX_CONCURRENCY` (default `1`): callers beyond the cap wait at the limiter until a slot is free or their request context ends, so cold CPU misses queue instead of thrashing TEI. Shutdown cancels the in-flight batch and fails pending jobs instead of dropping them.
+When batch is enabled, `/help` exposes the resolved ingest ceiling as `limits.batch_max_ingest_bytes`. The coalescer flushes when it has collected the effective TEI sub-batch size (auto-discovered from TEI `/info` and capped at `32`; `32` when `/info` is unavailable) or the window expires; callers block until their batch returns. `fd_api` -> `fd_tei` embedding calls are additionally capped by `FD_TEI_MAX_CONCURRENCY` (default `1`): callers beyond the cap wait at the limiter until a slot is free or their request context ends, so cold CPU misses queue instead of thrashing TEI. Shutdown cancels the in-flight batch and fails pending jobs instead of dropping them.
 
 ## Operations
 
 ### TEI startup
 
-TEI starts from the local snapshot path shown in [Quick Start](#quick-start), not from a Hub repo ID. This avoids the Hub resolution path but makes the `tei_data` volume a prerequisite. Keep `docker-compose.yaml` and `docker-compose.override.yaml` aligned: a compose `command` replacement is total, not merged. A local ORT/ONNX warning at TEI startup is expected because the ONNX files are intentionally absent; TEI falls back to its Candle backend. A long remote `Downloading onnx/model.onnx` phase means the local path is missing or wrong.
+TEI starts from the local snapshot path shown in [Quick Start](#quick-start), not from a Hub repo ID. This avoids the Hub resolution path but makes the `tei_data` volume a prerequisite. TEI CPU thread pinning is intentionally left unset in Compose; candidate thread settings remain pending a measured A/B before adoption. Keep `docker-compose.yaml` and `docker-compose.override.yaml` aligned: a compose `command` replacement is total, not merged. A local ORT/ONNX warning at TEI startup is expected because the ONNX files are intentionally absent; TEI falls back to its Candle backend. A long remote `Downloading onnx/model.onnx` phase means the local path is missing or wrong.
 
 ### Health, readiness, and warmup recovery
 
@@ -393,7 +398,7 @@ The `api` container is a minimal shell-less non-root `FROM scratch` image (`USER
 | Symptom | Likely cause | Fix |
 |---------|--------------|-----|
 | `401`, `api key is not configured` or a bearer error | Key empty, missing, or different | Set `FD_API_KEY` in `.env`, recreate api, send `Authorization: Bearer <key>`. |
-| `413 payload_too_large` | Body above 10 MiB, total input characters above 1,200,000, or batch upload/storage quota exceeded (`FD_BATCH_MAX_FILE_BYTES`, `FD_BATCH_MAX_STORAGE_BYTES`) | Split the request or delete expired/completed batch files. |
+| `413 payload_too_large` | Body above 10 MiB, total input characters above 1,200,000, or batch upload/storage quota/ingest ceiling exceeded (`FD_BATCH_MAX_FILE_BYTES`, `FD_BATCH_MAX_STORAGE_BYTES`, `FD_BATCH_MAX_INGEST_BYTES`) | Split the request or delete expired/completed batch files. |
 | `413 batch_too_large` | More than 128 inputs, 100 groups, or 32 per group | Split into smaller batches. |
 | `413 input_too_long` | A batch input above 2048 characters, or `user` above 256 bytes | Shorten or split the input / shorten `user`. |
 | `429 rate_limit_exceeded` | IP or user bucket empty | Read `Retry-After`, then retry after that many seconds. |
@@ -526,7 +531,7 @@ benchmark-results/       committed local benchmark snapshots
 Makefile                 single-command local CI gates (make check, bench, docker-build)
 benchmark.py             host-side latency and cache benchmark
 docker-compose.yaml      tei + api + valkey (only fd_api loopback port published)
-docker-compose.override.yaml  local env, Compose coalescing/TEI defaults, TEI health grace
+docker-compose.override.yaml  local env, explicit tuning-key passthrough, Compose defaults, TEI health grace
 docker-compose.debug.yaml    opt-in local debugging overlay for raw TEI/Valkey loopback ports
 .env.example             local environment template
 .golangci.yml            lint configuration

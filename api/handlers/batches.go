@@ -23,8 +23,7 @@ const (
 	defaultBatchIOTimeout      = 10 * time.Minute
 	defaultListLimit           = 20
 	maxListLimit               = 100
-	minIngestStreamBytes       = 512 << 20 // 512 MiB ceiling for base64 vector ingest streams
-	multipartOverheadBytes     = 4 << 20   // 4 MiB margin for multipart headers/boundaries
+	multipartOverheadBytes     = 4 << 20 // 4 MiB margin for multipart headers/boundaries
 	defaultBatchFilename       = "batch.jsonl"
 	jsonFieldObject            = "object"
 	jsonFieldData              = "data"
@@ -422,10 +421,11 @@ func (h *BatchFilesHandler) IngestVectors(c *gin.Context) {
 }
 
 func (h *BatchFilesHandler) maxIngestStreamBytes() int64 {
-	if h.manager.Config().MaxFileBytes > 0 && h.manager.Config().MaxFileBytes < minIngestStreamBytes/4 {
-		return max(h.manager.Config().MaxFileBytes*4, 64<<10)
+	cfg := h.manager.Config()
+	if cfg.MaxIngestBytes > 0 {
+		return cfg.MaxIngestBytes
 	}
-	return max(h.manager.Config().MaxFileBytes*4, minIngestStreamBytes)
+	return batch.ResolveMaxIngestBytes(cfg.MaxFileBytes)
 }
 
 type strictLimitReader struct {
@@ -439,7 +439,7 @@ func (s *strictLimitReader) Read(p []byte) (int, error) {
 		s.exceeded = true
 		return 0, fmt.Errorf("%w: ingest stream exceeded limit", batch.ErrFileTooLarge)
 	}
-	if int64(len(p)) > s.remaining+1 {
+	if int64(len(p)) > s.remaining {
 		p = p[:s.remaining+1]
 	}
 	n, err := s.r.Read(p)

@@ -131,6 +131,24 @@ func loadEmbeddingRuntimeConfig() (*embeddingRuntimeConfig, error) {
 	return &embeddingRuntimeConfig{Backend: embeddingBackendTEI}, nil
 }
 
+func loadStartupEmbeddingConfig() (*embeddingRuntimeConfig, embed.TEIClientOptions, error) {
+	runtimeConfig, err := loadEmbeddingRuntimeConfig()
+	if err != nil {
+		return nil, embed.TEIClientOptions{}, err
+	}
+	policy, err := teiClientOptionsFromEnv()
+	if err != nil {
+		return nil, embed.TEIClientOptions{}, fmt.Errorf("tei client policy: %w", err)
+	}
+	return runtimeConfig, policy, nil
+}
+
+func configureGinMode() {
+	if os.Getenv("GIN_MODE") == "release" {
+		gin.SetMode(gin.ReleaseMode)
+	}
+}
+
 // defaultWarmupTimeout is the minimum warmup budget; FD_TEI_TIMEOUT is used
 // when it is larger via warmupTimeoutForTEI.
 const defaultWarmupTimeout = 5 * time.Second
@@ -228,6 +246,34 @@ func teiMaxConcurrencyFromEnv() int {
 		return maxTEIConcurrency
 	}
 	return n
+}
+
+// teiClientOptionsFromEnv loads the validated TEI retry and circuit-breaker
+// policy. Unset variables use the client defaults; configured values must be
+// strictly positive.
+func teiClientOptionsFromEnv() (embed.TEIClientOptions, error) {
+	retryAttempts, err := envutil.RequiredPositiveInt("FD_TEI_RETRY_ATTEMPTS", embed.DefaultTEIRetryMaxAttempts)
+	if err != nil {
+		return embed.TEIClientOptions{}, err
+	}
+	retryBackoff, err := envutil.RequiredPositiveDuration("FD_TEI_RETRY_BACKOFF", embed.DefaultTEIRetryBaseBackoff)
+	if err != nil {
+		return embed.TEIClientOptions{}, err
+	}
+	circuitThreshold, err := envutil.RequiredPositiveInt("FD_TEI_CIRCUIT_THRESHOLD", embed.DefaultTEICircuitFailureThreshold)
+	if err != nil {
+		return embed.TEIClientOptions{}, err
+	}
+	circuitCooldown, err := envutil.RequiredPositiveDuration("FD_TEI_CIRCUIT_COOLDOWN", embed.DefaultTEICircuitCooldown)
+	if err != nil {
+		return embed.TEIClientOptions{}, err
+	}
+	return embed.TEIClientOptions{
+		RetryMaxAttempts:        retryAttempts,
+		RetryBaseBackoff:        retryBackoff,
+		CircuitFailureThreshold: circuitThreshold,
+		CircuitCooldown:         circuitCooldown,
+	}, nil
 }
 
 type teiCapabilities struct {
@@ -625,11 +671,16 @@ type batchRoutesConfig struct {
 	logger    *slog.Logger
 }
 
-func batchConfigFromEnv(modelID string) (batch.Config, time.Duration) {
+func batchConfigFromEnv(modelID string) (batch.Config, time.Duration, error) {
+	maxIngestBytes, err := envutil.OptionalPositiveInt64("FD_BATCH_MAX_INGEST_BYTES")
+	if err != nil {
+		return batch.Config{}, 0, err
+	}
 	cfg := batch.Config{
 		StorageDir:          getEnv("FD_BATCH_STORAGE_DIR", defaultBatchStorageDir),
 		ModelID:             modelID,
 		MaxFileBytes:        envutil.Int64("FD_BATCH_MAX_FILE_BYTES", batch.DefaultMaxFileBytes),
+		MaxIngestBytes:      maxIngestBytes,
 		MaxStorageBytes:     envutil.Int64("FD_BATCH_MAX_STORAGE_BYTES", batch.DefaultMaxStorageBytes),
 		MaxRequestsPerBatch: envutil.PositiveInt("FD_BATCH_MAX_REQUESTS", batch.DefaultMaxRequestsPerBatch),
 		Retention:           positiveDurationFromEnv("FD_BATCH_RETENTION", batch.DefaultRetention),
@@ -637,7 +688,7 @@ func batchConfigFromEnv(modelID string) (batch.Config, time.Duration) {
 		LocalWorkerEnabled:  envutil.BoolOrDefault("FD_BATCH_LOCAL_WORKER_ENABLED", true),
 	}
 	ioTimeout := positiveDurationFromEnv("FD_BATCH_IO_TIMEOUT", defaultBatchIOTimeout)
-	return cfg.Normalized(), ioTimeout
+	return cfg.Normalized(), ioTimeout, nil
 }
 
 func initBatchRoutesConfig(
@@ -653,7 +704,10 @@ func initBatchRoutesConfig(
 		logger.Info("persistent batch api disabled (set FD_BATCH_ENABLED=true to enable)")
 		return false, batchRoutesConfig{}, nil
 	}
-	cfg, ioTimeout := batchConfigFromEnv(modelID)
+	cfg, ioTimeout, err := batchConfigFromEnv(modelID)
+	if err != nil {
+		return false, batchRoutesConfig{}, fmt.Errorf("batch config invalid: %w", err)
+	}
 	store, err := batch.NewStoreWithQuota(cfg.StorageDir, cfg.Retention, cfg.MaxStorageBytes)
 	if err != nil {
 		return false, batchRoutesConfig{}, fmt.Errorf("init batch store: %w", err)
@@ -717,6 +771,7 @@ func mountBatchRoutes(r *gin.Engine, cfg batchRoutesConfig) func() {
 		cfg.logger.Info("persistent batch api enabled",
 			"storage_dir", bcfg.StorageDir,
 			"max_file_bytes", bcfg.MaxFileBytes,
+			"max_ingest_bytes", bcfg.MaxIngestBytes,
 			"max_storage_bytes", bcfg.MaxStorageBytes,
 			"max_requests", bcfg.MaxRequestsPerBatch,
 			"retention", bcfg.Retention.String(),
@@ -776,6 +831,7 @@ func mountServiceRoutes(r *gin.Engine, cfg serviceRoutesConfig) func() {
 		MaxInFlightCapacity:    cfg.maxInFlightCapacity,
 		ValkeyConfigured:       cfg.valkeyConfigured,
 		BatchMaxFileBytes:      cfg.batchConfig.config.MaxFileBytes,
+		BatchMaxIngestBytes:    cfg.batchConfig.config.MaxIngestBytes,
 		BatchMaxStorageBytes:   cfg.batchConfig.config.MaxStorageBytes,
 		BatchMaxRequests:       cfg.batchConfig.config.MaxRequestsPerBatch,
 		BatchLocalAutoMaxTexts: cfg.batchConfig.config.LocalAutoMaxTexts,
@@ -833,7 +889,7 @@ func run() error {
 	port := getEnv("PORT", "8000")
 	valkeyPoolSize := valkeyPoolSizeFromEnv()
 
-	runtimeConfig, err := loadEmbeddingRuntimeConfig()
+	runtimeConfig, teiPolicy, err := loadStartupEmbeddingConfig()
 	if err != nil {
 		logger.Error("embedding runtime config invalid", "error", err)
 		return err
@@ -903,7 +959,7 @@ func run() error {
 	maxInFlightCapacity := int64(maxInFlight)
 
 	metrics := observability.NewMetrics()
-	teiClient := embed.NewTEIClient(teiURL, modelID, httpClient)
+	teiClient := embed.NewTEIClientWithOptions(teiURL, modelID, httpClient, teiPolicy)
 	teiCaps := newTEICapabilities(configuredSubBatch, teiTimeout, teiClient.FetchInfo, logger)
 	// M055-ucu1jl Phase 1b (Issue #9): opt-in cross-request coalescing.
 	// When FD_COALESCE_ENABLED=true, wrap the TEI client in CoalescingEmbedder
@@ -931,11 +987,9 @@ func run() error {
 	}
 	l2SizeRefresher := cache.NewValkeySizeRefresher(valkeyCache.Size, logger.With("component", "valkey_size_refresher"))
 	defer l2SizeRefresher.Stop()
-	logger.Info("tei client configured", "url", teiURL, "model", modelID, "upstream_timeout", teiTimeout.String(), "max_concurrency", teiMaxConcurrency)
+	logger.Info("tei client configured", "url", teiURL, "model", modelID, "upstream_timeout", teiTimeout.String(), "max_concurrency", teiMaxConcurrency, "retry_attempts", teiPolicy.RetryMaxAttempts, "retry_backoff", teiPolicy.RetryBaseBackoff.String(), "circuit_threshold", teiPolicy.CircuitFailureThreshold, "circuit_cooldown", teiPolicy.CircuitCooldown.String())
 
-	if os.Getenv("GIN_MODE") == "release" {
-		gin.SetMode(gin.ReleaseMode)
-	}
+	configureGinMode()
 
 	r := gin.New()
 	configureTrustedProxies(r)
