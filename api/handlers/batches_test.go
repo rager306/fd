@@ -445,6 +445,27 @@ func TestBatchHTTPIngestRespectsConfiguredMaxIngestBytes(t *testing.T) {
 	}
 }
 
+func TestStrictLimitReaderMaxInt64RemainingDoesNotOverflow(t *testing.T) {
+	lr := &strictLimitReader{r: strings.NewReader("abc"), remaining: math.MaxInt64}
+	p := make([]byte, 4)
+	n, err := lr.Read(p)
+	if err != nil {
+		t.Fatalf("Read error = %v, want nil", err)
+	}
+	if n != 3 {
+		t.Fatalf("Read n = %d, want 3", n)
+	}
+	if string(p[:n]) != "abc" {
+		t.Fatalf("Read bytes = %q, want %q", p[:n], "abc")
+	}
+	if lr.exceeded {
+		t.Fatal("exceeded = true, want false")
+	}
+	if lr.remaining != math.MaxInt64-3 {
+		t.Fatalf("remaining = %d, want %d", lr.remaining, math.MaxInt64-3)
+	}
+}
+
 func TestBatchHTTPIngestCorruptDeflateReturnsInvalidJSON(t *testing.T) {
 	r := newTestBatchRouter(t, false, 1<<20)
 	input := `{"custom_id":"cg1","method":"POST","url":"/v1/embeddings","body":{"input":"corrupt-deflate"}}` + "\n"

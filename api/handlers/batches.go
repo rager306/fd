@@ -439,7 +439,7 @@ func (s *strictLimitReader) Read(p []byte) (int, error) {
 		s.exceeded = true
 		return 0, fmt.Errorf("%w: ingest stream exceeded limit", batch.ErrFileTooLarge)
 	}
-	if int64(len(p)) > s.remaining+1 {
+	if int64(len(p)) > s.remaining {
 		p = p[:s.remaining+1]
 	}
 	n, err := s.r.Read(p)
